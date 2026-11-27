@@ -6,24 +6,32 @@ import { cn } from '@/lib/utils.js';
 
 /**
  * Boas práticas para reduzir o risco de bloqueio do número pelo WhatsApp.
- * Tom direto e sem alarmismo; não promete limites nem notas que a API não fornece.
+ * Espelha as regras que o sistema aplica (Proteção do WhatsApp); nenhuma dica de "driblar" o WhatsApp.
  */
 const SAFETY_TIPS = [
   {
-    title: 'Aqueça números novos aos poucos',
-    description: 'Nos primeiros dias, converse com poucas pessoas e aumente o volume gradualmente.',
+    title: 'Só fale com quem autorizou',
+    description: 'O primeiro contato exige o registro de como e quando a pessoa autorizou. Nada de listas compradas.',
   },
   {
-    title: 'Responda rápido',
-    description: 'Conversas com resposta são bem avaliadas. Evite deixar clientes sem retorno.',
+    title: 'Identifique-se e ofereça a saída',
+    description: 'A primeira mensagem diz quem é a empresa, por que está falando e “responda SAIR”, sem links.',
   },
   {
-    title: 'Só fale com quem pediu contato',
-    description: 'Não envie mensagens para listas compradas ou contatos que não autorizaram.',
+    title: 'Respeite quem pede para sair',
+    description: 'Quem responde SAIR (ou parecido) e quem está no Não Me Perturbe não recebe mais mensagens nossas.',
   },
   {
-    title: 'Ofereça a saída',
-    description: 'Inclua "Responda SAIR para não receber mais mensagens" e respeite o pedido.',
+    title: 'Comece devagar com número novo',
+    description: 'Nas primeiras 72 h o número só responde. Depois, 20 primeiros contatos por dia, subindo aos poucos.',
+  },
+  {
+    title: 'Não insista sem resposta',
+    description: 'Só um lembrete, 72 h depois. Sem resposta de novo, o contato fica 90 dias em pausa.',
+  },
+  {
+    title: 'Respeite os avisos do WhatsApp',
+    description: 'Se o WhatsApp limitar ou restringir o número, os envios param até a liberação. Veja a “Saúde do número”.',
   },
 ] as const;
 
@@ -77,7 +85,7 @@ const SafetyTipsPopover = ({
       <div className="space-y-1">
         <p className="text-sm font-semibold text-foreground">Boas práticas para evitar bloqueio</p>
         <p className="text-xs text-muted-foreground">
-          O WhatsApp pode restringir números que recebem muitas denúncias. Estes cuidados ajudam a manter o seu ativo.
+          O WhatsApp restringe números com muitos bloqueios e denúncias. O sistema aplica estas regras automaticamente.
         </p>
       </div>
       <SafetyTipsList />

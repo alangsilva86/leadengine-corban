@@ -33,3 +33,35 @@ describe('api buildUrl', () => {
     expect(buildUrl('auth/me')).toBe(expected);
   });
 });
+
+describe('api rate-limit buckets', () => {
+  const originalFetch = globalThis.fetch;
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+    vi.resetModules();
+  });
+
+  const jsonResponse = (status, body, headers = {}) =>
+    new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json', ...headers } });
+
+  it('does not hold the next request after an outreach policy 429 (even with a long Retry-After)', async () => {
+    vi.resetModules();
+    globalThis.fetch = vi
+      .fn()
+      .mockResolvedValueOnce(
+        jsonResponse(
+          429,
+          { success: false, error: { code: 'CONTACT_FOLLOW_UP_TOO_SOON', message: 'Aguarde', details: { retryAt: '2026-11-28T10:00:00Z' } } },
+          { 'Retry-After': '259200' },
+        ),
+      )
+      .mockResolvedValueOnce(jsonResponse(200, { success: true, data: { ok: true } }));
+    const { apiPost } = await import('../api.js');
+
+    await expect(apiPost('/api/tickets/t-1/messages', {})).rejects.toMatchObject({ status: 429 });
+    const started = Date.now();
+    await expect(apiPost('/api/tickets/t-1/messages', {})).resolves.toMatchObject({ success: true });
+    expect(Date.now() - started).toBeLessThan(1000);
+  });
+});

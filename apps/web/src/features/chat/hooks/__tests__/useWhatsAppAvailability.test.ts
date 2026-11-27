@@ -3,6 +3,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 
 const toastMock = vi.hoisted(() => ({
   error: vi.fn(),
+  warning: vi.fn(),
 }));
 
 vi.mock('sonner', () => ({
@@ -18,6 +19,7 @@ describe('useWhatsAppAvailability', () => {
 
   beforeEach(() => {
     toastMock.error.mockReset();
+    toastMock.warning.mockReset();
   });
 
   afterEach(() => {
@@ -148,5 +150,62 @@ describe('useWhatsAppAvailability', () => {
     expect(toastMock.error).toHaveBeenLastCalledWith(expect.anything(), {
       description: 'Reconecte o broker antes de tentar novamente. (ID: req-123)',
     });
+  });
+  // Bloqueios da Proteção do WhatsApp (contrato: error.payload.error = { code, message, details }).
+  const buildPolicyFailure = (code: string, status: number, details: Record<string, unknown>) => ({
+    message: 'mensagem do servidor',
+    status,
+    payload: { success: false, error: { code, message: 'mensagem do servidor', requestId: 'rid-9', details } },
+  });
+
+  it('shows outreach blocks as a policy warning with the reason and when to retry', () => {
+    const { result } = renderHook(() => useWhatsAppAvailability({ selectedTicketId: 'ticket-1' }));
+    const retryAt = new Date(Date.now() + 80_000).toISOString();
+
+    act(() => {
+      result.current.notifyOutboundError(buildPolicyFailure('OUTREACH_PACING', 429, { retryAt }) as any, 'fallback');
+    });
+
+    expect(toastMock.error).not.toHaveBeenCalled();
+    expect(toastMock.warning).toHaveBeenCalledWith('Aguarde um pouco', { description: expect.stringContaining('Disponível de novo em') });
+    expect(result.current.notice).toMatchObject({
+      code: 'OUTREACH_PACING',
+      tone: 'policy',
+      action: null,
+      actionLabel: 'Ver saúde do número',
+      actionHref: '/channels',
+      requestId: null,
+    });
+    expect(result.current.notice?.detail).toMatch(/^Disponível de novo em 1 min (19|20) s$/);
+    expect(result.current.notice?.description).not.toContain('(ID:');
+    expect(result.current.composerDisabled).toBe(false);
+  });
+
+  it.each([
+    ['OUTSIDE_CONTACT_HOURS', 409, 'Fora do horário de contato'],
+    ['CONTACT_OPTED_OUT', 409, 'Contato pediu para não receber mensagens'],
+    ['MISSING_LEGAL_BASIS', 422, 'Falta registrar o consentimento'],
+    ['CONTACT_COOLDOWN', 409, 'Contato em pausa'],
+  ])('never offers reconnect for %s', (code, status, title) => {
+    const { result } = renderHook(() => useWhatsAppAvailability({ selectedTicketId: 'ticket-1' }));
+    act(() => {
+      result.current.notifyOutboundError(buildPolicyFailure(code, status, {}) as any, 'fallback');
+    });
+    expect(result.current.notice).toMatchObject({ code, title, tone: 'policy' });
+    expect(result.current.notice?.actionLabel).not.toBe('Reconectar ao WhatsApp');
+  });
+
+  it('points admins to the settings when outreach is disabled', () => {
+    const { result } = renderHook(() => useWhatsAppAvailability({ selectedTicketId: 'ticket-1', isAdmin: true }));
+    act(() => {
+      result.current.notifyOutboundError(buildPolicyFailure('OUTREACH_DISABLED', 409, {}) as any, 'fallback');
+    });
+    expect(result.current.notice).toMatchObject({ actionHref: '/settings/outreach', actionLabel: 'Abrir configurações' });
+
+    const agent = renderHook(() => useWhatsAppAvailability({ selectedTicketId: 'ticket-1', isAdmin: false }));
+    act(() => {
+      agent.result.current.notifyOutboundError(buildPolicyFailure('OUTREACH_DISABLED', 409, {}) as any, 'fallback');
+    });
+    expect(agent.result.current.notice).toMatchObject({ actionHref: null, actionLabel: null });
   });
 });

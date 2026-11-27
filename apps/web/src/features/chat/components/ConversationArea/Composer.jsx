@@ -1,5 +1,5 @@
 import { forwardRef, useCallback, useEffect, useId, useImperativeHandle, useMemo, useRef, useState } from 'react';
-import { AlertCircle, Bot, FileText, Loader2, Lock, PlugZap, RotateCcw, Send, Unplug } from 'lucide-react';
+import { AlertCircle, Bot, FileText, Loader2, Lock, PlugZap, RotateCcw, Send, ShieldAlert, Unplug } from 'lucide-react';
 import { Button } from '@/components/ui/button.jsx';
 import { useMediaQuery } from '@/hooks/use-media-query.js';
 import { cn } from '@/lib/utils.js';
@@ -44,6 +44,47 @@ const BlockedReply = ({ reason }) => {
         {reason.secondaryAction ? reason.secondaryAction : null}
         {reason.action ? reason.action : null}
       </div>
+    </div>
+  );
+};
+
+/**
+ * Aviso depois de um envio recusado. Bloqueios da Proteção do WhatsApp (`tone: 'policy'`) aparecem como
+ * aviso (não erro), com o porquê e, quando a API informa, quando dá para tentar de novo.
+ */
+const SendNotice = ({ notice }) => {
+  const isPolicy = notice.tone === 'policy';
+  const Icon = isPolicy ? ShieldAlert : AlertCircle;
+  let action = null;
+  if (notice.actionLabel && typeof notice.onAction === 'function') {
+    action = (
+      <Button type="button" size="xs" variant="outline" onClick={() => notice.onAction()}>
+        {notice.actionLabel}
+      </Button>
+    );
+  } else if (notice.actionLabel && notice.actionHref) {
+    action = (
+      <Button asChild type="button" size="xs" variant="outline">
+        <a href={notice.actionHref}>{notice.actionLabel}</a>
+      </Button>
+    );
+  }
+  return (
+    <div
+      className={cn(
+        'flex flex-wrap items-start gap-x-3 gap-y-2 rounded-md px-3 py-2.5 text-sm',
+        isPolicy ? 'bg-warning-soft text-warning-soft-foreground' : 'bg-danger-soft text-danger-soft-foreground',
+      )}
+      role="alert"
+      data-tone={isPolicy ? 'policy' : 'error'}
+    >
+      <Icon className="mt-0.5 size-4 shrink-0" aria-hidden />
+      <div className="min-w-0 flex-1">
+        <p className="font-medium">{notice.title ?? 'Mensagem não enviada'}</p>
+        {notice.description ? <p className="mt-0.5 text-xs">{notice.description}</p> : null}
+        {notice.detail ? <p className="mt-1 text-xs font-medium">{notice.detail}</p> : null}
+      </div>
+      {action}
     </div>
   );
 };
@@ -385,20 +426,7 @@ export const Composer = forwardRef(function Composer(
   return (
     <div className="@container flex flex-col gap-2">
       <TeammatesPresence typing={teammatesTyping} viewers={teammatesViewing} />
-      {notice ? (
-        <div className="flex items-start gap-3 rounded-md bg-danger-soft px-3 py-2.5 text-sm text-danger-soft-foreground" role="alert">
-          <AlertCircle className="mt-0.5 size-4 shrink-0" aria-hidden />
-          <div className="min-w-0 flex-1">
-            <p className="font-medium">{notice.title ?? 'Mensagem não enviada'}</p>
-            {notice.description ? <p className="mt-0.5 text-xs">{notice.description}</p> : null}
-          </div>
-          {notice.actionLabel && typeof notice.onAction === 'function' ? (
-            <Button type="button" size="xs" variant="outline" onClick={() => notice.onAction()}>
-              {notice.actionLabel}
-            </Button>
-          ) : null}
-        </div>
-      ) : null}
+      {notice ? <SendNotice notice={notice} /> : null}
 
       <div
         className={cn(

@@ -13,6 +13,14 @@ vi.mock('@/lib/api.js', () => ({
   apiGet: (...args) => apiGetMock(...args),
 }));
 
+const createContactConsentMock = vi.fn();
+const updateContactInssMock = vi.fn();
+
+vi.mock('@/features/outreach/api.js', () => ({
+  createContactConsent: (...args) => createContactConsentMock(...args),
+  updateContactInss: (...args) => updateContactInssMock(...args),
+}));
+
 const invalidateQueriesMock = vi.fn();
 
 vi.mock('@tanstack/react-query', async (importOriginal) => {
@@ -49,6 +57,8 @@ describe('useManualConversationLauncher', () => {
     apiPostMock.mockReset();
     apiGetMock.mockReset();
     invalidateQueriesMock.mockReset();
+    createContactConsentMock.mockReset();
+    updateContactInssMock.mockReset();
   });
 
   it('envia o payload formatado e retorna o ticket criado', async () => {
@@ -230,6 +240,80 @@ describe('useManualConversationLauncher', () => {
 
     expect(tooLong.payload).toBeNull();
     expect(tooLong.errors?.phone).toBe(MANUAL_PAYLOAD_ERRORS.phone);
+  });
+  const consent = {
+    legalBasis: 'CONSENT',
+    sourceType: 'DIRECT',
+    source: 'Formulário do site',
+    collectedAt: '2026-11-20T15:00:00.000Z',
+    consentText: 'Aceito receber contato pelo WhatsApp.',
+  };
+  const inss = { isInssBeneficiary: true, inssBenefitGrantedAt: '2026-01-10T15:00:00.000Z' };
+
+  it('registra o consentimento e o INSS antes da primeira mensagem', async () => {
+    const calls = [];
+    apiGetMock.mockResolvedValue({ data: { items: [{ id: 'contact-123', phone: '+5511988887766' }] } });
+    createContactConsentMock.mockImplementation(async () => calls.push('consent'));
+    updateContactInssMock.mockImplementation(async () => calls.push('inss'));
+    apiPostMock.mockImplementation(async (path) => {
+      calls.push(path);
+      return { queued: true, ticketId: 'ticket-1' };
+    });
+
+    const { result } = renderHook(() => useManualConversationLauncher(), { wrapper: createWrapper() });
+    await act(async () => {
+      await result.current.launch({ phone: '+55 11 98888-7766', message: 'Olá', instanceId: 'i-1', consent, inss });
+    });
+
+    expect(createContactConsentMock).toHaveBeenCalledWith('contact-123', consent);
+    expect(updateContactInssMock).toHaveBeenCalledWith('contact-123', inss);
+    expect(calls).toEqual(['consent', 'inss', '/api/contacts/contact-123/messages']);
+  });
+
+  it('não duplica o consentimento quando o envio é recusado e o atendente tenta de novo', async () => {
+    apiGetMock.mockResolvedValue({ data: { items: [{ id: 'contact-123', phone: '+5511988887766' }] } });
+    const blocked = Object.assign(new Error('Fora do horário'), {
+      status: 409,
+      payload: { success: false, error: { code: 'OUTSIDE_CONTACT_HOURS', details: { nextWindowAt: '2026-11-30T12:00:00Z' } } },
+    });
+    apiPostMock.mockRejectedValueOnce(blocked).mockResolvedValueOnce({ queued: true, ticketId: 'ticket-1' });
+
+    const { result } = renderHook(() => useManualConversationLauncher(), { wrapper: createWrapper() });
+    const payload = { phone: '+55 11 98888-7766', message: 'Olá', instanceId: 'i-1', consent, inss };
+    await act(async () => {
+      await expect(result.current.launch(payload)).rejects.toMatchObject({ payload: { error: { code: 'OUTSIDE_CONTACT_HOURS' } } });
+    });
+    await act(async () => {
+      await result.current.launch(payload);
+    });
+
+    expect(createContactConsentMock).toHaveBeenCalledTimes(1);
+    expect(apiPostMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('reconhece a mesma autorização de hoje mesmo com o horário "agora" diferente a cada tentativa', async () => {
+    apiGetMock.mockResolvedValue({ data: { items: [{ id: 'contact-123', phone: '+5511988887766' }] } });
+    const blocked = Object.assign(new Error('Aguarde'), {
+      status: 429,
+      payload: { success: false, error: { code: 'OUTREACH_PACING', details: { retryAt: '2026-11-25T13:01:30Z' } } },
+    });
+    apiPostMock.mockRejectedValueOnce(blocked).mockResolvedValueOnce({ queued: true, ticketId: 'ticket-1' });
+
+    const { result } = renderHook(() => useManualConversationLauncher(), { wrapper: createWrapper() });
+    const first = new Date(2026, 10, 25, 10, 0, 0);
+    const second = new Date(2026, 10, 25, 10, 2, 0);
+    await act(async () => {
+      await expect(
+        result.current.launch({ phone: '+55 11 98888-7766', message: 'Olá', instanceId: 'i-1', consent: { ...consent, collectedAt: first.toISOString() } }),
+      ).rejects.toBe(blocked);
+    });
+    await act(async () => {
+      await result.current.launch({ phone: '+55 11 98888-7766', message: 'Olá', instanceId: 'i-1', consent: { ...consent, collectedAt: second.toISOString() } });
+    });
+
+    expect(createContactConsentMock).toHaveBeenCalledTimes(1);
+    // Nenhum bloqueio de política é repetido automaticamente: 1 tentativa recusada + 1 nova, feita pelo atendente.
+    expect(apiPostMock).toHaveBeenCalledTimes(2);
   });
 });
 

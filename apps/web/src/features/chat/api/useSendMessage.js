@@ -1,11 +1,15 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { apiPost } from '@/lib/api.js';
 import { computeBackoffDelay } from '@/lib/rate-limit.js';
+import { isOutreachErrorCode } from '@/lib/outreach-errors.js';
 import emitInboxTelemetry from '../utils/telemetry.js';
 
 const MAX_RETRY_ATTEMPTS = 3;
 const RETRYABLE_STATUS = new Set([502, 503, 504]);
 const RETRYABLE_CODES = new Set(['BROKER_ERROR', 'BROKER_TIMEOUT', 'RATE_LIMITED']);
+// Bloqueios da Proteção do WhatsApp (OUTSIDE_CONTACT_HOURS, OUTREACH_PACING…) nunca são repetidos:
+// a API recusou de propósito e repetir só piora a reputação do número.
+const isPolicyBlock = (code) => isOutreachErrorCode(code);
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -153,6 +157,9 @@ const buildPayload = ({
 const isRetryableResult = (result) => {
   const code = typeof result?.error?.code === 'string' ? result.error.code.trim().toUpperCase() : null;
   const status = typeof result?.error?.status === 'number' ? result.error.status : null;
+  if (isPolicyBlock(code)) {
+    return { retryable: false, code, status, requestId: result?.error?.requestId ?? null };
+  }
   if ((status && RETRYABLE_STATUS.has(status)) || (code && RETRYABLE_CODES.has(code))) {
     return { retryable: true, code, status, requestId: result?.error?.requestId ?? null };
   }
@@ -175,6 +182,9 @@ const extractRequestId = (error) => {
 const shouldRetryError = (error) => {
   const status = typeof error?.status === 'number' ? error.status : null;
   const code = extractErrorCode(error);
+  if (isPolicyBlock(code)) {
+    return false;
+  }
   if (status && RETRYABLE_STATUS.has(status)) {
     return true;
   }

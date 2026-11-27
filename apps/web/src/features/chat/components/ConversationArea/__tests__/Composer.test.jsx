@@ -162,6 +162,29 @@ describe('Composer', () => {
     expect(onReopen).toHaveBeenCalledTimes(1);
   });
 
+  it('mostra bloqueio da Proteção do WhatsApp como aviso, com o porquê, o horário e o atalho', () => {
+    renderComposer({
+      notice: {
+        code: 'OUTSIDE_CONTACT_HOURS',
+        tone: 'policy',
+        title: 'Fora do horário de contato',
+        description: 'Mensagens que iniciam conversa só saem em horário comercial, para não incomodar o cliente.',
+        detail: 'Próxima janela: seg 09:00',
+        actionLabel: 'Ver saúde do número',
+        actionHref: '/channels',
+      },
+      sendError: new Error('raw'),
+    });
+
+    const alert = screen.getByRole('alert');
+    expect(alert).toHaveAttribute('data-tone', 'policy');
+    expect(alert).toHaveTextContent('Fora do horário de contato');
+    expect(alert).toHaveTextContent('Próxima janela: seg 09:00');
+    expect(screen.getByRole('link', { name: 'Ver saúde do número' })).toHaveAttribute('href', '/channels');
+    expect(screen.queryByText('raw')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /reconectar/i })).not.toBeInTheDocument();
+  });
+
   it('mantém um rascunho por conversa', async () => {
     const user = userEvent.setup();
     const first = renderComposer({ ticketId: 'ticket-a' });

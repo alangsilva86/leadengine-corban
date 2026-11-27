@@ -1,5 +1,8 @@
+import { useRef } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { apiGet, apiPost } from '@/lib/api.js';
+import { createContactConsent, updateContactInss } from '@/features/outreach/api.js';
+import { toDateInputValue } from '@/features/outreach/lib/consent.js';
 import { extractPhoneDigits, normalizePhoneE164, PHONE_MAX_DIGITS, PHONE_MIN_DIGITS } from '@ticketz/shared';
 
 export const MANUAL_PAYLOAD_LIMITS = {
@@ -103,7 +106,7 @@ const matchesPhoneDigits = (contact, digits) => {
   return metadataPhone === digits;
 };
 
-const findContactByPhone = async (digits) => {
+export const findContactByPhone = async (digits) => {
   if (!digits) {
     return null;
   }
@@ -165,10 +168,13 @@ const ensureContactForPhone = async ({ digits, phoneE164 }) => {
 
 export const useManualConversationLauncher = () => {
   const queryClient = useQueryClient();
+  // Autorizações já gravadas nesta sessão (por contato): se o envio for recusado (ex.: fora do horário)
+  // e o atendente tentar de novo, não duplicamos o registro de consentimento.
+  const recordedConsentsRef = useRef(new Map());
 
   const mutation = useMutation({
     mutationKey: ['lead-inbox', 'manual-conversation'],
-    mutationFn: async ({ phone, message, instanceId }) => {
+    mutationFn: async ({ phone, message, instanceId, consent = null, inss = null }) => {
       const validation = validateManualPayload({ phone, message, instanceId });
 
       if (!validation.payload) {
@@ -189,6 +195,22 @@ export const useManualConversationLauncher = () => {
       const { contact, phoneE164: resolvedPhone } = await ensureContactForPhone({ digits: digitsToUse, phoneE164 });
       if (!contact?.id) {
         throw new Error('Não foi possível localizar o contato para o envio manual.');
+      }
+
+      // Primeiro contato: registra a autorização (LGPD) e os dados do INSS antes de enviar.
+      if (consent) {
+        // A data de hoje vira "agora" no corpo (muda a cada tentativa): compara pelo dia, não pelo horário.
+        const fingerprint = JSON.stringify({
+          ...consent,
+          collectedAt: consent.collectedAt ? toDateInputValue(new Date(consent.collectedAt)) : null,
+        });
+        if (recordedConsentsRef.current.get(contact.id) !== fingerprint) {
+          await createContactConsent(contact.id, consent);
+          recordedConsentsRef.current.set(contact.id, fingerprint);
+        }
+      }
+      if (inss) {
+        await updateContactInss(contact.id, inss);
       }
 
       const idempotencyKey = generateIdempotencyKey();

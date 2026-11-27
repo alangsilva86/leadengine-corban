@@ -1,3 +1,11 @@
+import { OUTREACH_ERROR_COPY, resolveOutreachErrorCopy } from '@/lib/outreach-errors.js';
+
+// Bloqueios da Proteção do WhatsApp (consentimento, horário, limites): não são falhas de conexão
+// nem podem ser repetidos automaticamente. O texto vive em lib/outreach-errors.js.
+const OUTREACH_ERRORS = Object.fromEntries(
+  Object.entries(OUTREACH_ERROR_COPY).map(([code, copy]) => [code, { code, ...copy }]),
+);
+
 const NORMALIZED_WHATSAPP_ERRORS = {
   INSTANCE_NOT_CONNECTED: {
     code: 'INSTANCE_NOT_CONNECTED',
@@ -24,6 +32,7 @@ const NORMALIZED_WHATSAPP_ERRORS = {
     title: 'WhatsApp não configurado',
     description: 'Conecte um número de WhatsApp para enviar mensagens.',
   },
+  ...OUTREACH_ERRORS,
 };
 
 export const normalizeWhatsAppErrorCode = (code) => {
@@ -34,8 +43,21 @@ export const normalizeWhatsAppErrorCode = (code) => {
   return normalized.length > 0 ? normalized : null;
 };
 
-export const resolveWhatsAppErrorCopy = (code, fallbackMessage) => {
+/**
+ * Texto amigável para um código de erro de envio.
+ * `details` (opcional) vem de `error.payload.error.details`; nos bloqueios de política vira a linha `detail`
+ * ("Próxima janela: seg 09:00", "Disponível de novo em 1 min 20 s"…).
+ * @param {unknown} code
+ * @param {string | null} [fallbackMessage]
+ * @param {Record<string, unknown> | null} [details]
+ * @param {{ now?: number | Date }} [options]
+ */
+export const resolveWhatsAppErrorCopy = (code, fallbackMessage, details = null, options = {}) => {
   const normalized = normalizeWhatsAppErrorCode(code);
+  const outreach = normalized ? resolveOutreachErrorCopy(normalized, details, options) : null;
+  if (outreach) {
+    return outreach;
+  }
   if (!normalized) {
     return {
       code: null,

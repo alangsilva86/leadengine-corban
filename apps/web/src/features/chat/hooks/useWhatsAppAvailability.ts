@@ -3,15 +3,54 @@ import { toast } from 'sonner';
 
 import { resolveWhatsAppErrorCopy } from '../../whatsapp/utils/whatsapp-error-codes.js';
 
+interface WhatsAppErrorPayloadLike {
+  code?: string | null;
+  recoveryHint?: string | null;
+  requestId?: string | null;
+  error?: {
+    code?: string | null;
+    recoveryHint?: string | null;
+    requestId?: string | null;
+    queuedMessageId?: string | null;
+    details?: Record<string, unknown> | null;
+  } | null;
+}
+
 interface WhatsAppErrorLike {
-  payload?: { code?: string | null } | null;
+  payload?: WhatsAppErrorPayloadLike | null;
+  error?: { code?: string | null; details?: Record<string, unknown> | null } | null;
   code?: string | null;
   message?: string | null;
+  requestId?: string | null;
+  details?: Record<string, unknown> | null;
 }
 
 interface UseWhatsAppAvailabilityInput {
   selectedTicketId?: string | null;
+  /** Administradores recebem o atalho para Configurações → Proteção do WhatsApp. */
+  isAdmin?: boolean;
 }
+
+type ErrorCopy = {
+  code: string | null;
+  title: string | null;
+  description: string | null;
+  /** Linha extra dos bloqueios de política: "Próxima janela: seg 09:00". */
+  detail?: string | null;
+  kind?: string;
+};
+
+export type ComposerNotice = ErrorCopy & {
+  requestId?: string | null;
+  action?: string | null;
+  actionLabel?: string | null;
+  /** Link interno para a ação (ex.: "/channels"). */
+  actionHref?: string | null;
+  /** `policy` = bloqueio da Proteção do WhatsApp (aviso), não falha. */
+  tone?: 'error' | 'policy';
+  queuedMessageId?: string | null;
+  timestamp?: string;
+};
 
 // Só oferecemos "Reconectar ao WhatsApp" quando a falha é de conexão do número/broker.
 const CONNECTION_ERROR_CODES = new Set([
@@ -26,15 +65,37 @@ const CONNECTION_ERROR_CODES = new Set([
 const isConnectionError = (code: string | null | undefined) =>
   typeof code === 'string' && (CONNECTION_ERROR_CODES.has(code) || code.startsWith('BROKER_') || code.startsWith('INSTANCE_'));
 
-export const useWhatsAppAvailability = ({ selectedTicketId }: UseWhatsAppAvailabilityInput) => {
-  const [unavailability, setUnavailability] = useState<ReturnType<typeof resolveWhatsAppErrorCopy> | null>(null);
-  const [notice, setNotice] = useState<(ReturnType<typeof resolveWhatsAppErrorCopy> & {
-    requestId?: string | null;
-    action?: string | null;
-    actionLabel?: string | null;
-    queuedMessageId?: string | null;
-    timestamp?: string;
-  }) | null>(null);
+// Bloqueios ligados ao estado do número: a página de números mostra a "Saúde do número".
+const NUMBER_HEALTH_CODES = new Set(['NUMBER_RESTRICTED', 'NUMBER_TOO_NEW', 'OUTREACH_DAILY_CAP_REACHED', 'OUTREACH_PACING']);
+
+const pickString = (...values: unknown[]): string | null => {
+  for (const value of values) {
+    if (typeof value === 'string' && value.trim()) return value;
+  }
+  return null;
+};
+
+const pickDetails = (error: WhatsAppErrorLike | null | undefined): Record<string, unknown> | null => {
+  const candidates = [error?.payload?.error?.details, error?.error?.details, error?.details];
+  for (const candidate of candidates) {
+    if (candidate && typeof candidate === 'object') return candidate;
+  }
+  return null;
+};
+
+const resolvePolicyAction = (code: string | null, isAdmin: boolean) => {
+  if (code && NUMBER_HEALTH_CODES.has(code)) {
+    return { actionLabel: 'Ver saúde do número', actionHref: '/channels' };
+  }
+  if (code === 'OUTREACH_DISABLED' && isAdmin) {
+    return { actionLabel: 'Abrir configurações', actionHref: '/settings/outreach' };
+  }
+  return { actionLabel: null, actionHref: null };
+};
+
+export const useWhatsAppAvailability = ({ selectedTicketId, isAdmin = false }: UseWhatsAppAvailabilityInput) => {
+  const [unavailability, setUnavailability] = useState<ComposerNotice | null>(null);
+  const [notice, setNotice] = useState<ComposerNotice | null>(null);
 
   useEffect(() => {
     setUnavailability(null);
@@ -47,43 +108,55 @@ export const useWhatsAppAvailability = ({ selectedTicketId }: UseWhatsAppAvailab
   }, []);
 
   const notifyOutboundError = useCallback(
-    (error: WhatsAppErrorLike | null | undefined, fallbackMessage: string) => {
+    (error: WhatsAppErrorLike | null | undefined, fallbackMessage: string): ComposerNotice => {
       const fallback = fallbackMessage || 'Não foi possível enviar a mensagem.';
-      const rawCode =
-        error?.payload?.code ?? (error as any)?.payload?.error?.code ?? (error as any)?.error?.code ?? error?.code ?? null;
-      const copy = resolveWhatsAppErrorCopy(rawCode, error?.message ?? fallback);
+      const rawCode = pickString(error?.payload?.code, error?.payload?.error?.code, error?.error?.code, error?.code);
+      const details = pickDetails(error);
+      const copy = resolveWhatsAppErrorCopy(rawCode, error?.message ?? fallback, details) as ErrorCopy;
+      const timestamp = new Date().toISOString();
+
+      // Bloqueio de política (consentimento, horário, limites): aviso com o porquê, nunca "erro de conexão".
+      if (copy.kind === 'policy') {
+        const title = copy.title ?? 'Envio não permitido agora';
+        const description = copy.description ?? fallback;
+        const detail = copy.detail ?? null;
+        toast.warning(title, { description: detail ? `${description} ${detail}.` : description });
+        const banner: ComposerNotice = {
+          ...copy,
+          title,
+          description,
+          detail,
+          tone: 'policy',
+          requestId: null,
+          action: null,
+          ...resolvePolicyAction(copy.code, isAdmin),
+          queuedMessageId: null,
+          timestamp,
+        };
+        setNotice(banner);
+        setUnavailability(null);
+        return banner;
+      }
+
       const title = copy.title ?? 'Mensagem não enviada';
-      const recoveryHint =
-        typeof error?.payload?.recoveryHint === 'string'
-          ? error.payload.recoveryHint
-          : typeof error?.payload?.error?.recoveryHint === 'string'
-            ? error.payload.error.recoveryHint
-            : null;
-      const requestId =
-        typeof error?.payload?.error?.requestId === 'string'
-          ? error.payload.error.requestId
-          : typeof error?.payload?.requestId === 'string'
-            ? error.payload.requestId
-            : error?.requestId ?? null;
-      const description =
-        recoveryHint ?? copy.description ?? fallback;
+      const recoveryHint = pickString(error?.payload?.recoveryHint, error?.payload?.error?.recoveryHint);
+      const requestId = pickString(error?.payload?.error?.requestId, error?.payload?.requestId, error?.requestId);
+      const description = recoveryHint ?? copy.description ?? fallback;
       const enrichedDescription = requestId ? `${description} (ID: ${requestId})` : description;
 
       toast.error(title, { description: enrichedDescription });
 
       const offerReconnect = isConnectionError(copy.code);
-      const banner = {
+      const banner: ComposerNotice = {
         ...copy,
         title,
         description: enrichedDescription,
+        tone: 'error',
         requestId,
-        action: offerReconnect ? ('refresh_instances' as const) : null,
+        action: offerReconnect ? 'refresh_instances' : null,
         actionLabel: offerReconnect ? 'Reconectar ao WhatsApp' : null,
-        queuedMessageId:
-          typeof error?.payload?.error?.queuedMessageId === 'string'
-            ? error.payload.error.queuedMessageId
-            : null,
-        timestamp: new Date().toISOString(),
+        queuedMessageId: pickString(error?.payload?.error?.queuedMessageId),
+        timestamp,
       };
 
       setNotice(banner);
@@ -91,7 +164,7 @@ export const useWhatsAppAvailability = ({ selectedTicketId }: UseWhatsAppAvailab
 
       return banner;
     },
-    []
+    [isAdmin]
   );
 
   return {

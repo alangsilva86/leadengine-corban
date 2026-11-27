@@ -7,6 +7,8 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { ToggleGroup, ToggleGroupItem } from '@/components/ui/toggle-group.jsx';
 import { cn } from '@/lib/utils.js';
 
+import NumberHealthIndicator from '@/features/outreach/components/NumberHealthIndicator.jsx';
+
 import NumberActionsMenu, { type NumberAction } from './NumberActionsMenu';
 import NumberStatusBadge from './NumberStatusBadge';
 import type { WhatsAppNumber } from '../../hooks/useWhatsAppNumbers';
@@ -19,10 +21,14 @@ type StatusFilter = 'all' | 'connected' | 'attention';
 const formatCount = (value: number | null) =>
   typeof value === 'number' ? new Intl.NumberFormat('pt-BR').format(value) : '—';
 
+/** Saúde do número (GET /api/outreach/instances/:id/health) por id. */
+export type NumberHealthMap = Record<string, { status: 'loading' | 'ready' | 'error'; data: any }>;
+
 interface NumbersListProps {
   numbers: WhatsAppNumber[];
   busyNumberId?: string | null;
   onAction: (action: NumberAction, number: WhatsAppNumber) => void;
+  health?: NumberHealthMap | null;
 }
 
 const PrimaryAction = ({
@@ -55,7 +61,8 @@ const PrimaryAction = ({
   );
 };
 
-const NumbersList = ({ numbers, busyNumberId = null, onAction }: NumbersListProps) => {
+const NumbersList = ({ numbers, busyNumberId = null, onAction, health = null }: NumbersListProps) => {
+  const showHealth = Boolean(health);
   const [query, setQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const showFilters = numbers.length > FILTERS_THRESHOLD;
@@ -130,6 +137,7 @@ const NumbersList = ({ numbers, busyNumberId = null, onAction }: NumbersListProp
                   <TableHead className="pl-5">Nome</TableHead>
                   <TableHead>Número</TableHead>
                   <TableHead>Status</TableHead>
+                  {showHealth ? <TableHead className="whitespace-nowrap">Saúde do número</TableHead> : null}
                   <TableHead className="text-right">Enviadas</TableHead>
                   <TableHead>Última atividade</TableHead>
                   <TableHead className="pr-5 text-right">
@@ -157,6 +165,15 @@ const NumbersList = ({ numbers, busyNumberId = null, onAction }: NumbersListProp
                       <TableCell>
                         <NumberStatusBadge status={number.status} />
                       </TableCell>
+                      {showHealth ? (
+                        <TableCell className="min-w-[9rem]">
+                          {number.isSessionOnly ? (
+                            <span className="text-xs text-subtle-foreground">—</span>
+                          ) : (
+                            <NumberHealthIndicator entry={health?.[number.id] ?? null} />
+                          )}
+                        </TableCell>
+                      ) : null}
                       <TableCell className="text-right tabular-nums text-muted-foreground">
                         {formatCount(number.sentCount)}
                       </TableCell>
@@ -197,6 +214,12 @@ const NumbersList = ({ numbers, busyNumberId = null, onAction }: NumbersListProp
                       {number.lastActivityLabel ? `Ativo ${number.lastActivityLabel}` : null}
                     </span>
                   </div>
+                  {showHealth && !number.isSessionOnly ? (
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs text-muted-foreground">Saúde do número</span>
+                      <NumberHealthIndicator entry={health?.[number.id] ?? null} />
+                    </div>
+                  ) : null}
                   {number.status.action && number.status.action !== 'details' ? (
                     <PrimaryAction number={number} onAction={onAction} disabled={busy} className="w-full" />
                   ) : null}

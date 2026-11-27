@@ -1,3 +1,5 @@
+import { resolveOutreachErrorFromError } from './outreach-errors.js';
+
 /**
  * Mensagens de erro em pt-BR para o usuário final.
  * Nunca mostre `statusText` ("Not Found", "Service Unavailable") nem códigos crus na interface.
@@ -47,6 +49,11 @@ export const getStatusMessage = (status) => {
  */
 export const getFriendlyErrorMessage = (error, fallback = GENERIC_MESSAGE) => {
   if (!error) return fallback;
+  // Bloqueios da Proteção do WhatsApp: o porquê + quando dá para tentar de novo (se a API informar).
+  const outreach = resolveOutreachErrorFromError(error);
+  if (outreach) {
+    return outreach.detail ? `${outreach.description} ${outreach.detail}.` : outreach.description;
+  }
   const apiMessage = error?.payload?.error?.message ?? error?.message;
   if (!isTechnicalMessage(apiMessage)) {
     return apiMessage.trim();

@@ -284,8 +284,9 @@ export interface ChatCommandCenterContainerProps {
 }
 
 export const ChatCommandCenterContainer = ({ tenantId: tenantIdProp, currentUser: currentUserProp }: ChatCommandCenterContainerProps) => {
-  const authUser = useOptionalAuthUser() as { id?: string | null; name?: string | null } | null;
+  const authUser = useOptionalAuthUser() as { id?: string | null; name?: string | null; role?: string | null } | null;
   const currentUser = currentUserProp ?? authUser ?? null;
+  const isAdmin = ((currentUserProp as { role?: string | null } | null | undefined)?.role ?? authUser?.role ?? null) === 'ADMIN';
   const tenantId = tenantIdProp ?? getTenantId() ?? 'demo-tenant';
   // Em telas estreitas a lista é a primeira tela: nada abre sozinho.
   const isWideLayout = useMediaQuery('(min-width: 1024px)');
@@ -467,7 +468,7 @@ export const ChatCommandCenterContainer = ({ tenantId: tenantIdProp, currentUser
   // `/inbox?contactId=...` (links "Abrir conversa" do CRM/Contatos).
   const contactLink = useContactDeepLink({ enabled: Boolean(tenantId), onSelectTicket: controller.selectTicket });
   const contactLinkContact = (contactLink.contact ?? null) as { name?: string | null; phone?: string | null } | null;
-  const availability = useWhatsAppAvailability({ selectedTicketId: controller.selectedTicketId });
+  const availability = useWhatsAppAvailability({ selectedTicketId: controller.selectedTicketId, isAdmin });
   const fieldUpdaters = useTicketFieldUpdaters({
     controller,
     selectedTicket,

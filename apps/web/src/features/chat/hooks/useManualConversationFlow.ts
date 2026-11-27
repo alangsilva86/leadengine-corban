@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import type { OutboundMessageResponse } from '@ticketz/contracts';
 
 import { useManualConversationLauncher } from './useManualConversationLauncher.js';
+import { resolveOutreachErrorFromError } from '../../../lib/outreach-errors.js';
 
 const MANUAL_CONVERSATION_TOAST_ID = 'manual-conversation';
 
@@ -18,6 +19,10 @@ interface ManualConversationPayload {
   phone: string;
   message: string;
   instanceId: string;
+  /** Registro de consentimento (POST /api/contacts/:id/consents) enviado antes da primeira mensagem. */
+  consent?: Record<string, unknown> | null;
+  /** Campos do INSS (PATCH /api/contacts/:id). */
+  inss?: { isInssBeneficiary: boolean; inssBenefitGrantedAt: string | null } | null;
 }
 
 interface ManualConversationResult {
@@ -41,6 +46,18 @@ export const useManualConversationFlow = ({ controller }: UseManualConversationF
       setDialogOpen(false);
     }
   }, [launcher.isAvailable]);
+
+  // Ao fechar o diálogo, esquece a recusa anterior: reabrir não pode mostrar o bloqueio de outra tentativa
+  // (ex.: "Início de conversas desativado" depois que o admin já ativou, ou o horário de outro contato).
+  const resetLauncherRef = useRef(launcher.reset);
+  resetLauncherRef.current = launcher.reset;
+  const wasOpenRef = useRef(isDialogOpen);
+  useEffect(() => {
+    if (wasOpenRef.current && !isDialogOpen) {
+      resetLauncherRef.current?.();
+    }
+    wasOpenRef.current = isDialogOpen;
+  }, [isDialogOpen]);
 
   const openDialog = useCallback(() => setDialogOpen(true), []);
   const closeDialog = useCallback(() => setDialogOpen(false), []);
@@ -71,6 +88,17 @@ export const useManualConversationFlow = ({ controller }: UseManualConversationF
         const result = await launcher.launch(payload);
         return result;
       } catch (error) {
+        // Bloqueio da Proteção do WhatsApp: aviso com o porquê (e quando tentar de novo), não "erro".
+        const policy = resolveOutreachErrorFromError(error);
+        if (policy) {
+          toast.warning(policy.title, {
+            id: MANUAL_CONVERSATION_TOAST_ID,
+            description: policy.detail ? `${policy.description} ${policy.detail}.` : policy.description,
+            position: 'bottom-right',
+          });
+          throw error;
+        }
+
         const message = error instanceof Error ? error.message : 'Não foi possível iniciar a conversa.';
         const description = launcher.unavailableReason && launcher.unavailableReason !== message ? launcher.unavailableReason : undefined;
 

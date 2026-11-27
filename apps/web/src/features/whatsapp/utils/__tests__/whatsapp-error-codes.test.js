@@ -54,4 +54,11 @@ describe('WhatsApp error copy helpers', () => {
       description: fallback,
     });
   });
+  it('includes the outreach policy codes with details-based copy', () => {
+    expect(getAllWhatsAppErrorCodes()).toEqual(expect.arrayContaining(['OUTREACH_DISABLED', 'NUMBER_RESTRICTED', 'OUTREACH_PACING']));
+    expect(isNormalizedWhatsAppError('contact_opted_out')).toBe(true);
+    const now = new Date(2026, 10, 25, 10, 0, 0);
+    const copy = resolveWhatsAppErrorCopy('OUTREACH_PACING', 'fallback', { retryAt: new Date(now.getTime() + 45_000).toISOString() }, { now });
+    expect(copy).toMatchObject({ code: 'OUTREACH_PACING', kind: 'policy', retryable: false, detail: 'Disponível de novo em 45 s' });
+  });
 });

@@ -15,10 +15,15 @@ import { ScrollArea } from '@/components/ui/scroll-area.jsx';
 import { Activity, RotateCw } from 'lucide-react';
 import { EmptyState } from '@/components/page/EmptyState.jsx';
 import { getFriendlyErrorMessage } from '@/lib/errors.js';
+import { getEnvVar } from '@/lib/runtime-env.js';
 import { formatDateTime, useBaileysEvents } from './hooks/useBaileysEvents.ts';
 
 const LIMIT_OPTIONS = [20, 50, 100, 150];
-const STATUS_PAGE_URL = 'https://status.leadengine.com.br';
+// Página de status opcional (variável de build). Sem valor, o botão "Ver status do serviço" não aparece.
+const STATUS_PAGE_URL = (() => {
+  const value = String(getEnvVar('VITE_STATUS_PAGE_URL', '') ?? '').trim();
+  return /^https?:\/\//i.test(value) ? value : '';
+})();
 
 const DIRECTION_LABEL = { inbound: 'Recebida', outbound: 'Enviada' };
 const directionTone = {
@@ -223,11 +228,13 @@ const BaileysLogs = () => {
               <RotateCw aria-hidden="true" />
               {loading ? 'Recarregando…' : 'Tentar novamente'}
             </Button>
-            <Button asChild size="sm" variant="ghost">
-              <a href={STATUS_PAGE_URL} target="_blank" rel="noreferrer">
-                Ver status do serviço
-              </a>
-            </Button>
+            {STATUS_PAGE_URL ? (
+              <Button asChild size="sm" variant="ghost">
+                <a href={STATUS_PAGE_URL} target="_blank" rel="noreferrer">
+                  Ver status do serviço
+                </a>
+              </Button>
+            ) : null}
           </div>
           {typeof error.status === 'number' || error.requestId || error.payload ? (
             <details className="text-xs">

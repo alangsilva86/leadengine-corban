@@ -13,6 +13,11 @@ const diagnosticsEnabledMock = vi.hoisted(() => vi.fn(() => false));
 
 vi.mock('@/lib/features.js', () => ({ isDiagnosticsEnabled: diagnosticsEnabledMock }));
 
+const healthByIdMock = vi.hoisted(() => ({ current: {} }));
+vi.mock('@/features/outreach/hooks/useInstancesHealth.js', () => ({
+  useInstancesHealth: () => ({ byId: healthByIdMock.current, refresh: vi.fn() }),
+}));
+
 vi.mock('../hooks/useWhatsAppNumbers', () => ({
   __esModule: true,
   default: useWhatsAppNumbersMock,
@@ -92,6 +97,33 @@ const renderPage = (initialEntry = '/channels') =>
 describe('WhatsAppConnect', () => {
   beforeEach(() => {
     useWhatsAppNumbersMock.mockReset();
+    healthByIdMock.current = {};
+  });
+
+  it('mostra a saúde de cada número: primeiros contatos do dia e pausas', async () => {
+    healthByIdMock.current = {
+      n1: { status: 'ready', data: { firstContactsToday: 5, dailyLimit: 20, capStatus: 'NONE', replyRate7d: 0.18, paused: null, hardStop: null, firstConnectedAt: '2026-01-01T00:00:00Z' } },
+      n2: {
+        status: 'ready',
+        data: { firstContactsToday: 3, dailyLimit: 20, capStatus: 'NONE', replyRate7d: 0.04, paused: { reason: 'LOW_REPLY_RATE', until: null }, hardStop: null, firstConnectedAt: '2026-01-01T00:00:00Z' },
+      },
+    };
+    const second = buildNumber({ id: 'n2', name: 'Comercial 2', phone: '+55 11 90000-0000' });
+    useWhatsAppNumbersMock.mockReturnValue(baseHook({ numbers: [buildNumber(), second] }));
+    const user = userEvent.setup();
+    renderPage();
+
+    const table = screen.getByRole('table');
+    expect(within(table).getByRole('columnheader', { name: 'Saúde do número' })).toBeInTheDocument();
+    expect(within(table).getByText('Saudável')).toBeInTheDocument();
+    expect(within(table).getByText('5 de 20 primeiros contatos hoje')).toBeInTheDocument();
+    expect(within(table).getByText('Pausado')).toBeInTheDocument();
+
+    await user.click(within(table).getByRole('button', { name: 'Comercial 2' }));
+    const sheet = await screen.findByRole('dialog');
+    expect(within(sheet).getByRole('heading', { name: 'Saúde do número' })).toBeInTheDocument();
+    expect(within(sheet).getByText(/Poucas pessoas responderam/)).toBeInTheDocument();
+    expect(within(sheet).getByText('4%')).toBeInTheDocument();
   });
 
   it('sem números mostra só o estado vazio focado, com uma única ação principal', async () => {

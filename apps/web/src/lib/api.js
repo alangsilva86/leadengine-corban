@@ -2,6 +2,7 @@ import { getAuthToken, getTenantId, onAuthTokenChange, onTenantIdChange } from '
 import { computeBackoffDelay, parseRetryAfterMs } from './rate-limit.js';
 import { getEnvVar } from './runtime-env.js';
 import { getStatusMessage } from './errors.js';
+import { isOutreachErrorCode } from './outreach-errors.js';
 
 const shouldUseSameOriginBase = (rawValue) => {
   // Only opt into same-origin when explicitly requested via the env value.
@@ -255,7 +256,11 @@ const runWithRateLimit = async (key, task) => {
       return result;
     } catch (error) {
       const status = error?.status ?? error?.statusCode ?? error?.response?.status;
-      if (typeof status === 'number' && (status === 429 || status === 503 || status >= 500)) {
+      // Bloqueios da Proteção do WhatsApp (ex.: 429 OUTREACH_PACING, CONTACT_FOLLOW_UP_TOO_SOON) são regra
+      // de negócio, não sobrecarga: não seguram as próximas chamadas para o mesmo caminho (um Retry-After de
+      // 72 h travaria até as respostas daquela conversa).
+      const isPolicyBlock = isOutreachErrorCode(error?.payload?.error?.code ?? error?.payload?.code);
+      if (!isPolicyBlock && typeof status === 'number' && (status === 429 || status === 503 || status >= 500)) {
         const retryAfterMs = parseRetryAfterMs(
           error?.retryAfter ?? error?.payload?.retryAfter ?? error?.rateLimitDelayMs ?? null
         );

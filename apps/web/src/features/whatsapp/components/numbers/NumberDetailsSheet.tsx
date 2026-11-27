@@ -9,6 +9,7 @@ import { Sheet, SheetContent, SheetDescription, SheetFooter, SheetHeader, SheetT
 import NumberStatusBadge from './NumberStatusBadge';
 import { diagnosticsHref, type NumberAction } from './NumberActionsMenu';
 import SafetyTipsPopover from '../SafetyTips';
+import NumberHealthPanel from '@/features/outreach/components/NumberHealthPanel.jsx';
 import { formatTimestampLabel } from '../../lib/formatting';
 import type { WhatsAppNumber } from '../../hooks/useWhatsAppNumbers';
 
@@ -16,6 +17,8 @@ interface NumberDetailsSheetProps {
   number: WhatsAppNumber | null;
   onOpenChange: (open: boolean) => void;
   onAction: (action: NumberAction, number: WhatsAppNumber) => void;
+  /** Saúde do número (GET /api/outreach/instances/:id/health). */
+  health?: { status: 'loading' | 'ready' | 'error'; data: any } | null;
 }
 
 const DetailRow = ({ label, children }: { label: string; children: ReactNode }) => (
@@ -26,7 +29,7 @@ const DetailRow = ({ label, children }: { label: string; children: ReactNode }) 
 );
 
 /** Detalhes de um número com as ações disponíveis para o status atual. */
-const NumberDetailsSheet = ({ number, onOpenChange, onAction }: NumberDetailsSheetProps) => {
+const NumberDetailsSheet = ({ number, onOpenChange, onAction, health = null }: NumberDetailsSheetProps) => {
   const open = Boolean(number);
   const status = number?.status;
   const showConnect = Boolean(number && status && !status.isConnected && status.key !== 'connecting' && !number.isSessionOnly);
@@ -71,6 +74,8 @@ const NumberDetailsSheet = ({ number, onOpenChange, onAction }: NumberDetailsShe
                   {typeof number.sentCount === 'number' ? new Intl.NumberFormat('pt-BR').format(number.sentCount) : '—'}
                 </DetailRow>
               </dl>
+
+              {!number.isSessionOnly ? <NumberHealthPanel entry={health} /> : null}
 
               {isDiagnosticsEnabled() ? (
                 <div className="space-y-2 rounded-lg border border-border bg-surface-sunken p-4">

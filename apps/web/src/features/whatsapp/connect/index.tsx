@@ -15,6 +15,7 @@ import NumbersEmptyState from '../components/numbers/NumbersEmptyState';
 import NumbersList from '../components/numbers/NumbersList';
 import RemoveNumberDialog, { type RemoveMode } from '../components/numbers/RemoveNumberDialog';
 import type { NumberAction } from '../components/numbers/NumberActionsMenu';
+import { useInstancesHealth } from '@/features/outreach/hooks/useInstancesHealth.js';
 
 const plural = (count: number, singular: string, pluralForm: string) => `${count} ${count === 1 ? singular : pluralForm}`;
 
@@ -55,6 +56,12 @@ const WhatsAppConnect = () => {
     [detailsId, numbers.numbers],
   );
   const suggestedName = useMemo(() => suggestNumberName(numbers.numbers), [numbers.numbers]);
+  // Saúde do número (Proteção do WhatsApp): só números cadastrados, não sessões soltas.
+  const healthIds = useMemo(
+    () => numbers.numbers.filter((item) => !item.isSessionOnly).map((item) => item.id),
+    [numbers.numbers],
+  );
+  const health = useInstancesHealth(healthIds);
 
   const openConnect = useCallback((target: WhatsAppNumber | null = null) => {
     setDetailsId(null);
@@ -136,7 +143,10 @@ const WhatsAppConnect = () => {
             variant="ghost"
             size="icon"
             aria-label="Atualizar lista"
-            onClick={() => void numbers.refresh()}
+            onClick={() => {
+              void numbers.refresh();
+              void health.refresh();
+            }}
             disabled={numbers.loading}
           >
             <RefreshCw aria-hidden="true" className={cn(numbers.loading && 'animate-spin')} />
@@ -178,7 +188,7 @@ const WhatsAppConnect = () => {
             </Button>
           </div>
         ) : null}
-        <NumbersList numbers={numbers.numbers} busyNumberId={numbers.busyNumberId} onAction={handleAction} />
+        <NumbersList numbers={numbers.numbers} busyNumberId={numbers.busyNumberId} onAction={handleAction} health={health.byId} />
       </div>
     );
   }
@@ -211,6 +221,7 @@ const WhatsAppConnect = () => {
           if (!value) setDetailsId(null);
         }}
         onAction={handleAction}
+        health={detailsNumber ? health.byId[detailsNumber.id] ?? null : null}
       />
 
       <RemoveNumberDialog
