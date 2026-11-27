@@ -247,7 +247,11 @@ describe('primeiro contato: checagens 2–12 na ordem', () => {
   it('6: lembrete só 72 h depois (429) e pausa de 90 dias após 2 sem resposta (409)', async () => {
     const db = seed();
     addEvent(db, 'FIRST_CONTACT_SENT', ago(10 * HOUR), { instanceId: 'other-instance' });
-    const tooSoon = await expectBlocked(evaluate(), 'CONTACT_FOLLOW_UP_TOO_SOON', { retryAt: new Date(NOW.getTime() + 62 * HOUR).toISOString() });
+    const tooSoon = await expectBlocked(evaluate(), 'CONTACT_FOLLOW_UP_TOO_SOON', {
+      retryAt: new Date(NOW.getTime() + 62 * HOUR).toISOString(),
+      unanswered: 1,
+      followUpHours: 72,
+    });
     expect(tooSoon.status).toBe(429);
     addEvent(db, 'REENGAGEMENT_SENT', ago(9 * HOUR));
     const cooldown = await expectBlocked(evaluate(), 'CONTACT_COOLDOWN');
@@ -255,6 +259,15 @@ describe('primeiro contato: checagens 2–12 na ordem', () => {
     // Uma resposta do contato zera a contagem.
     addInbound(db, ago(HOUR), { ticketId: 'old-ticket' });
     await expect(evaluate()).resolves.toMatchObject({ kind: 'REENGAGEMENT' });
+  });
+
+  it('6: o lembrete devolve o intervalo efetivo do tenant (followUpHours configurado)', async () => {
+    const db = seed({ outreach: { ...ENABLED_OUTREACH, limits: { followUpHours: 96 } } });
+    addEvent(db, 'FIRST_CONTACT_SENT', ago(10 * HOUR));
+    await expectBlocked(evaluate(), 'CONTACT_FOLLOW_UP_TOO_SOON', {
+      retryAt: new Date(NOW.getTime() + 86 * HOUR).toISOString(),
+      followUpHours: 96,
+    });
   });
 
   it('7–8: bloqueio total e pausas (463, timelock, cota, evento que sobrevive a metadata sobrescrito)', async () => {

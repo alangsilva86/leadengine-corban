@@ -15,6 +15,7 @@ import type { NormalizedMessagePayload, OutboundMessageError, OutboundMessageRes
 import type { PolicyPurpose } from '../outreach/policy';
 import type { OutboundContentSummary } from '../outreach/content';
 import { summarizeOutboundContent } from '../outreach/summarize-content';
+import { assertOutboundMediaUrlAllowed } from '../whatsapp-media-url-policy';
 
 type EmitMessageUpdatedEventsFn = (
   tenantId: string,
@@ -332,6 +333,8 @@ export const createWhatsAppSendModule = (deps: WhatsAppSendModuleDeps) => {
     }: SendOnTicketParams,
     dependencies: WhatsAppTransportDependencies = {}
   ): Promise<OutboundMessageResponse> => {
+    // SSRF: recusa cedo (400 MEDIA_URL_NOT_ALLOWED); send-message.ts confere de novo no ponto único de despacho.
+    assertOutboundMediaUrlAllowed(payload.mediaUrl);
     let resolvedTenantId = tenantId ?? null;
     let ticket: Ticket | null = null;
 
@@ -477,6 +480,8 @@ export const createWhatsAppSendModule = (deps: WhatsAppSendModuleDeps) => {
     }: SendToContactParams,
     dependencies: WhatsAppTransportDependencies = {}
   ): Promise<OutboundMessageResponse> => {
+    // Antes de criar o ticket: uma mídia recusada não deixa ticket vazio para trás.
+    assertOutboundMediaUrlAllowed(payload.mediaUrl);
     const contact = await prisma.contact.findFirst({ where: { id: contactId, tenantId } });
 
     if (!contact) {
@@ -577,6 +582,8 @@ export const createWhatsAppSendModule = (deps: WhatsAppSendModuleDeps) => {
     }: SendAdHocParams,
     dependencies: WhatsAppTransportDependencies = {}
   ): Promise<OutboundMessageResponse> => {
+    // Antes de criar contato/ticket (SSRF; ver sendToContact).
+    assertOutboundMediaUrlAllowed(payload.mediaUrl);
     const instance = await prisma.whatsAppInstance.findUnique({ where: { id: instanceId } });
 
     if (!instance) {

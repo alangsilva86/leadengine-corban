@@ -155,9 +155,25 @@ describe('GET /api/outreach/instances/:id/health', () => {
       replyRate7d: null,
       possibleBlockRate: null,
       firstConnectedAt: '2026-10-01T00:00:00.000Z',
+      newNumberHours: 72,
+      newNumberUntil: '2026-10-04T00:00:00.000Z',
       nextAllowedAt: '2026-11-25T14:00:00.000Z',
     });
     expect((await request(buildApp()).get('/api/outreach/instances/other/health')).status).toBe(404);
+  });
+
+  it('expõe o limite efetivo de "número novo" do tenant e quando ele acaba (null sem primeira conexão)', async () => {
+    const db = seed({ ...ENABLED_OUTREACH, limits: { newNumberHours: 120 } });
+    (db.instances[0]!.metadata as { outreach: Record<string, unknown> }).outreach = { firstConnectedAt: '2026-11-23T10:00:00.000Z' };
+    const response = await request(buildApp('AGENT')).get('/api/outreach/instances/i1/health');
+    expect(response.body.data).toMatchObject({
+      firstConnectedAt: '2026-11-23T10:00:00.000Z',
+      newNumberHours: 120,
+      newNumberUntil: '2026-11-28T10:00:00.000Z',
+    });
+    (db.instances[0]!.metadata as { outreach: Record<string, unknown> }).outreach = {};
+    const unknown = await request(buildApp('AGENT')).get('/api/outreach/instances/i1/health');
+    expect(unknown.body.data).toMatchObject({ firstConnectedAt: null, newNumberHours: 120, newNumberUntil: null });
   });
 });
 

@@ -48,6 +48,15 @@ export type SendKind = 'REPLY' | 'FIRST_CONTACT' | 'REENGAGEMENT';
 export type PolicyPhase = 'precheck' | 'dispatch';
 export type PolicyPurpose = 'DEFAULT' | 'OPT_OUT_CONFIRMATION';
 
+/** Campos do contato que a política lê. */
+export type PolicyContact = {
+  isBlocked: boolean;
+  primaryPhone: string | null;
+  timezone: string | null;
+  isInssBeneficiary: boolean;
+  inssBenefitGrantedAt: Date | null;
+};
+
 export type SendPolicyInput = {
   tenantId: string;
   /** `null` = ticket ainda não existe (pré-checagem de sendToContact): não há janela de resposta. */
@@ -58,6 +67,11 @@ export type SendPolicyInput = {
   phase?: PolicyPhase;
   /** Só código do servidor define (nunca vem do cliente HTTP). */
   purpose?: PolicyPurpose;
+  /**
+   * Contato que o chamador acabou de ler neste mesmo envio (`where: { id: contactId, tenantId }`), para não reler a
+   * mesma linha: send-message.ts lê o contato (telefone) imediatamente antes da fase `dispatch`. Só código do servidor.
+   */
+  contact?: PolicyContact | null;
   now?: Date;
 };
 
@@ -100,17 +114,26 @@ export const evaluateSendPolicy = async (
   }
 
   const nowMs = now.getTime();
-  const [contact, instance, inbound] = await Promise.all([
-    prisma.contact.findFirst({
-      where: { id: contactId, tenantId },
-      select: {
-        isBlocked: true,
-        primaryPhone: true,
-        timezone: true,
-        isInssBeneficiary: true,
-        inssBenefitGrantedAt: true,
-      },
-    }),
+  const loadSuppressions = (phone: string | null | undefined): Promise<SuppressionEntry[]> => {
+    const fingerprint = fingerprintPhone(phone);
+    return fingerprint ? findActiveSuppressionsByHash(tenantId, fingerprint.hash, now) : Promise.resolve([]);
+  };
+  // Caminho mais comum (resposta): contato, instância, janela de 24 h e supressão — em paralelo quando o contato já
+  // veio do chamador (fase de despacho), senão a supressão espera o telefone do contato.
+  const prefetchedContact = input.contact ?? null;
+  const [contact, instance, inbound, prefetchedSuppressions] = await Promise.all([
+    prefetchedContact
+      ? Promise.resolve(prefetchedContact)
+      : prisma.contact.findFirst({
+          where: { id: contactId, tenantId },
+          select: {
+            isBlocked: true,
+            primaryPhone: true,
+            timezone: true,
+            isInssBeneficiary: true,
+            inssBenefitGrantedAt: true,
+          },
+        }),
     prisma.whatsAppInstance.findFirst({
       where: { id: instanceId, tenantId },
       select: { id: true, brokerId: true, metadata: true, phoneNumber: true },
@@ -134,13 +157,13 @@ export const evaluateSendPolicy = async (
           select: { id: true, createdAt: true },
         })
       : Promise.resolve(null),
+    prefetchedContact ? loadSuppressions(prefetchedContact.primaryPhone) : Promise.resolve(null),
   ]);
 
   if (!contact) throw new NotFoundError('Contact', contactId);
   if (!instance) throw new NotFoundError('WhatsAppInstance', instanceId);
 
-  const fingerprint = fingerprintPhone(contact.primaryPhone);
-  const suppressions = fingerprint ? await findActiveSuppressionsByHash(tenantId, fingerprint.hash, now) : [];
+  const suppressions = prefetchedSuppressions ?? (await loadSuppressions(contact.primaryPhone));
   let state = parseInstanceOutreachState(instance.metadata);
 
   let kind: SendKind = 'REPLY';
@@ -298,7 +321,12 @@ export const evaluateSendPolicy = async (
   });
   if (!frequency.ok) {
     if (frequency.code === 'CONTACT_FOLLOW_UP_TOO_SOON') {
-      await block('CONTACT_FOLLOW_UP_TOO_SOON', { retryAt: frequency.retryAt.toISOString(), unanswered: frequency.unansweredInCycle });
+      await block('CONTACT_FOLLOW_UP_TOO_SOON', {
+        retryAt: frequency.retryAt.toISOString(),
+        unanswered: frequency.unansweredInCycle,
+        // Intervalo efetivo do tenant (configurável): o web mostra este valor em vez de "72 h" fixo.
+        followUpHours: limits.followUpHours,
+      });
     } else {
       await block('CONTACT_COOLDOWN', { until: frequency.until.toISOString(), unanswered: frequency.unansweredInCycle });
     }
@@ -440,22 +468,23 @@ const reserveFirstContactSlot = async ({
   onBlock: (code: OutreachErrorCode, details: Record<string, unknown>) => Promise<never>;
 }): Promise<void> => {
   const outcome = await withInstanceLock(instanceId, async (tx) => {
-    const used = await tx.outreachEvent.count({
-      where: { tenantId, instanceId, type: 'FIRST_CONTACT_SENT', createdAt: { gte: dayStart } },
+    // Uma leitura para orçamento e ritmo: primeiros contatos desde o início do dia local OU dentro do intervalo de ritmo
+    // (o anterior pode ser de ontem, segundos antes da meia-noite). São poucas linhas (o orçamento é de até 80/dia) e
+    // a mais recente vem primeiro. Um primeiro contato mais antigo que isso não muda nenhuma das duas decisões.
+    const floor = new Date(Math.min(dayStart.getTime(), now.getTime() - pacingMs));
+    const recent = await tx.outreachEvent.findMany({
+      where: { tenantId, instanceId, type: 'FIRST_CONTACT_SENT', createdAt: { gte: floor } },
+      orderBy: { createdAt: 'desc' },
+      select: { createdAt: true },
     });
+    const events = recent ?? [];
+    const used = events.filter((event) => event.createdAt.getTime() >= dayStart.getTime()).length;
     if (used >= dailyLimit) {
       return { code: 'OUTREACH_DAILY_CAP_REACHED' as const, details: { limit: dailyLimit, used, resetAt: resetAt.toISOString(), factors: budgetFactors } };
     }
-    const [lastEvent, row] = await Promise.all([
-      tx.outreachEvent.findFirst({
-        where: { tenantId, instanceId, type: 'FIRST_CONTACT_SENT' },
-        orderBy: { createdAt: 'desc' },
-        select: { createdAt: true },
-      }),
-      tx.whatsAppInstance.findFirst({ where: { id: instanceId, tenantId }, select: { metadata: true } }),
-    ]);
+    const row = await tx.whatsAppInstance.findFirst({ where: { id: instanceId, tenantId }, select: { metadata: true } });
     const reservedAt = toDate(parseInstanceOutreachState(row?.metadata).lastFirstContactAt);
-    const last = [lastEvent?.createdAt ?? null, reservedAt].reduce<Date | null>(
+    const last = [events[0]?.createdAt ?? null, reservedAt].reduce<Date | null>(
       (best, date) => (date && (!best || date > best) ? date : best),
       null
     );

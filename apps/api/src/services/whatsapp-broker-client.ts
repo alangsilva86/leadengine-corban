@@ -49,6 +49,8 @@ export type WhatsAppBrokerErrorOptions = {
   brokerStatus?: number | undefined;
   brokerCode?: string | undefined;
   requestId?: string | undefined;
+  /** Campos extras do corpo de erro do broker (ex.: `{ reason }` de MEDIA_URL_NOT_ALLOWED/MEDIA_FETCH_FAILED). */
+  details?: Record<string, unknown> | undefined;
   cause?: unknown;
 };
 
@@ -59,6 +61,7 @@ export class WhatsAppBrokerError extends Error {
   requestId: string | undefined;
   brokerStatus: number | undefined;
   brokerCode: string | undefined;
+  details: Record<string, unknown> | undefined;
 
   constructor(
     message: string,
@@ -80,6 +83,7 @@ export class WhatsAppBrokerError extends Error {
     this.requestId = options.requestId;
     this.brokerStatus = options.brokerStatus;
     this.brokerCode = options.brokerCode ?? options.code;
+    this.details = options.details;
 
     if (options.cause !== undefined) {
       this.cause = options.cause;
@@ -113,6 +117,7 @@ const includesKeyword = (message: string, keywords: string[]): boolean => {
   return keywords.some((keyword) => normalized.includes(keyword));
 };
 
+const BROKER_MEDIA_ERROR_CODES = new Set(['MEDIA_URL_NOT_ALLOWED', 'MEDIA_TOO_LARGE', 'MEDIA_FETCH_FAILED']);
 const BROKER_TIMEOUT_CODES = new Set(['REQUEST_TIMEOUT', 'BROKER_TIMEOUT', 'GATEWAY_TIMEOUT']);
 const RATE_LIMIT_CODES = new Set(['RATE_LIMITED', 'RATE_LIMIT', 'RATE_LIMIT_EXCEEDED', 'TOO_MANY_REQUESTS']);
 const INSTANCE_DISCONNECTED_CODES = new Set([
@@ -146,6 +151,13 @@ export const translateWhatsAppBrokerError = (
     ? (error.brokerStatus as number)
     : null;
   const message = typeof error.message === 'string' ? error.message : '';
+
+  // Recusas de mídia do send-media (400/413/424, antes de qualquer envio) não são destinatário inválido nem timeout
+  // do broker: sem código canônico (o envio trata pelo código cru — services/whatsapp-media-url-policy.ts). Antes do
+  // ramo de 400 → INVALID_TO, que num primeiro contato gravaria o número na supressão INVALID_NUMBER.
+  if (BROKER_MEDIA_ERROR_CODES.has(code)) {
+    return null;
+  }
 
   if (status === 429 || RATE_LIMIT_CODES.has(code)) {
     return CANONICAL_ERRORS.RATE_LIMITED;
@@ -398,7 +410,12 @@ export const handleWhatsAppBrokerError = async (response: UndiciResponse): Promi
       parsed?.traceId,
       parsed?.trace_id
     );
-    return { code, message, requestId };
+    // Mídia (send-media): `reason` no topo e/ou em `details.reason` (docs/whatsapp-broker-contracts.md).
+    const nestedDetails =
+      candidate?.details && typeof candidate.details === 'object' ? (candidate.details as Record<string, unknown>) : undefined;
+    const reasonCandidate = candidate?.reason ?? nestedDetails?.reason;
+    const reason = typeof reasonCandidate === 'string' && reasonCandidate.trim().length > 0 ? reasonCandidate.trim() : undefined;
+    return { code, message, requestId, reason };
   })();
 
   const headerRequestId =
@@ -422,6 +439,7 @@ export const handleWhatsAppBrokerError = async (response: UndiciResponse): Promi
     code,
     brokerStatus: response.status,
     requestId: normalizedError.requestId || headerRequestId,
+    ...(normalizedError.reason ? { details: { reason: normalizedError.reason } } : {}),
   });
 };
 

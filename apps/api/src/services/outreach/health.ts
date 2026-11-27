@@ -28,6 +28,8 @@ const DAY_MS = 86_400_000;
 const EVENT_LOOKBACK_MS = 30 * DAY_MS;
 const DELIVERY_SAMPLE_SIZE = 50;
 const DELIVERY_MIN_AGE_MS = 48 * HOUR_MS;
+/** Teto da leitura de 7 dias (orçamento máx. 80/dia ≈ 560/semana): o dia corrente vem primeiro (ordem decrescente). */
+const RECENT_FIRST_CONTACTS_LIMIT = 1_000;
 
 export type InstanceSnapshot = {
   state: InstanceOutreachState;
@@ -75,14 +77,16 @@ export const loadInstanceSnapshot = async ({
   const { start: dayStart, end: resetAt } = localDayBounds(now, settings.timezone);
   const nowMs = now.getTime();
 
-  const [firstContactsToday, lastEvent, statusEvents, earliestMessage] = await Promise.all([
-    prisma.outreachEvent.count({
-      where: { tenantId, instanceId, type: 'FIRST_CONTACT_SENT', createdAt: { gte: dayStart } },
-    }),
-    prisma.outreachEvent.findFirst({
-      where: { tenantId, instanceId, type: 'FIRST_CONTACT_SENT' },
+  // Primeiros contatos dos últimos 7 dias, do mais recente para o mais antigo, numa leitura só (índice
+  // tenant/instância/tipo/data): daí saem a contagem do dia (o dia local começa dentro dessa janela), a última vez
+  // (ritmo; um primeiro contato com mais de 7 dias nunca pesa no ritmo, que vai até 1 h) e a taxa de resposta.
+  const recentWindowStart = new Date(nowMs - 7 * DAY_MS);
+  const [recentFirstContacts, statusEvents, earliestMessage] = await Promise.all([
+    prisma.outreachEvent.findMany({
+      where: { tenantId, instanceId, type: 'FIRST_CONTACT_SENT', createdAt: { gte: recentWindowStart } },
       orderBy: { createdAt: 'desc' },
-      select: { createdAt: true },
+      select: { contactId: true, createdAt: true },
+      take: RECENT_FIRST_CONTACTS_LIMIT,
     }),
     prisma.outreachEvent.findMany({
       where: {
@@ -130,14 +134,16 @@ export const loadInstanceSnapshot = async ({
     await patchInstanceOutreachState(prisma, tenantId, instanceId, { firstConnectedAt: now.toISOString() });
   }
 
+  const firstContacts7d = recentFirstContacts ?? [];
+  const dayStartMs = dayStart.getTime();
+  const firstContactsToday = firstContacts7d.filter((event) => event.createdAt.getTime() >= dayStartMs).length;
+  const lastEventAt = firstContacts7d[0]?.createdAt ?? null;
+
   // Taxa de resposta: primeiros contatos dos últimos 7 dias (desde a última pausa por taxa baixa).
-  const replyWindowStart = maxDate(new Date(nowMs - 7 * DAY_MS), lastLowReplyPauseAt) as Date;
-  const recentFirstContacts = await prisma.outreachEvent.findMany({
-    where: { tenantId, instanceId, type: 'FIRST_CONTACT_SENT', createdAt: { gte: replyWindowStart } },
-    select: { contactId: true, createdAt: true },
-    take: 1_000,
-  });
-  const contactIds = [...new Set((recentFirstContacts ?? []).map((event) => event.contactId).filter((id): id is string => Boolean(id)))];
+  const replyWindowStart = maxDate(recentWindowStart, lastLowReplyPauseAt) as Date;
+  const replyWindowStartMs = replyWindowStart.getTime();
+  const replySample = firstContacts7d.filter((event) => event.createdAt.getTime() >= replyWindowStartMs);
+  const contactIds = [...new Set(replySample.map((event) => event.contactId).filter((id): id is string => Boolean(id)))];
   const inbound = contactIds.length
     ? await prisma.message.findMany({
         where: { tenantId, instanceId, direction: 'INBOUND', contactId: { in: contactIds }, createdAt: { gte: replyWindowStart } },
@@ -150,8 +156,8 @@ export const loadInstanceSnapshot = async ({
     lastInboundByContact.set(message.contactId, Math.max(current, message.createdAt.getTime()));
   }
   const replies: ReplyStats = {
-    sent: (recentFirstContacts ?? []).length,
-    replied: (recentFirstContacts ?? []).filter(
+    sent: replySample.length,
+    replied: replySample.filter(
       (event) => event.contactId && (lastInboundByContact.get(event.contactId) ?? 0) > event.createdAt.getTime()
     ).length,
   };
@@ -205,7 +211,7 @@ export const loadInstanceSnapshot = async ({
     state,
     firstConnectedAt,
     firstContactsToday,
-    lastFirstContactAt: maxDate(lastEvent?.createdAt ?? null, toDate(state.lastFirstContactAt)),
+    lastFirstContactAt: maxDate(lastEventAt, toDate(state.lastFirstContactAt)),
     dayStart,
     resetAt,
     replies,
@@ -257,6 +263,7 @@ export const buildHealthView = (
   ];
   const blockedIndefinitely = (pause && !pause.until) || (hardStop && !hardStop.until);
   const nextAllowedAt = blockedIndefinitely ? null : maxDate(...candidates);
+  const newNumberHours = settings.limits.newNumberHours;
   return {
     instanceId,
     firstContactsToday: snapshot.firstContactsToday,
@@ -272,6 +279,12 @@ export const buildHealthView = (
     replyRate7d: snapshot.health.replyRate,
     possibleBlockRate: snapshot.health.possibleBlockRate,
     firstConnectedAt: snapshot.firstConnectedAt ? snapshot.firstConnectedAt.toISOString() : null,
+    // Checagem 9 (NUMBER_TOO_NEW): limite efetivo do tenant e quando o número deixa de ser "novo" (mesma conta da
+    // política). `null` sem data de primeira conexão conhecida — a política, nesse caso, conta a partir de agora.
+    newNumberHours,
+    newNumberUntil: snapshot.firstConnectedAt
+      ? new Date(snapshot.firstConnectedAt.getTime() + newNumberHours * HOUR_MS).toISOString()
+      : null,
     budget: { base: snapshot.budgetBase, factors: snapshot.budgetFactors, resetAt: snapshot.resetAt.toISOString() },
     samples: { firstContacts7d: snapshot.replies.sent, replied7d: snapshot.replies.replied, deliverySample: snapshot.delivery.sample },
     stateUpdatedAt: snapshot.state.stateUpdatedAt,

@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 
 const m = vi.hoisted(() => ({
   assertWhatsAppSendAllowed: vi.fn(),
@@ -122,6 +122,14 @@ describe('ponto único de despacho (send-message.ts)', () => {
     expect(m.recordOutcome.mock.invocationCallOrder[0]!).toBeGreaterThan(transport.sendMessage.mock.invocationCallOrder[0]!);
   });
 
+  it('o despacho reaproveita o contato lido para o telefone (a política não relê a linha)', async () => {
+    await sendMessage('tenant-1', 'user-1', outbound(), { transport: transportOk() } as never);
+    const [precheck, dispatch] = m.assertWhatsAppSendAllowed.mock.calls.map(([args]) => args as Record<string, unknown>);
+    expect(precheck).not.toHaveProperty('contact');
+    expect(dispatch).toMatchObject({ phase: 'dispatch', contact: expect.objectContaining({ id: 'contact-1', primaryPhone: '+5511988887777' }) });
+    expect(m.prisma.contact.findFirst).toHaveBeenCalledTimes(1);
+  });
+
   it('bloqueio na pré-checagem não cria mensagem nem chama o transporte', async () => {
     m.assertWhatsAppSendAllowed.mockRejectedValueOnce(new OutreachPolicyError('OUTSIDE_CONTACT_HOURS', { nextWindowAt: 'x' }));
     const transport = transportOk();
@@ -195,5 +203,85 @@ describe('sendToContact sem ticket aberto', () => {
     m.findTicketsByContact.mockResolvedValue([ticket]);
     await sendToContact({ tenantId: 'tenant-1', contactId: 'contact-1', instanceId: 'inst-1', payload }, { transport: transportOk() } as never);
     expect(m.assertWhatsAppSendAllowed.mock.calls.map(([args]) => (args as { ticketId: string }).ticketId)).toEqual(['ticket-1', 'ticket-1']);
+  });
+});
+
+describe('mediaUrl fora da allowlist (SSRF)', () => {
+  const evilImage = { type: 'image', content: '', mediaUrl: 'https://169.254.169.254/latest/meta-data/' } as never;
+
+  it('sendMessage recusa com MEDIA_URL_NOT_ALLOWED antes da política, sem gravar mensagem nem chamar o broker', async () => {
+    const transport = transportOk();
+    await expect(
+      sendMessage('tenant-1', 'user-1', outbound({ type: 'IMAGE', mediaUrl: 'https://evil.example.com/a.png' }), { transport } as never)
+    ).rejects.toMatchObject({ code: 'MEDIA_URL_NOT_ALLOWED', details: { reason: 'HOST_NOT_ALLOWED' } });
+    expect(m.assertWhatsAppSendAllowed).not.toHaveBeenCalled();
+    expect(m.storageCreateMessage).not.toHaveBeenCalled();
+    expect(transport.sendMessage).not.toHaveBeenCalled();
+  });
+
+  it('sendToContact recusa antes de criar o ticket', async () => {
+    m.findTicketsByContact.mockResolvedValue([]);
+    await expect(
+      sendToContact({ tenantId: 'tenant-1', contactId: 'contact-1', instanceId: 'inst-1', payload: evilImage })
+    ).rejects.toMatchObject({ code: 'MEDIA_URL_NOT_ALLOWED', details: { reason: 'PRIVATE_ADDRESS' } });
+    expect(m.storageCreateTicket).not.toHaveBeenCalled();
+    expect(m.prisma.contact.findFirst).not.toHaveBeenCalled();
+  });
+
+  it('URL assinada do storage próprio (anexo do Composer) segue para o broker', async () => {
+    vi.stubEnv('S3_ENDPOINT', 'https://abcd.supabase.co/storage/v1/s3');
+    onTestFinished(() => {
+      vi.unstubAllEnvs();
+    });
+    const transport = transportOk();
+    const mediaUrl = 'https://abcd.supabase.co/storage/v1/s3/bucket/whatsapp/t/i/c/m.jpg?X-Amz-Signature=abc';
+    await sendMessage('tenant-1', 'user-1', outbound({ type: 'IMAGE', mediaUrl }), { transport } as never);
+    expect(transport.sendMessage).toHaveBeenCalledWith('broker-1', expect.objectContaining({ mediaUrl }), expect.anything());
+  });
+});
+
+describe('recusas de mídia e resultado desconhecido vindos do broker', () => {
+  const mediaUrl = 'https://abcd.supabase.co/storage/v1/s3/bucket/whatsapp/t/i/c/m.jpg';
+  const sendImage = (transport: unknown) =>
+    sendMessage('tenant-1', 'user-1', outbound({ type: 'IMAGE', mediaUrl }), { transport } as never);
+  const rejecting = (error: Error) => ({ sendMessage: vi.fn(async () => Promise.reject(error)) });
+
+  beforeEach(() => {
+    vi.stubEnv('S3_ENDPOINT', 'https://abcd.supabase.co/storage/v1/s3');
+    onTestFinished(() => {
+      vi.unstubAllEnvs();
+    });
+  });
+
+  it.each([
+    ['MEDIA_URL_NOT_ALLOWED', 400, 'PRIVATE_ADDRESS'],
+    ['MEDIA_TOO_LARGE', 413, null],
+    ['MEDIA_FETCH_FAILED', 424, 'TIMEOUT'],
+  ])('%s (%i): FAILED sem nova tentativa, código próprio ao cliente, sem INVALID_TO nem circuit breaker', async (code, status, reason) => {
+    const brokerError = new WhatsAppBrokerError(`broker ${code} timeout`, {
+      code,
+      brokerStatus: status,
+      ...(reason ? { details: { reason } } : {}),
+    });
+    const transport = rejecting(brokerError);
+    await expect(sendImage(transport)).rejects.toMatchObject({ status, code, details: { reason, source: 'broker' } });
+    expect(transport.sendMessage).toHaveBeenCalledTimes(1);
+    expect(m.storageUpdateMessage).toHaveBeenCalledWith('tenant-1', 'message-1', expect.objectContaining({ status: 'FAILED' }));
+    expect(m.recordCircuitFailure).not.toHaveBeenCalled();
+    // Nunca INVALID_TO: num primeiro contato isso gravaria o número na supressão INVALID_NUMBER.
+    expect(m.recordFailure).toHaveBeenCalledWith({ decision, errorCode: code });
+    expect(m.recordOutcome).not.toHaveBeenCalled();
+  });
+
+  it('502 SEND_OUTCOME_UNKNOWN: resultado incerto — PENDING, sem marcar falha nem reenviar, conta para orçamento/frequência', async () => {
+    const transport = rejecting(
+      new WhatsAppBrokerError('Resultado do envio desconhecido', { code: 'SEND_OUTCOME_UNKNOWN', brokerStatus: 502 })
+    );
+    const result = await sendImage(transport);
+    expect(result).toMatchObject({ id: 'message-1', status: 'PENDING' });
+    expect(transport.sendMessage).toHaveBeenCalledTimes(1);
+    expect(m.storageUpdateMessage).not.toHaveBeenCalledWith('tenant-1', 'message-1', expect.objectContaining({ status: 'FAILED' }));
+    expect(m.recordOutcome).toHaveBeenCalledWith({ decision, messageId: 'message-1', uncertain: true });
+    expect(m.recordFailure).not.toHaveBeenCalled();
   });
 });

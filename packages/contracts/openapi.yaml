@@ -54,6 +54,28 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/OutboundMessageResponse'
+        '400':
+          description: >-
+            MEDIA_URL_NOT_ALLOWED — mediaUrl fora da allowlist (storage próprio/WHATSAPP_MEDIA_ALLOWED_HOSTS), sem
+            https, com credenciais ou apontando para endereço interno; details.reason diz qual.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MediaUrlNotAllowedErrorResponse'
+        '413':
+          description: MEDIA_TOO_LARGE — o broker recusou o arquivo (acima de 100 MB) antes de enviar; mensagem FAILED.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BrokerMediaErrorResponse'
+        '424':
+          description: >-
+            MEDIA_FETCH_FAILED — o broker não conseguiu baixar a mídia (details.reason); nada foi enviado, mensagem
+            FAILED, sem nova tentativa automática.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BrokerMediaErrorResponse'
         '404':
           description: Ticket ou instância não encontrada
           content:
@@ -103,6 +125,28 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/OutboundMessageResponse'
+        '400':
+          description: >-
+            MEDIA_URL_NOT_ALLOWED — mediaUrl fora da allowlist (storage próprio/WHATSAPP_MEDIA_ALLOWED_HOSTS), sem
+            https, com credenciais ou apontando para endereço interno; details.reason diz qual.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MediaUrlNotAllowedErrorResponse'
+        '413':
+          description: MEDIA_TOO_LARGE — o broker recusou o arquivo (acima de 100 MB) antes de enviar; mensagem FAILED.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BrokerMediaErrorResponse'
+        '424':
+          description: >-
+            MEDIA_FETCH_FAILED — o broker não conseguiu baixar a mídia (details.reason); nada foi enviado, mensagem
+            FAILED, sem nova tentativa automática.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BrokerMediaErrorResponse'
         '404':
           description: Contato ou instância não encontrada
           content:
@@ -152,6 +196,28 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/OutboundMessageResponse'
+        '400':
+          description: >-
+            MEDIA_URL_NOT_ALLOWED — mediaUrl fora da allowlist (storage próprio/WHATSAPP_MEDIA_ALLOWED_HOSTS), sem
+            https, com credenciais ou apontando para endereço interno; details.reason diz qual.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MediaUrlNotAllowedErrorResponse'
+        '413':
+          description: MEDIA_TOO_LARGE — o broker recusou o arquivo (acima de 100 MB) antes de enviar; mensagem FAILED.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BrokerMediaErrorResponse'
+        '424':
+          description: >-
+            MEDIA_FETCH_FAILED — o broker não conseguiu baixar a mídia (details.reason); nada foi enviado, mensagem
+            FAILED, sem nova tentativa automática.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/BrokerMediaErrorResponse'
   /api/users:
     get:
       operationId: listUsers
@@ -1573,7 +1639,10 @@ components:
             mediaUrl:
               type: string
               format: uri
-              description: URL pública da mídia
+              description: >-
+                URL da mídia, baixada pelo broker. Use a URL devolvida por POST /api/whatsapp/uploads (storage
+                próprio) ou um host de WHATSAPP_MEDIA_ALLOWED_HOSTS, em https; fora disso a API responde 400
+                MEDIA_URL_NOT_ALLOWED (ver MediaUrlNotAllowedErrorResponse).
             mimeType:
               type: string
               description: MIME type da mídia
@@ -2589,6 +2658,71 @@ components:
               type: integer
           additionalProperties: false
       additionalProperties: false
+    MediaUrlNotAllowedErrorResponse:
+      type: object
+      required: [error]
+      description: >-
+        Proteção contra SSRF: a API só repassa ao broker mediaUrl em https (http só fora de produção), sem usuário/senha,
+        com host do storage próprio (S3_ENDPOINT) ou de WHATSAPP_MEDIA_ALLOWED_HOSTS e nunca IP literal
+        privado/loopback/link-local. Mídia em base64 não passa por essa checagem.
+      properties:
+        error:
+          type: object
+          required: [code, message, details]
+          properties:
+            code:
+              type: string
+              enum: [MEDIA_URL_NOT_ALLOWED]
+            message:
+              type: string
+            details:
+              type: object
+              required: [reason]
+              properties:
+                reason:
+                  type: string
+                  description: >-
+                    INVALID_URL (não é URL absoluta), PROTOCOL_NOT_ALLOWED (não é https; http só fora de produção),
+                    CREDENTIALS_NOT_ALLOWED (usuário/senha na URL), PRIVATE_ADDRESS (IP literal
+                    privado/loopback/link-local/reservado ou localhost), HOST_NOT_ALLOWED (host fora da allowlist).
+                  enum: [INVALID_URL, PROTOCOL_NOT_ALLOWED, CREDENTIALS_NOT_ALLOWED, PRIVATE_ADDRESS, HOST_NOT_ALLOWED]
+                source:
+                  type: string
+                  enum: [broker]
+                  description: Presente quando a recusa veio do broker (ele valida de novo, inclusive o IP resolvido).
+                brokerRequestId:
+                  type: string
+                  nullable: true
+    BrokerMediaErrorResponse:
+      type: object
+      required: [error]
+      description: >-
+        Recusa definitiva de mídia pelo broker, antes de qualquer envio (a mensagem fica FAILED; não é INVALID_TO nem
+        conta para o circuit breaker da instância).
+      properties:
+        error:
+          type: object
+          required: [code, message, details]
+          properties:
+            code:
+              type: string
+              enum: [MEDIA_TOO_LARGE, MEDIA_FETCH_FAILED]
+            message:
+              type: string
+            details:
+              type: object
+              properties:
+                reason:
+                  type: string
+                  nullable: true
+                  description: Só em MEDIA_FETCH_FAILED.
+                  enum: [DNS_LOOKUP_FAILED, NETWORK_ERROR, HTTP_STATUS, TOO_MANY_REDIRECTS, EMPTY_BODY, TIMEOUT, null]
+                source:
+                  type: string
+                  enum: [broker]
+                brokerRequestId:
+                  type: string
+                  nullable: true
     OutreachErrorCode:
       type: string
       description: >-
@@ -2600,7 +2734,8 @@ components:
         (details.until, details.unanswered), NUMBER_TOO_NEW (details.until, details.firstConnectedAt);
         422: MISSING_LEGAL_BASIS (details.required[]), INSS_CONTACT_RESTRICTED (details.reason, details.allowedFrom,
         details.sourceType), FIRST_MESSAGE_NONCOMPLIANT (details.missing[]); 429: CONTACT_FOLLOW_UP_TOO_SOON
-        (details.retryAt, details.unanswered), OUTREACH_DAILY_CAP_REACHED (details.limit, details.used,
+        (details.retryAt, details.unanswered, details.followUpHours = intervalo efetivo do lembrete no tenant),
+        OUTREACH_DAILY_CAP_REACHED (details.limit, details.used,
         details.resetAt, details.factors[]), OUTREACH_PACING (details.retryAt); 423: NUMBER_RESTRICTED
         (details.reason, details.until — null = sem previsão; details.hardStop=true no bloqueio total, que vale também
         para respostas); 400: OUTREACH_IDENTITY_REQUIRED (details.missing[]).
@@ -2799,7 +2934,7 @@ components:
               $ref: '#/components/schemas/OutreachSettings'
     OutreachInstanceHealth:
       type: object
-      required: [instanceId, firstContactsToday, dailyLimit, nextAllowedAt, paused, hardStop, capStatus, quota, replyRate7d, possibleBlockRate, firstConnectedAt]
+      required: [instanceId, firstContactsToday, dailyLimit, nextAllowedAt, paused, hardStop, capStatus, quota, replyRate7d, possibleBlockRate, firstConnectedAt, newNumberHours, newNumberUntil]
       properties:
         instanceId:
           type: string
@@ -2859,6 +2994,19 @@ components:
           type: string
           format: date-time
           nullable: true
+        newNumberHours:
+          type: integer
+          description: >-
+            Limite efetivo do tenant (limits.newNumberHours) usado pela checagem 9 (NUMBER_TOO_NEW): até essa
+            quantidade de horas depois da primeira conexão o número só responde.
+          example: 72
+        newNumberUntil:
+          type: string
+          format: date-time
+          nullable: true
+          description: >-
+            firstConnectedAt + newNumberHours: a partir daí o número deixa de ser "novo". null quando firstConnectedAt
+            é desconhecido (o primeiro primeiro-contato grava a data e começa a contar).
         outreachEnabled:
           type: boolean
         budget:

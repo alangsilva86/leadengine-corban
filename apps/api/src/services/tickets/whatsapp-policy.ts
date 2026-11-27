@@ -1,5 +1,6 @@
 import {
   evaluateSendPolicy,
+  type PolicyContact,
   type PolicyDependencies,
   type PolicyPhase,
   type PolicyPurpose,
@@ -22,6 +23,7 @@ export const assertWhatsAppSendAllowed = async (
     phase,
     content,
     purpose,
+    contact,
     now,
   }: {
     tenantId: string;
@@ -31,6 +33,8 @@ export const assertWhatsAppSendAllowed = async (
     phase?: PolicyPhase;
     content?: OutboundContentSummary | null;
     purpose?: PolicyPurpose;
+    /** Contato já lido neste envio (evita reler a mesma linha na fase de despacho). */
+    contact?: PolicyContact | null;
     now?: Date;
   },
   deps: PolicyDependencies = {}
@@ -44,6 +48,7 @@ export const assertWhatsAppSendAllowed = async (
       ...(phase ? { phase } : {}),
       ...(content ? { content } : {}),
       ...(purpose ? { purpose } : {}),
+      ...(contact ? { contact } : {}),
       ...(now ? { now } : {}),
     },
     deps

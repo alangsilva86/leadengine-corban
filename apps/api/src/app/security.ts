@@ -5,6 +5,7 @@ import helmet from 'helmet';
 import rateLimit from 'express-rate-limit';
 import type { IncomingMessage } from 'http';
 
+import { authenticateWhatsAppWebhookRequest, isWhatsAppWebhookPost } from '../features/whatsapp-inbound/routes/webhook-auth';
 import { attachRateLimitHeaders, buildRateLimitConfigFromEnv, createRateLimitOptionsHandler } from '../middleware/rate-limit';
 import type { RateLimitConfig, RateLimitedRequest } from '../middleware/rate-limit';
 import { type Logger } from '../types/logger';
@@ -79,6 +80,9 @@ export const configureSecurityMiddleware = (
     max: rateLimitMaxRequests,
     standardHeaders: true,
     legacyHeaders: false,
+    // Webhook do broker autenticado (chave + HMAC) tem limite próprio, bem maior, na rota
+    // (features/whatsapp-inbound/routes/webhook-controller.ts); sem credencial válida continua contando aqui.
+    skip: (req) => isWhatsAppWebhookPost(req) && authenticateWhatsAppWebhookRequest(req).ok,
     handler: (req, res, next, options) => {
       const rateLimitedReq = req as RateLimitedRequest;
       const resetTime = rateLimitedReq.rateLimit?.resetTime;

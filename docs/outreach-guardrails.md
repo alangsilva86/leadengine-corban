@@ -48,7 +48,7 @@ nenhum é repetido automaticamente pelo web.
 | 3 | Só primeiro contato: consentimento ativo com `legalBasis=CONSENT`, origem, data e texto | `MISSING_LEGAL_BASIS` (422) | `required[]` | LGPD art. 7º, I, e art. 8º (consentimento comprovável; ônus da prova do controlador, § 2º); política do WhatsApp (opt-in antes de iniciar conversa) |
 | 4 | Só primeiro contato, beneficiário do INSS: DDB informada, hoje ≥ DDB + 180 dias, consentimento `sourceType=DIRECT` | `INSS_CONTACT_RESTRICTED` (422) | `reason` (`MISSING_BENEFIT_GRANT_DATE`, `WITHIN_180_DAYS_OF_GRANT`, `CONSENT_NOT_DIRECT`), `allowedFrom` (180 dias), `sourceType` (consentimento não direto) | IN PRES/INSS 138/2022, art. 35, II e VII (vedações de oferta ativa nos 180 dias da concessão e exigência de iniciativa/autorização do próprio beneficiário) |
 | 5 | Horário de contato no fuso do contato (senão do tenant): seg–sex 09:00–18:00, sáb 09:00–13:00; fechado domingo, feriados nacionais (inclusive Carnaval seg/ter, Sexta-feira Santa e Corpus Christi) e datas extras do tenant | `OUTSIDE_CONTACT_HOURS` (409) | `nextWindowAt`, `timeZone`, `closedReason` | CDC art. 54-C, IV (vedação de assédio/pressão); Lei SP 17.832/2023, arts. 127–128 (restrições a ofertas por telemarketing/contato ativo); boa prática do setor |
-| 6 | Frequência por contato: 1 sem resposta → o único lembrete só 72 h depois; 2 sem resposta → pausa de 90 dias contados da última | `CONTACT_FOLLOW_UP_TOO_SOON` (429) / `CONTACT_COOLDOWN` (409) | `retryAt` / `until`, `unanswered` | CDC art. 54-C, IV; mensagens repetidas sem resposta são a principal causa de denúncias e bloqueios |
+| 6 | Frequência por contato: 1 sem resposta → o único lembrete só 72 h depois; 2 sem resposta → pausa de 90 dias contados da última | `CONTACT_FOLLOW_UP_TOO_SOON` (429) / `CONTACT_COOLDOWN` (409) | `retryAt`, `unanswered`, `followUpHours` (intervalo efetivo do tenant) / `until`, `unanswered` | CDC art. 54-C, IV; mensagens repetidas sem resposta são a principal causa de denúncias e bloqueios |
 | 7 | Bloqueio total do número: banimento temporário (402), bloqueio (403) ou banimento (406) — **vale também para respostas** | `NUMBER_RESTRICTED` (423) | `reason` (`TEMPORARILY_BANNED`/`LOCKED`/`BANNED`), `until`, `hardStop:true` | Termos do WhatsApp: insistir com número banido agrava a sanção |
 | 8 | Só primeiro contato: pausa do número — restrição de contato ativa (timelock) até `fim + 24 h`; ack 463 sem dados do timelock → 24 h; cota de conversas novas `SECOND_WARNING`/`CAPPED` → até o fim do ciclo; pausas de saúde (abaixo) | `NUMBER_RESTRICTED` (423) | `reason`, `until` (`null` = sem previsão) | Respeitar os avisos do próprio WhatsApp |
 | 9 | Só primeiro contato: número conectado há menos de 72 h | `NUMBER_TOO_NEW` (409) | `until`, `firstConnectedAt` | Números novos que iniciam conversas são o perfil de maior risco |
@@ -151,7 +151,10 @@ e a auditoria grava `SUPPRESSION_REMOVED` com quem reverteu, quando, o id e a da
 
 * Chave: `sha256` dos dígitos E.164 canônicos + 4 últimos dígitos para exibição (o número não é guardado nem devolvido).
 * Canonização: remove não-dígitos; sem `+`, descarta o prefixo internacional `00` ou o `0` de tronco
-  (`011 98888-7777`); 10–11 dígitos sem `+` = número nacional (prefixa 55, inclusive DDD 55); com `+` o DDI informado
+  (`011 98888-7777`) ou `0` + código de operadora (CSP) — `0 21 11 91234-5678`, `0xx21 11 91234-5678`, `015 11 3333-4444`
+  (13–14 dígitos com um só `0` inicial, DDD sem `0`, assinante de 9 dígitos começando por 9 ou de 8 começando por 2–9;
+  o que não fecha nessa forma fica **sem hash** e conta como inválido na importação, em vez de virar o hash de outro
+  número); 10–11 dígitos sem `+` = número nacional (prefixa 55, inclusive DDD 55); com `+` o DDI informado
   é mantido (nunca prefixa 55 em número de outro país); celular brasileiro antigo de 8 dígitos (como aparece em JIDs
   do WhatsApp) ganha o nono dígito — assim a lista do Não Me Perturbe (13 dígitos) casa com o telefone que veio do
   WhatsApp (12 dígitos). Fora disso, 8–15 dígitos.
@@ -216,7 +219,7 @@ disponíveis (padrão): `dailyCap` 80, `rampStart` 20, `rampStepPerWeek` 10, `pa
 |---|---|---|
 | `GET /api/outreach/settings` | qualquer | Configurações efetivas (+ padrões em `meta.defaults`) |
 | `PUT /api/outreach/settings` | ADMIN | Atualização parcial; ativar exige identidade |
-| `GET /api/outreach/instances/:instanceId/health` | qualquer | Orçamento, pausas, bloqueio total, cota, taxas |
+| `GET /api/outreach/instances/:instanceId/health` | qualquer | Orçamento, pausas, bloqueio total, cota, taxas; `newNumberHours` (limite efetivo da checagem 9) e `newNumberUntil` (`firstConnectedAt` + `newNumberHours`; `null` sem data de primeira conexão) |
 | `GET /api/outreach/suppressions?phone=` | qualquer (sem `phone`: ADMIN/SUPERVISOR) | Consulta/lista |
 | `POST /api/outreach/suppressions` | qualquer | Inclui um telefone (com `OPT_OUT`, revoga os consentimentos do número: `consentsRevoked`) |
 | `POST /api/outreach/suppressions/import` | ADMIN | CSV/texto ou JSON → `{ imported, duplicates, invalid }` |
@@ -232,6 +235,15 @@ Contrato completo: `packages/contracts/openapi.yaml` (tag `outreach`).
 Migração `20270301000100_outreach_guardrails` (com rollback comentado no fim do arquivo): tabelas `contact_consents`
 (somente inserção), `suppression_entries` e `outreach_events` (auditoria), colunas `contacts.isInssBeneficiary` e
 `contacts.inssBenefitGrantedAt`. Estado do número e configurações ficam em JSON (sem migração).
+
+Custo por envio (travado em `services/outreach/__tests__/policy-queries.spec.ts`): a política roda na pré-checagem e de
+novo no despacho. Resposta: 4 consultas + 3 (no despacho o contato vem da leitura que o envio já fez para o telefone).
+Primeiro contato: 12 + 15 com histórico vazio (+2 por fase quando há primeiros contatos recentes a medir: respostas e
+entregas), incluindo a reserva sob lock. Contagem do dia, última vez e taxa de resposta saem de uma leitura de
+`FIRST_CONTACT_SENT` dos últimos 7 dias no índice `outreach_events (tenantId, instanceId, type, createdAt)`; a frequência
+por contato usa `(tenantId, contactId, createdAt)`. Em `messages` não há índice por contato (decisão da migração): a
+busca da última mensagem recebida do contato em qualquer instância (checagem 6) é a consulta mais cara do primeiro
+contato e do reengajamento.
 
 ## 11. Risco residual (leia antes de ativar)
 

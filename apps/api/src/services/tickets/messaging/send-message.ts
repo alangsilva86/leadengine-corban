@@ -25,6 +25,7 @@ import {
   type SendPolicyDecision,
 } from '../../outreach';
 import { hashIdempotentPayload } from '../../../utils/idempotency';
+import { assertOutboundMediaUrlAllowed, toBrokerMediaRejection } from '../../whatsapp-media-url-policy';
 import { logger } from '../../../config/logger';
 import { prisma } from '../../../lib/prisma';
 import { whatsappSocketReconnectsCounter } from '../../../lib/metrics';
@@ -231,6 +232,11 @@ export const sendMessage = async (
     const prior = await findPriorSend();
     if (prior) return prior;
     messageMetadata.outboundIntentHash = intentHash;
+  }
+  // SSRF: o broker baixa `mediaUrl` de dentro da rede interna — só URLs do storage próprio/allowlist (400
+  // MEDIA_URL_NOT_ALLOWED), antes de gravar a mensagem. Ecos do provedor e mensagens recebidas não são despachados.
+  if (shouldDispatch) {
+    assertOutboundMediaUrlAllowed(input.mediaUrl);
   }
   // Política de outreach (services/outreach/policy.ts): pré-checagem antes de gravar a mensagem — um envio bloqueado
   // não deixa linha FAILED. Ecos do provedor (fromMe) e mensagens recebidas nunca passam por aqui.
@@ -573,6 +579,8 @@ export const sendMessage = async (
               phase: 'dispatch',
               content: outboundContent,
               ...(outreachPurpose ? { purpose: outreachPurpose } : {}),
+              // Mesma linha lida acima para o telefone: a política não relê o contato.
+              ...(contact ? { contact } : {}),
             });
           } catch (policyError) {
             policyBlocked = true;
@@ -753,9 +761,12 @@ export const sendMessage = async (
 
           await markAsFailed(failurePayload);
 
-          // Bloqueio de política não é falha do transporte: não conta para o circuit breaker (senão envios
-          // recusados abririam o circuito e travariam também as respostas).
-          if (!policyBlocked && !isOutreachPolicyError(error)) {
+          // Recusa de mídia pelo broker (URL não permitida, arquivo grande demais, download falhou): definitiva e
+          // anterior a qualquer envio — fica FAILED, sem nova tentativa, e volta ao cliente com código próprio.
+          const mediaRejection = toBrokerMediaRejection(error);
+          // Bloqueio de política e recusa de mídia não são falha do transporte: não contam para o circuit breaker
+          // (senão envios recusados abririam o circuito e travariam também as respostas).
+          if (!policyBlocked && !isOutreachPolicyError(error) && !mediaRejection) {
             registerCircuitFailure();
           }
           if (attemptedDispatch) {
@@ -763,7 +774,7 @@ export const sendMessage = async (
           }
 
           await emitUpdatesIfNeeded();
-          throw error;
+          throw mediaRejection ?? error;
         }
       }
     }

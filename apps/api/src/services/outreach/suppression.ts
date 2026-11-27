@@ -2,7 +2,7 @@ import type { Prisma, SuppressionEntry, SuppressionReason } from '@prisma/client
 
 import { prisma } from '../../lib/prisma';
 import { recordOutreachEvent } from './events';
-import { fingerprintPhone, toCanonicalPhoneDigits, hashPhoneDigits } from './phone-hash';
+import { fingerprintPhone, hashPhoneDigits, isNationalCarrierFormat, toCanonicalPhoneDigits } from './phone-hash';
 
 export const SUPPRESSION_REASONS = [
   'OPT_OUT',
@@ -228,15 +228,19 @@ const PHONE_CHARS = /^[+\d\s().-]+$/;
 
 /**
  * Célula com cara de telefone brasileiro: só caracteres de telefone, não é data nem CPF/CNPJ formatado e, sem o
- * prefixo (+55, 0055 ou 0 de tronco), tem DDD válido (11–99) + assinante de 9 dígitos começando com 9 ou de 8
- * dígitos (fixo 2–5 ou celular antigo 6–9).
+ * prefixo (+55, 0055, 0 de tronco ou 0 + código de operadora, inclusive "0xx"), tem DDD válido (11–99) + assinante
+ * de 9 dígitos começando com 9 ou de 8 dígitos (fixo 2–5 ou celular antigo 6–9).
  */
 export const looksLikeBrazilianPhone = (cell: string): boolean => {
-  const value = cell.trim();
+  const value = cell.trim().replace(/^(\(?\s*0)\s*x\s*x/i, '$1');
   if (!value || !PHONE_CHARS.test(value) || DATE_LIKE.test(value) || CPF_LIKE.test(value) || CNPJ_LIKE.test(value)) {
     return false;
   }
   let digits = value.replace(/\D+/g, '');
+  if (!value.startsWith('+') && isNationalCarrierFormat(digits)) {
+    // Mesma regra (e mesma recusa na dúvida) da canonização do hash.
+    return toCanonicalPhoneDigits(value) !== null;
+  }
   if (digits.startsWith('00')) digits = digits.slice(2);
   else if (digits.startsWith('0')) digits = digits.slice(1);
   if ((digits.length === 12 || digits.length === 13) && digits.startsWith('55')) digits = digits.slice(2);

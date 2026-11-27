@@ -447,18 +447,19 @@ export const patchInstanceOutreachState = async (
   `;
 };
 
-const readStateLocked = async (tx: LockedClient, tenantId: string, instanceId: string) => {
+/** Estado (metadata.outreach) e número da coluna `phoneNumber` da instância, numa leitura só, sob o lock. */
+const readInstanceLocked = async (tx: LockedClient, tenantId: string, instanceId: string) => {
   const instance = await tx.whatsAppInstance.findFirst({
     where: { id: instanceId, tenantId },
     select: { metadata: true, phoneNumber: true },
   });
-  return instance ? parseInstanceOutreachState(instance.metadata) : null;
+  return instance
+    ? { state: parseInstanceOutreachState(instance.metadata), rowPhone: normalizeInstancePhone(instance.phoneNumber ?? null) }
+    : null;
 };
 
-const readRowPhoneLocked = async (tx: LockedClient, tenantId: string, instanceId: string): Promise<string | null> => {
-  const instance = await tx.whatsAppInstance.findFirst({ where: { id: instanceId, tenantId }, select: { phoneNumber: true } });
-  return normalizeInstancePhone(instance?.phoneNumber ?? null);
-};
+const readStateLocked = async (tx: LockedClient, tenantId: string, instanceId: string) =>
+  (await readInstanceLocked(tx, tenantId, instanceId))?.state ?? null;
 
 const loadLimits = async (tenantId: string, limits?: OutreachLimits): Promise<OutreachLimits> => {
   if (limits) return limits;
@@ -487,11 +488,11 @@ export const applyInstanceStateSignal = async ({
 }): Promise<{ state: InstanceOutreachState; events: StateEvent[] } | null> => {
   const resolvedLimits = await loadLimits(tenantId, limits);
   return withInstanceLock(instanceId, async (tx) => {
-    const prev = await readStateLocked(tx, tenantId, instanceId);
-    if (!prev) return null;
-    // WHATSAPP_INSTANCE_STATE não traz o número: usa a coluna da instância (mantida pela sincronização).
-    const effectiveSignal =
-      signal.phoneNumber === undefined ? { ...signal, phoneNumber: await readRowPhoneLocked(tx, tenantId, instanceId) } : signal;
+    const row = await readInstanceLocked(tx, tenantId, instanceId);
+    if (!row) return null;
+    const prev = row.state;
+    // WHATSAPP_INSTANCE_STATE sem o número: usa a coluna da instância (mantida pela sincronização), já lida acima.
+    const effectiveSignal = signal.phoneNumber === undefined ? { ...signal, phoneNumber: row.rowPhone } : signal;
     const { next, events } = computeStateTransition({ prev, signal: effectiveSignal, now, limits: resolvedLimits, source });
     await patchInstanceOutreachState(tx, tenantId, instanceId, next);
     await createOutreachEvents(

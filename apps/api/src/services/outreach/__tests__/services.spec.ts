@@ -285,6 +285,13 @@ describe('consentimento e supressão', () => {
     for (const cell of ['24/11/2026', '2026-11-24', '123.456.789-09', '12.345.678/0001-90', '(11) 88888-7777', '(10) 98888-7777', '12345', 'Maria']) {
       expect(looksLikeBrazilianPhone(cell)).toBe(false);
     }
+    // 0 + código de operadora (inclusive "0xx"); na dúvida (DDD com 0, assinante inválido) fica de fora.
+    for (const phone of ['0 21 11 91234-5678', '0xx21 11 91234-5678', '015 11 3333-4444']) {
+      expect(looksLikeBrazilianPhone(phone)).toBe(true);
+    }
+    for (const cell of ['0 21 01 91234-5678', '0 21 11 81234-5678', '0yy21 11 91234-5678']) {
+      expect(looksLikeBrazilianPhone(cell)).toBe(false);
+    }
     expect(parseSuppressionImportBody('11988887777\nMaria;24/11/2026;(21) 97777-6666\n123.456.789-09;11988887777;21977776666\n')).toEqual([
       '11988887777',
       '(21) 97777-6666',

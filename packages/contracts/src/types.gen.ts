@@ -476,7 +476,7 @@ export interface components {
       caption?: string;
       /**
        * Format: uri
-       * @description URL pública da mídia
+       * @description URL da mídia, baixada pelo broker. Use a URL devolvida por POST /api/whatsapp/uploads (storage próprio) ou um host de WHATSAPP_MEDIA_ALLOWED_HOSTS, em https; fora disso a API responde 400 MEDIA_URL_NOT_ALLOWED (ver MediaUrlNotAllowedErrorResponse).
        */
       mediaUrl: string;
       /** @description MIME type da mídia */
@@ -948,8 +948,47 @@ export interface components {
         etaSeconds?: number;
       };
     };
+    /** @description Proteção contra SSRF: a API só repassa ao broker mediaUrl em https (http só fora de produção), sem usuário/senha, com host do storage próprio (S3_ENDPOINT) ou de WHATSAPP_MEDIA_ALLOWED_HOSTS e nunca IP literal privado/loopback/link-local. Mídia em base64 não passa por essa checagem. */
+    MediaUrlNotAllowedErrorResponse: {
+      error: {
+        /** @enum {string} */
+        code: "MEDIA_URL_NOT_ALLOWED";
+        message: string;
+        details: {
+          /**
+           * @description INVALID_URL (não é URL absoluta), PROTOCOL_NOT_ALLOWED (não é https; http só fora de produção), CREDENTIALS_NOT_ALLOWED (usuário/senha na URL), PRIVATE_ADDRESS (IP literal privado/loopback/link-local/reservado ou localhost), HOST_NOT_ALLOWED (host fora da allowlist).
+           * @enum {string}
+           */
+          reason: "INVALID_URL" | "PROTOCOL_NOT_ALLOWED" | "CREDENTIALS_NOT_ALLOWED" | "PRIVATE_ADDRESS" | "HOST_NOT_ALLOWED";
+          /**
+           * @description Presente quando a recusa veio do broker (ele valida de novo, inclusive o IP resolvido).
+           * @enum {string}
+           */
+          source?: "broker";
+          brokerRequestId?: string | null;
+        };
+      };
+    };
+    /** @description Recusa definitiva de mídia pelo broker, antes de qualquer envio (a mensagem fica FAILED; não é INVALID_TO nem conta para o circuit breaker da instância). */
+    BrokerMediaErrorResponse: {
+      error: {
+        /** @enum {string} */
+        code: "MEDIA_TOO_LARGE" | "MEDIA_FETCH_FAILED";
+        message: string;
+        details: {
+          /**
+           * @description Só em MEDIA_FETCH_FAILED.
+           * @enum {string|null}
+           */
+          reason?: "DNS_LOOKUP_FAILED" | "NETWORK_ERROR" | "HTTP_STATUS" | "TOO_MANY_REDIRECTS" | "EMPTY_BODY" | "TIMEOUT" | null;
+          /** @enum {string} */
+          source?: "broker";
+          brokerRequestId?: string | null;
+        };
+      };
+    };
     /**
-     * @description Bloqueios da política de outreach (docs/outreach-guardrails.md). Não são falhas de conexão nem devem ser repetidos automaticamente. HTTP — 409: OUTREACH_DISABLED, CONTACT_OPTED_OUT (details.reason, details.optedOutAt; no registro de consentimento, reason OPT_OUT_REVERSAL_NOT_ACKNOWLEDGED + requiredField ou CONSENT_PREDATES_OPT_OUT), CONTACT_SUPPRESSED (details.reason = motivo da lista ou CONTACT_BLOCKED), OUTSIDE_CONTACT_HOURS (details.nextWindowAt, details.timeZone, details.closedReason), CONTACT_COOLDOWN (details.until, details.unanswered), NUMBER_TOO_NEW (details.until, details.firstConnectedAt); 422: MISSING_LEGAL_BASIS (details.required[]), INSS_CONTACT_RESTRICTED (details.reason, details.allowedFrom, details.sourceType), FIRST_MESSAGE_NONCOMPLIANT (details.missing[]); 429: CONTACT_FOLLOW_UP_TOO_SOON (details.retryAt, details.unanswered), OUTREACH_DAILY_CAP_REACHED (details.limit, details.used, details.resetAt, details.factors[]), OUTREACH_PACING (details.retryAt); 423: NUMBER_RESTRICTED (details.reason, details.until — null = sem previsão; details.hardStop=true no bloqueio total, que vale também para respostas); 400: OUTREACH_IDENTITY_REQUIRED (details.missing[]).
+     * @description Bloqueios da política de outreach (docs/outreach-guardrails.md). Não são falhas de conexão nem devem ser repetidos automaticamente. HTTP — 409: OUTREACH_DISABLED, CONTACT_OPTED_OUT (details.reason, details.optedOutAt; no registro de consentimento, reason OPT_OUT_REVERSAL_NOT_ACKNOWLEDGED + requiredField ou CONSENT_PREDATES_OPT_OUT), CONTACT_SUPPRESSED (details.reason = motivo da lista ou CONTACT_BLOCKED), OUTSIDE_CONTACT_HOURS (details.nextWindowAt, details.timeZone, details.closedReason), CONTACT_COOLDOWN (details.until, details.unanswered), NUMBER_TOO_NEW (details.until, details.firstConnectedAt); 422: MISSING_LEGAL_BASIS (details.required[]), INSS_CONTACT_RESTRICTED (details.reason, details.allowedFrom, details.sourceType), FIRST_MESSAGE_NONCOMPLIANT (details.missing[]); 429: CONTACT_FOLLOW_UP_TOO_SOON (details.retryAt, details.unanswered, details.followUpHours = intervalo efetivo do lembrete no tenant), OUTREACH_DAILY_CAP_REACHED (details.limit, details.used, details.resetAt, details.factors[]), OUTREACH_PACING (details.retryAt); 423: NUMBER_RESTRICTED (details.reason, details.until — null = sem previsão; details.hardStop=true no bloqueio total, que vale também para respostas); 400: OUTREACH_IDENTITY_REQUIRED (details.missing[]).
      * @enum {string}
      */
     OutreachErrorCode: "OUTREACH_DISABLED" | "CONTACT_OPTED_OUT" | "CONTACT_SUPPRESSED" | "MISSING_LEGAL_BASIS" | "INSS_CONTACT_RESTRICTED" | "OUTSIDE_CONTACT_HOURS" | "CONTACT_FOLLOW_UP_TOO_SOON" | "CONTACT_COOLDOWN" | "NUMBER_RESTRICTED" | "NUMBER_TOO_NEW" | "OUTREACH_DAILY_CAP_REACHED" | "OUTREACH_PACING" | "FIRST_MESSAGE_NONCOMPLIANT" | "OUTREACH_IDENTITY_REQUIRED";
@@ -1082,6 +1121,16 @@ export interface components {
       possibleBlockRate: number | null;
       /** Format: date-time */
       firstConnectedAt: string | null;
+      /**
+       * @description Limite efetivo do tenant (limits.newNumberHours) usado pela checagem 9 (NUMBER_TOO_NEW): até essa quantidade de horas depois da primeira conexão o número só responde.
+       * @example 72
+       */
+      newNumberHours: number;
+      /**
+       * Format: date-time
+       * @description firstConnectedAt + newNumberHours: a partir daí o número deixa de ser "novo". null quando firstConnectedAt é desconhecido (o primeiro primeiro-contato grava a data e começa a contar).
+       */
+      newNumberUntil: string | null;
       outreachEnabled?: boolean;
       budget?: {
         [key: string]: unknown;
@@ -1285,6 +1334,12 @@ export interface operations {
           "application/json": components["schemas"]["OutboundMessageResponse"];
         };
       };
+      /** @description MEDIA_URL_NOT_ALLOWED — mediaUrl fora da allowlist (storage próprio/WHATSAPP_MEDIA_ALLOWED_HOSTS), sem https, com credenciais ou apontando para endereço interno; details.reason diz qual. */
+      400: {
+        content: {
+          "application/json": components["schemas"]["MediaUrlNotAllowedErrorResponse"];
+        };
+      };
       /** @description Ticket ou instância não encontrada */
       404: {
         content: {
@@ -1297,10 +1352,22 @@ export interface operations {
           "application/json": components["schemas"]["ErrorResponse"];
         };
       };
+      /** @description MEDIA_TOO_LARGE — o broker recusou o arquivo (acima de 100 MB) antes de enviar; mensagem FAILED. */
+      413: {
+        content: {
+          "application/json": components["schemas"]["BrokerMediaErrorResponse"];
+        };
+      };
       /** @description Erro de validação na requisição */
       422: {
         content: {
           "application/json": components["schemas"]["ValidationErrorResponse"];
+        };
+      };
+      /** @description MEDIA_FETCH_FAILED — o broker não conseguiu baixar a mídia (details.reason); nada foi enviado, mensagem FAILED, sem nova tentativa automática. */
+      424: {
+        content: {
+          "application/json": components["schemas"]["BrokerMediaErrorResponse"];
         };
       };
     };
@@ -1331,6 +1398,12 @@ export interface operations {
           "application/json": components["schemas"]["OutboundMessageResponse"];
         };
       };
+      /** @description MEDIA_URL_NOT_ALLOWED — mediaUrl fora da allowlist (storage próprio/WHATSAPP_MEDIA_ALLOWED_HOSTS), sem https, com credenciais ou apontando para endereço interno; details.reason diz qual. */
+      400: {
+        content: {
+          "application/json": components["schemas"]["MediaUrlNotAllowedErrorResponse"];
+        };
+      };
       /** @description Contato ou instância não encontrada */
       404: {
         content: {
@@ -1343,10 +1416,22 @@ export interface operations {
           "application/json": components["schemas"]["ErrorResponse"];
         };
       };
+      /** @description MEDIA_TOO_LARGE — o broker recusou o arquivo (acima de 100 MB) antes de enviar; mensagem FAILED. */
+      413: {
+        content: {
+          "application/json": components["schemas"]["BrokerMediaErrorResponse"];
+        };
+      };
       /** @description Erro de validação na requisição */
       422: {
         content: {
           "application/json": components["schemas"]["ValidationErrorResponse"];
+        };
+      };
+      /** @description MEDIA_FETCH_FAILED — o broker não conseguiu baixar a mídia (details.reason); nada foi enviado, mensagem FAILED, sem nova tentativa automática. */
+      424: {
+        content: {
+          "application/json": components["schemas"]["BrokerMediaErrorResponse"];
         };
       };
     };
@@ -1375,6 +1460,24 @@ export interface operations {
       202: {
         content: {
           "application/json": components["schemas"]["OutboundMessageResponse"];
+        };
+      };
+      /** @description MEDIA_URL_NOT_ALLOWED — mediaUrl fora da allowlist (storage próprio/WHATSAPP_MEDIA_ALLOWED_HOSTS), sem https, com credenciais ou apontando para endereço interno; details.reason diz qual. */
+      400: {
+        content: {
+          "application/json": components["schemas"]["MediaUrlNotAllowedErrorResponse"];
+        };
+      };
+      /** @description MEDIA_TOO_LARGE — o broker recusou o arquivo (acima de 100 MB) antes de enviar; mensagem FAILED. */
+      413: {
+        content: {
+          "application/json": components["schemas"]["BrokerMediaErrorResponse"];
+        };
+      };
+      /** @description MEDIA_FETCH_FAILED — o broker não conseguiu baixar a mídia (details.reason); nada foi enviado, mensagem FAILED, sem nova tentativa automática. */
+      424: {
+        content: {
+          "application/json": components["schemas"]["BrokerMediaErrorResponse"];
         };
       };
     };

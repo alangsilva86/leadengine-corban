@@ -1,15 +1,8 @@
-import type { NextFunction, Request, Response } from 'express';
+import type { NextFunction, Request, RequestHandler, Response } from 'express';
 import rateLimit from 'express-rate-limit';
-import { Buffer } from 'node:buffer';
-import { createHmac, timingSafeEqual } from 'node:crypto';
 
 import { logger } from '../../../config/logger';
-import {
-  getDefaultInstanceId,
-  getWebhookApiKey,
-  getWebhookSignatureSecret,
-  getWebhookVerifyToken,
-} from '../../../config/whatsapp';
+import { getDefaultInstanceId, getWebhookVerifyToken } from '../../../config/whatsapp';
 import { whatsappWebhookEventsCounter } from '../../../lib/metrics';
 import {
   normalizeUpsertEvent,
@@ -18,7 +11,8 @@ import {
 } from '../services/baileys-raw-normalizer';
 import { pollChoiceEventBus, type PollChoiceEventBusPayloads, type PollChoiceEventName } from '../services/poll-choice-event-bus';
 import { resolveWebhookContext } from '../services/resolve-webhook-context';
-import { asArray, normalizeApiKey, readString, unwrapWebhookEvent } from '../utils/webhook-parsers';
+import { asArray, readString, unwrapWebhookEvent } from '../utils/webhook-parsers';
+import { authenticateWhatsAppWebhookRequest } from './webhook-auth';
 import {
   ensureWebhookContext,
   logWebhookEvent,
@@ -50,67 +44,76 @@ export type WhatsAppWebhookControllerConfig = {
 export type WhatsAppWebhookController = {
   handleWhatsAppWebhook: (req: Request, res: Response) => Promise<void>;
   verifyWhatsAppWebhookRequest: (req: Request, res: Response, next: NextFunction) => Promise<void>;
-  webhookRateLimiter: ReturnType<typeof rateLimit>;
+  webhookRateLimiter: RequestHandler;
   handleVerification: (req: Request, res: Response) => void;
 };
 
 const WEBHOOK_RATE_LIMIT_WINDOW_MS = 10_000;
+/** Requisições sem credencial válida (chave + assinatura): limite apertado por IP. */
 const WEBHOOK_RATE_LIMIT_MAX_REQUESTS = 60;
+/**
+ * Broker autenticado: o broker faz um POST por evento e, no boot, reenvia o spool de eventos não entregues antes dos
+ * novos — o limite de 60/10 s devolvia 429 e travava a fila da instância. Fica um teto alto só como válvula contra um
+ * broker descontrolado (`WHATSAPP_WEBHOOK_AUTHENTICATED_RATE_LIMIT_MAX`, por 10 s e por IP).
+ */
+const DEFAULT_WEBHOOK_AUTHENTICATED_RATE_LIMIT_MAX_REQUESTS = 3_000;
 
-const createWebhookRateLimiter = (config: WhatsAppWebhookControllerConfig) =>
-  rateLimit({
-    windowMs: WEBHOOK_RATE_LIMIT_WINDOW_MS,
-    max: WEBHOOK_RATE_LIMIT_MAX_REQUESTS,
-    standardHeaders: false,
-    legacyHeaders: false,
-    handler: (req: Request, res: Response) => {
-      const context = config.ensureWebhookContext(req, res);
-      config.logWebhookEvent('warn', '🛑 WhatsApp webhook rate limit exceeded', context, {
-        limit: WEBHOOK_RATE_LIMIT_MAX_REQUESTS,
-        windowMs: WEBHOOK_RATE_LIMIT_WINDOW_MS,
-      });
-      config.trackWebhookRejection('rate_limited');
-      res.status(429).end();
-    },
-  });
+const resolveAuthenticatedRateLimitMax = (): number => {
+  const parsed = Number.parseInt(process.env.WHATSAPP_WEBHOOK_AUTHENTICATED_RATE_LIMIT_MAX ?? '', 10);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : DEFAULT_WEBHOOK_AUTHENTICATED_RATE_LIMIT_MAX_REQUESTS;
+};
+
+const isAuthenticated = (req: Request): boolean => authenticateWhatsAppWebhookRequest(req).ok;
+
+const createWebhookRateLimiter = (config: WhatsAppWebhookControllerConfig): RequestHandler => {
+  const buildLimiter = (max: number, authenticated: boolean) =>
+    rateLimit({
+      windowMs: WEBHOOK_RATE_LIMIT_WINDOW_MS,
+      max,
+      standardHeaders: false,
+      legacyHeaders: false,
+      // Cada requisição conta em UM dos dois limites, conforme a credencial.
+      skip: (req: Request) => isAuthenticated(req) !== authenticated,
+      handler: (req: Request, res: Response) => {
+        const context = config.ensureWebhookContext(req, res);
+        config.logWebhookEvent('warn', '🛑 WhatsApp webhook rate limit exceeded', context, {
+          limit: max,
+          windowMs: WEBHOOK_RATE_LIMIT_WINDOW_MS,
+          authenticated,
+        });
+        config.trackWebhookRejection('rate_limited');
+        res.status(429).end();
+      },
+    });
+
+  const unauthenticatedLimiter = buildLimiter(WEBHOOK_RATE_LIMIT_MAX_REQUESTS, false);
+  const authenticatedLimiter = buildLimiter(resolveAuthenticatedRateLimitMax(), true);
+
+  return (req, res, next) => {
+    unauthenticatedLimiter(req, res, (error?: unknown) => {
+      if (error) {
+        next(error);
+        return;
+      }
+      authenticatedLimiter(req, res, next);
+    });
+  };
+};
 
 const createVerifyWhatsAppWebhookRequest = (config: WhatsAppWebhookControllerConfig) =>
   async (req: Request, res: Response, next: NextFunction) => {
-    const context = config.ensureWebhookContext(req, res);
-    const expectedApiKey = getWebhookApiKey();
-    if (!expectedApiKey) {
-      config.trackWebhookRejection('not_configured');
-      res.status(503).end();
-      return;
-    }
-
-    const provided = normalizeApiKey(readString(
-      req.header('x-webhook-token'), req.header('x-api-key'), req.header('authorization'),
-      req.header('x-authorization')
-    ));
-    const expected = Buffer.from(expectedApiKey);
-    const actual = Buffer.from(provided ?? '');
-    if (actual.length !== expected.length || !timingSafeEqual(actual, expected)) {
-      config.trackWebhookRejection('invalid_api_key');
-      res.status(401).end();
-      return;
-    }
-
-    if (context.signatureRequired || process.env.NODE_ENV === 'production') {
-      const secret = getWebhookSignatureSecret();
-      const signature = readString(req.header('x-webhook-signature'), req.header('x-webhook-signature-sha256'),
-        req.header('x-signature'), req.header('x-signature-sha256'))?.replace(/^sha256=/i, '');
-      if (!secret || !signature || !/^[a-f0-9]{64}$/i.test(signature) || !req.rawBody) {
-        config.trackWebhookRejection('invalid_signature');
+    config.ensureWebhookContext(req, res);
+    const auth = authenticateWhatsAppWebhookRequest(req);
+    if (!auth.ok) {
+      config.trackWebhookRejection(auth.reason);
+      if (auth.reason === 'not_configured') {
+        res.status(503).end();
+      } else if (auth.reason === 'invalid_api_key') {
+        res.status(401).end();
+      } else {
         res.status(401).json({ ok: false, code: 'INVALID_SIGNATURE' });
-        return;
       }
-      const signedBody = createHmac('sha256', secret).update(req.rawBody).digest();
-      if (!timingSafeEqual(signedBody, Buffer.from(signature, 'hex'))) {
-        config.trackWebhookRejection('invalid_signature');
-        res.status(401).json({ ok: false, code: 'INVALID_SIGNATURE' });
-        return;
-      }
+      return;
     }
 
     next();

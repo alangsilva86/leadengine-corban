@@ -32,7 +32,34 @@ Cabeçalhos: `X-API-Key` (chave crua, sem `Bearer`), `Accept: application/json`,
 
 Corpo dos envios: `{ sessionId, instanceId, to, type, previewUrl?, externalId?, metadata?, template?, location?, contact?, contacts? }` mais `text`/`message` (texto) ou `caption`/`message` e o objeto aninhado `media: { url, mimetype?, fileName? }` (mídia). Não existe `mediaUrl` plano no corpo enviado ao broker.
 
-Erros de envio do broker: `409 SESSION_NOT_CONNECTED`, `422 INVALID_TO`, `400 INVALID_PAYLOAD`, `502 RECIPIENT_LOOKUP_FAILED` e `502 SEND_FAILED` (o Baileys recusou/lançou erro no `sendMessage`; antes virava `500 INTERNAL_ERROR`). O broker não barra envios por restrição da conta: só expõe os sinais abaixo; quem decide é a API.
+**Mídia por URL (lado da API, proteção contra SSRF).** O broker baixa `media.url` de dentro da rede interna, então a API
+valida a URL antes de despachar (`apps/api/src/services/whatsapp-media-url-policy.ts`, chamada em `sendToContact`,
+`sendOnTicket`, `sendAdHoc` e no ponto único de despacho `send-message.ts`, antes de gravar a mensagem ou criar o
+ticket). Só passa URL `https:` (`http:` apenas com `NODE_ENV` diferente de `production`), sem usuário/senha, cujo host
+está na allowlist — o host de `S3_ENDPOINT` (storage próprio: as URLs assinadas devolvidas por
+`POST /api/whatsapp/uploads`, que é o fluxo de anexos do Composer) mais `WHATSAPP_MEDIA_ALLOWED_HOSTS` (vírgulas; aceita
+`host`, `host:porta`, URL completa ou `*.dominio` para subdomínios) — e que não é IP literal privado, loopback,
+link-local ou reservado (nem `localhost`; IPv4 em decimal/hex e IPv6 mapeado também contam). Fora de produção um IP
+privado só passa se ele mesmo estiver na allowlist (MinIO/Supabase local). Recusa: `400`
+`{ error: { code: "MEDIA_URL_NOT_ALLOWED", message, details: { reason } } }`, com `reason` =
+`INVALID_URL` | `PROTOCOL_NOT_ALLOWED` | `CREDENTIALS_NOT_ALLOWED` | `PRIVATE_ADDRESS` | `HOST_NOT_ALLOWED`; nada é gravado
+nem enviado. A API não resolve DNS: um nome permitido que resolva para IP interno é barrado pelo broker, que valida de
+novo do lado dele (defesa em profundidade).
+
+Recusas de mídia vindas do broker (lado da API): `400 MEDIA_URL_NOT_ALLOWED`, `413 MEDIA_TOO_LARGE` e
+`424 MEDIA_FETCH_FAILED` são lidas com o `reason` do corpo (`handleWhatsAppBrokerError` guarda em
+`WhatsAppBrokerError.details.reason`), não passam pela tradução 400 → `INVALID_TO` (que num primeiro contato gravaria o
+número na supressão `INVALID_NUMBER`) nem por `BROKER_TIMEOUT`, deixam a mensagem `FAILED` sem nova tentativa, não contam
+para o circuit breaker da instância e chegam ao cliente com o mesmo status e código:
+`{ error: { code, message, details: { reason, source: "broker", brokerRequestId } } }`. `502 SEND_OUTCOME_UNKNOWN` cai na
+regra geral de 5xx do envio: resultado incerto, mensagem `PENDING` para conciliação, sem marcar falha nem reenviar, e o
+envio conta para orçamento/frequência.
+
+Erros de envio do broker: `409 SESSION_NOT_CONNECTED`, `422 INVALID_TO`, `400 INVALID_PAYLOAD`, `502 RECIPIENT_LOOKUP_FAILED`, `502 SEND_FAILED` (o Baileys recusou/lançou erro no `sendMessage`; antes virava `500 INTERNAL_ERROR`) e `502 SEND_OUTCOME_UNKNOWN` (abaixo). Só no `send-media`, todos antes de qualquer envio: `400 MEDIA_URL_NOT_ALLOWED`, `413 MEDIA_TOO_LARGE` (> 100 MB) e `424 MEDIA_FETCH_FAILED`. O broker não barra envios por restrição da conta: só expõe os sinais abaixo; quem decide é a API.
+
+**`Idempotency-Key` persistente (lado do broker).** A chave (por instância, 24 h) fica num journal append-only em `BROKER_DATA_DIR/idempotency.jsonl` e sobrevive a restart, OOM e SIGKILL: repetição de um envio concluído devolve a mesma resposta (`Idempotent-Replayed: true`) sem reenviar. O registro "em andamento" é gravado imediatamente antes do `sendMessage` (validação, consulta do número e download da mídia não gravam nada — se falharem, a API pode repetir com a mesma chave). Uma chave que o boot encontra "em andamento" (o processo morreu no meio do envio, que pode ou não ter saído) **nunca é reenviada**: todo retry com ela recebe `502 SEND_OUTCOME_UNKNOWN` até expirar (24 h). É 5xx de propósito — a API trata 5xx de envio como resultado incerto (mensagem `PENDING`, sem falha nem reenvio). `SEND_FAILED` continua liberando a chave. Detalhes (formato, compactação, arquivo corrompido, custo de I/O) no README do broker.
+
+**Mídia por URL (lado do broker, proteção contra SSRF).** O broker baixa `media.url` ele mesmo e entrega o arquivo ao Baileys (que nunca recebe a URL): `https:` (`http:` só com `NODE_ENV` diferente de `production`), sem usuário/senha, host em `BROKER_MEDIA_ALLOWED_HOSTS` quando definida (mesmo formato de `WHATSAPP_MEDIA_ALLOWED_HOSTS`), e **todos** os endereços resolvidos pelo DNS precisam ser públicos (privado, loopback, link-local/`169.254.169.254`, CGNAT, ULA `fc00::/7`/`fd00:ec2::254`, multicast, reservados e IPv4 embutido em IPv6 são recusados). A conexão usa os endereços validados (sem nova consulta: imune a DNS rebinding); redirecionamentos (até 3) são validados salto a salto; limite de 100 MB e 60 s. Fora de produção, um host listado sem curinga pode ser interno (MinIO/Supabase local), como na API. Recusa: `400 { error: { code: "MEDIA_URL_NOT_ALLOWED", message, reason, details: { reason }, requestId } }` com `reason` = `PROTOCOL_NOT_ALLOWED` | `CREDENTIALS_NOT_ALLOWED` | `HOST_NOT_ALLOWED` | `PRIVATE_ADDRESS` (os mesmos valores da API). Falha ao baixar uma URL permitida: `424 MEDIA_FETCH_FAILED` com `reason` = `DNS_LOOKUP_FAILED` | `NETWORK_ERROR` | `HTTP_STATUS` | `TOO_MANY_REDIRECTS` | `EMPTY_BODY` | `TIMEOUT` (4xx: nada foi enviado).
 
 ### Instância (resposta de `GET /instances`, `/status`, `/qr.png`, create)
 
@@ -59,7 +86,11 @@ Fora do contrato atual:
 
 ## Broker → API (webhook)
 
-Rota: `POST /api/integrations/whatsapp/webhook` (alias `POST /api/webhooks/whatsapp`; `GET /api/webhooks/whatsapp` responde ao desafio de verificação), em `apps/api/src/routes/webhooks.ts`. Corpo de até 1 MB (`apps/api/src/app/security.ts`) e rate limit de 60 requisições a cada 10 s por IP.
+Rota: `POST /api/integrations/whatsapp/webhook` (alias `POST /api/webhooks/whatsapp`; `GET /api/webhooks/whatsapp` responde ao desafio de verificação), em `apps/api/src/routes/webhooks.ts`. Corpo de até 1 MB (`apps/api/src/app/security.ts`). Rate limit por IP em janelas de 10 s: requisições **sem**
+credencial válida, 60; requisições do broker autenticadas (chave e, quando exigida, assinatura HMAC válidas —
+`features/whatsapp-inbound/routes/webhook-auth.ts`), 3000 (`WHATSAPP_WEBHOOK_AUTHENTICATED_RATE_LIMIT_MAX`), porque o
+broker faz um POST por evento e reenvia o spool no boot. O webhook autenticado também não conta no limiter global de
+`/api` (produção); o não autenticado conta nos dois.
 
 Autenticação (`features/whatsapp-inbound/routes/webhook-controller.ts`):
 

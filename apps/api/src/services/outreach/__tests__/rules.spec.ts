@@ -353,6 +353,43 @@ describe('hash de telefone da supressão', () => {
     expect(toCanonicalPhoneDigits(null)).toBeNull();
     expect(toCanonicalPhoneDigits('+1234567890123456')).toBeNull();
   });
+
+  it('descarta o código de operadora (0 + CSP + DDD + número) sem confundir com o 0 de tronco', () => {
+    const mobile = '5511912345678';
+    for (const raw of ['0 21 11 91234-5678', '0xx21 11 91234-5678', '015 11 91234-5678', '(0 41) (11) 91234 5678', '02111912345678']) {
+      expect(toCanonicalPhoneDigits(raw)).toBe(mobile);
+    }
+    expect(fingerprintPhone('0 21 11 91234-5678')?.hash).toBe(fingerprintPhone('+55 11 91234-5678')?.hash);
+    // Fixo (8 dígitos) e celular antigo de 8 dígitos (ganha o nono dígito, como nos outros formatos).
+    expect(toCanonicalPhoneDigits('015 11 3333-4444')).toBe('551133334444');
+    expect(toCanonicalPhoneDigits('0 21 11 8888-7777')).toBe('5511988887777');
+    // O 0 de tronco sem operadora (11–12 dígitos) e o "0xx" sem CSP continuam como antes.
+    expect(toCanonicalPhoneDigits('0 11 91234-5678')).toBe(mobile);
+    expect(toCanonicalPhoneDigits('0xx11 91234-5678')).toBe(mobile);
+    expect(toCanonicalPhoneDigits('011 3333-4444')).toBe('551133334444');
+    // "00" segue sendo prefixo internacional (um CSP nunca começa com 0).
+    expect(toCanonicalPhoneDigits('0055 11 91234-5678')).toBe(mobile);
+    // Com "+" o número nunca é lido como discagem nacional (o DDI informado é mantido).
+    expect(toCanonicalPhoneDigits('+44 020 7946 09581')).toBe('44020794609581');
+  });
+
+  it('CSP 55 coincide com a leitura "0 + DDI 55": as duas dão o mesmo número', () => {
+    expect(toCanonicalPhoneDigits('0 55 11 91234-5678')).toBe('5511912345678');
+    expect(toCanonicalPhoneDigits('0 55 11 3333-4444')).toBe('551133334444');
+  });
+
+  it('na dúvida não normaliza: 13–14 dígitos com um 0 inicial que não fecham como 0 + CSP + DDD + número viram null', () => {
+    // DDD com 0 (não existe DDD com 0).
+    expect(toCanonicalPhoneDigits('0 21 01 91234-5678')).toBeNull();
+    expect(toCanonicalPhoneDigits('0 21 10 91234-5678')).toBeNull();
+    // Assinante de 9 dígitos que não é celular (não começa com 9).
+    expect(toCanonicalPhoneDigits('0 21 11 81234-5678')).toBeNull();
+    // Assinante de 8 dígitos começando com 0 ou 1 (não existe).
+    expect(toCanonicalPhoneDigits('0 21 11 1234-5678')).toBeNull();
+    expect(toCanonicalPhoneDigits('0 21 11 0234-5678')).toBeNull();
+    // Antes virava um número "estrangeiro" de 12–13 dígitos (hash de outra pessoa); agora não gera hash.
+    expect(fingerprintPhone('0 351 912 345 678')).toBeNull();
+  });
 });
 
 describe('configurações do tenant', () => {

@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 
 const logger = {
   info: vi.fn(),
@@ -675,6 +675,11 @@ describe('ticket-service dispatch guard', () => {
   });
 
   it('includes media payload details when dispatching attachments', async () => {
+    // Mídia por URL só sai para o broker com host na allowlist (services/whatsapp-media-url-policy.ts).
+    vi.stubEnv('WHATSAPP_MEDIA_ALLOWED_HOSTS', 'cdn.example.com');
+    onTestFinished(() => {
+      vi.unstubAllEnvs();
+    });
     const ticket = {
       id: 'ticket-media-1',
       tenantId: 'tenant-media-1',
