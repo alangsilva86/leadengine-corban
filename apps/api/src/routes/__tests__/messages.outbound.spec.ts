@@ -14,6 +14,7 @@ const {
   messageFindFirstMock,
   userDeleteManyMock,
   userUpsertMock,
+  tenantFindUniqueMock,
   restoreMvpBypassEnv,
 } = vi.hoisted(() => {
   const originalMvpBypass = process.env.MVP_AUTH_BYPASS;
@@ -32,6 +33,7 @@ const {
     messageFindFirstMock: vi.fn(),
     userDeleteManyMock: vi.fn(),
     userUpsertMock: vi.fn(),
+    tenantFindUniqueMock: vi.fn(async () => null as unknown),
     restoreMvpBypassEnv: () => {
       if (originalMvpBypass === undefined) {
         delete process.env.MVP_AUTH_BYPASS;
@@ -108,6 +110,10 @@ vi.mock('../../lib/prisma', () => ({
       deleteMany: (...args: unknown[]) => userDeleteManyMock(...args),
       upsert: (...args: unknown[]) => userUpsertMock(...args),
     },
+    // Política de outreach (services/outreach): supressão sempre consultada; settings do tenant por teste.
+    tenant: { findUnique: (...args: unknown[]) => tenantFindUniqueMock(...args) },
+    suppressionEntry: { findMany: async () => [] },
+    outreachEvent: { create: async () => ({}), findMany: async () => [], count: async () => 0, findFirst: async () => null },
   },
   isDatabaseEnabled: true,
   DatabaseDisabledError: MockDatabaseDisabledError,
@@ -155,6 +161,19 @@ type MockUser = {
   role: string;
   isActive: boolean;
   permissions: string[];
+};
+
+/**
+ * Envio sem ticket aberto (contato/ad-hoc) é iniciado pela empresa: liga o outreach do tenant e fixa o relógio numa
+ * terça às 11:00 de São Paulo (dentro do horário de contato). O mock de message.findFirst devolve um INBOUND, então
+ * é um reengajamento (sem consentimento/conteúdo/orçamento).
+ */
+const enableOutreachOnWeekday = () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(new Date('2026-11-24T14:00:00.000Z'));
+  tenantFindUniqueMock.mockResolvedValue({
+    settings: { outreach: { enabled: true, identity: { companyName: 'ACME', cnpj: '00.000.000/0001-00', partnerBank: 'Banco X' } } },
+  });
 };
 
 const buildApp = (overrides: Partial<MockUser> = {}) => {
@@ -429,6 +448,9 @@ describe('Outbound message routes', () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
+    tenantFindUniqueMock.mockReset();
+    tenantFindUniqueMock.mockResolvedValue(null);
     registerSocketServer(null);
     getTransportSpy.mockRestore();
     sendMessageMock.mockReset();
@@ -845,6 +867,7 @@ describe('Outbound message routes', () => {
   });
 
   it('normalizes broker errors on the contact send route as well', async () => {
+    enableOutreachOnWeekday();
     sendMessageMock.mockRejectedValueOnce(
       new WhatsAppBrokerError('Session disconnected', 'SESSION_NOT_CONNECTED', 409, 'req-contact-409')
     );
@@ -961,6 +984,14 @@ describe('Outbound message routes', () => {
       updatedAt: new Date(),
     }));
 
+    // Sem ticket aberto o envio é iniciado pela empresa (reengajamento: o contato escreveu antes): exige
+    // outreach ativo e horário de contato — relógio fixo numa terça às 11:00 de São Paulo.
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-11-24T14:00:00.000Z'));
+    tenantFindUniqueMock.mockResolvedValue({
+      settings: { outreach: { enabled: true, identity: { companyName: 'ACME', cnpj: '00.000.000/0001-00', partnerBank: 'Banco X' } } },
+    });
+
     const app = buildApp({ tenantId, id: 'operator-fallback' });
     const response = await request(app)
       .post(`/api/contacts/${contact.id}/messages`)
@@ -1002,6 +1033,7 @@ describe('Outbound message routes', () => {
   });
 
   it('surfaces normalized broker errors for ad-hoc sends', async () => {
+    enableOutreachOnWeekday();
     sendMessageMock.mockRejectedValueOnce(
       new WhatsAppBrokerError('Invalid destination number', 'INVALID_DESTINATION', 400, 'adhoc-400')
     );

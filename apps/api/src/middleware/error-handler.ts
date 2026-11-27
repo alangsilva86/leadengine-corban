@@ -16,6 +16,7 @@ import { CircuitBreakerOpenError } from '../utils/circuit-breaker';
 import { PhoneNormalizationError } from '../utils/phone';
 import { DatabaseDisabledError } from '../lib/prisma';
 import { HandledError } from '../utils/http-validation';
+import { isOutreachPolicyError } from '../services/outreach/errors';
 
 const readErrorDetails = (err: unknown): unknown => {
   if (typeof err === 'object' && err !== null && 'details' in err) {
@@ -125,6 +126,26 @@ export const errorHandler = (
   // Se a resposta já foi enviada, delegar para o handler padrão do Express
   if (res.headersSent) {
     return next(error);
+  }
+
+  // Bloqueios de política de outreach: status e código próprios (409/422/423/429/400), corpo
+  // `{ success:false, error:{ code, message, details } }`. Antes dos ramos genéricos (é um DomainError).
+  if (isOutreachPolicyError(error)) {
+    const requestId = req.rid ?? null;
+    res.locals.errorCode = error.code;
+    logger.warn('API Error', {
+      requestId,
+      error: { status: error.status, code: error.code, name: error.name },
+      request: { method: req.method, route: req.route?.path },
+    });
+    if (requestId) {
+      res.setHeader('X-Request-Id', requestId);
+    }
+    res.status(error.status).json({
+      success: false,
+      error: { code: error.code, message: error.message, details: error.details ?? {}, requestId },
+    });
+    return;
   }
 
   let apiError: ApiError;

@@ -12,6 +12,9 @@ import {
 } from '../../lib/metrics';
 import type { WhatsAppTransport } from '../../features/whatsapp-transport';
 import type { NormalizedMessagePayload, OutboundMessageError, OutboundMessageResponse } from '@ticketz/contracts';
+import type { PolicyPurpose } from '../outreach/policy';
+import type { OutboundContentSummary } from '../outreach/content';
+import { summarizeOutboundContent } from '../outreach/summarize-content';
 
 type EmitMessageUpdatedEventsFn = (
   tenantId: string,
@@ -37,6 +40,7 @@ type WhatsAppSendModuleDeps = {
   resolveWhatsAppInstanceId: ResolveWhatsAppInstanceIdFn;
   createTicket: CreateTicketFn;
   openStatuses: ReadonlySet<TicketStatus | string>;
+  assertProspectiveSendAllowed?: AssertProspectiveSendAllowedFn;
 };
 
 const normalizeNullableString = (value: string | null | undefined): string | null => {
@@ -303,7 +307,17 @@ type SendAdHocParams = {
 export type WhatsAppTransportDependencies = {
   transport?: WhatsAppTransport;
   emitMessageUpdatedEvents?: EmitMessageUpdatedEventsFn;
+  /** Só código do servidor define (ex.: confirmação de opt-out); nunca vem do corpo HTTP. */
+  outreachPurpose?: PolicyPurpose;
 };
+
+/** Pré-checagem de política para um envio que vai CRIAR o ticket (sendToContact sem ticket aberto). */
+export type AssertProspectiveSendAllowedFn = (params: {
+  tenantId: string;
+  contactId: string;
+  instanceId: string;
+  content: OutboundContentSummary;
+}) => Promise<unknown>;
 
 export const createWhatsAppSendModule = (deps: WhatsAppSendModuleDeps) => {
   const sendOnTicket = async (
@@ -488,6 +502,34 @@ export const createWhatsAppSendModule = (deps: WhatsAppSendModuleDeps) => {
     let activeTicket = existingTickets.find((ticketRecord) => deps.openStatuses.has(ticketRecord.status));
 
     if (!activeTicket) {
+      // Sem ticket aberto o envio é necessariamente iniciado pela empresa: valida instância e política ANTES de
+      // criar o ticket, para um envio recusado não deixar um ticket vazio (e um ticket.created) para trás.
+      if (!instanceId) {
+        throw new DomainError(
+          'Nenhuma instância do WhatsApp está configurada para este contato. Informe instanceId no envio.',
+          'WHATSAPP_INSTANCE_REQUIRED',
+          { contactId, tenantId: resolvedTenantId }
+        );
+      }
+      if (deps.assertProspectiveSendAllowed) {
+        await deps.assertProspectiveSendAllowed({
+          tenantId: resolvedTenantId,
+          contactId,
+          instanceId,
+          content: summarizeOutboundContent({
+            type: payload.type,
+            content: payload.content ?? null,
+            caption: payload.caption ?? null,
+            mediaUrl: payload.mediaUrl ?? null,
+            metadata: {
+              ...(payload.location ? { location: payload.location } : {}),
+              ...(payload.contact ? { contact: payload.contact } : {}),
+              ...(payload.template ? { template: payload.template } : {}),
+              ...(payload.poll ? { poll: payload.poll } : {}),
+            },
+          }),
+        });
+      }
       const queueId = await resolveDefaultQueueId(resolvedTenantId);
       activeTicket = await deps.createTicket({
         tenantId: resolvedTenantId,

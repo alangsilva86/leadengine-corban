@@ -67,6 +67,10 @@ const prisma = {
   queue: {
     findFirst: vi.fn(),
   },
+  // Política de outreach (services/outreach): supressão sempre consultada; tenant sem settings = desligado.
+  tenant: { findUnique: vi.fn(async () => null) },
+  suppressionEntry: { findMany: vi.fn(async () => []) },
+  outreachEvent: { create: vi.fn(async () => ({})), findMany: vi.fn(async () => []), count: vi.fn(async () => 0) },
 };
 
 vi.mock('../../lib/prisma', () => ({

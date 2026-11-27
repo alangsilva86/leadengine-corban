@@ -2,6 +2,7 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 import { Prisma } from '@prisma/client';
 import { NotFoundError } from '@ticketz/core';
 import { DEFAULT_QUEUE_CACHE_TTL_MS } from '../constants';
+import { dedupeCache } from '../dedupe';
 import {
   attemptAutoProvisionWhatsAppInstance,
   ensureInboundQueueForInboundMessage,
@@ -183,6 +184,23 @@ vi.mock('@ticketz/storage', () => ({
 }));
 
 const ensureTenantRecordMock = vi.hoisted(() => vi.fn());
+
+// Outreach: opt-out antes da IA. Wrappers devolvem promessas mesmo depois de vi.resetAllMocks().
+const outreachMocks = vi.hoisted(() => ({
+  handleInboundOptOut: vi.fn(),
+  processAiAutoReply: vi.fn(),
+  aiEnabled: { value: false },
+}));
+vi.mock('../../../../services/outreach/opt-out-service', () => ({
+  handleInboundOptOut: (...args: unknown[]) =>
+    outreachMocks.handleInboundOptOut(...args) ?? Promise.resolve({ matched: false }),
+}));
+vi.mock('../../../../services/ai-auto-reply-service', () => ({
+  processAiAutoReply: (...args: unknown[]) => outreachMocks.processAiAutoReply(...args) ?? Promise.resolve(),
+}));
+vi.mock('../../../../config/ai-route', () => ({
+  getAiRoutingPreferences: () => ({ serverAutoReplyEnabled: outreachMocks.aiEnabled.value }),
+}));
 
 vi.mock('../../../../services/tenant-service', () => ({
   ensureTenantRecord: ensureTenantRecordMock,
@@ -1314,6 +1332,122 @@ describe('processStandardInboundEvent', () => {
         queueId: 'queue-fallback',
       })
     );
+  });
+
+  it.each([
+    ['SAIR', true],
+    ['Olá! Quero uma simulação', false],
+  ])('opt-out (%s) é tratado antes da IA e pula a resposta automática: %s', async (text, isOptOut) => {
+    outreachMocks.aiEnabled.value = true;
+    outreachMocks.handleInboundOptOut.mockResolvedValue(
+      isOptOut ? { matched: true, keyword: 'sair', suppressionCreated: true, confirmationSent: true } : { matched: false }
+    );
+    const instanceRecord = { id: 'wa-optout', tenantId: 'tenant-optout', name: 'WhatsApp', brokerId: 'wa-optout' } as const;
+    const event = {
+      id: `event-optout-${isOptOut}`,
+      instanceId: instanceRecord.id,
+      tenantId: instanceRecord.tenantId,
+      direction: 'INBOUND',
+      contact: { phone: '+5511988887777', name: 'Cliente' },
+      message: { id: `broker-optout-${isOptOut}`, text },
+      timestamp: new Date().toISOString(),
+      metadata: { requestId: 'req-optout' },
+      chatId: null,
+      externalId: null,
+      sessionId: null,
+    } as unknown as InboundEvent;
+
+    findFirstMock.mockResolvedValueOnce({ id: 'queue-1', tenantId: instanceRecord.tenantId });
+    campaignFindManyMock.mockResolvedValueOnce([]);
+    campaignUpsertMock.mockResolvedValueOnce({ id: 'campaign-1', tenantId: instanceRecord.tenantId, whatsappInstanceId: instanceRecord.id });
+    createTicketMock.mockResolvedValueOnce({ id: 'ticket-optout' });
+    contactFindUniqueMock.mockResolvedValueOnce(null);
+    contactFindFirstMock.mockResolvedValueOnce(null);
+    contactCreateMock.mockResolvedValueOnce({
+      id: 'contact-optout',
+      tenantId: instanceRecord.tenantId,
+      displayName: 'Cliente',
+      fullName: 'Cliente',
+      primaryPhone: '+5511988887777',
+    });
+    sendMessageMock.mockResolvedValueOnce({ id: 'timeline-optout', createdAt: new Date(), metadata: {}, content: text });
+    ticketFindUniqueMock.mockResolvedValueOnce({ id: 'ticket-optout', status: 'OPEN', updatedAt: new Date() });
+
+    try {
+      await testing.processStandardInboundEvent(event, Date.now(), {
+        preloadedInstance: instanceRecord as unknown as Parameters<TestingHelpers['processStandardInboundEvent']>[2]['preloadedInstance'],
+      });
+    } finally {
+      outreachMocks.aiEnabled.value = false;
+    }
+
+    expect(outreachMocks.handleInboundOptOut).toHaveBeenCalledWith(
+      expect.objectContaining({
+        tenantId: instanceRecord.tenantId,
+        ticketId: 'ticket-optout',
+        contactId: 'contact-optout',
+        instanceId: instanceRecord.id,
+        phone: '+5511988887777',
+        messageId: 'timeline-optout',
+        text,
+      })
+    );
+    // Sem falha, a chave de dedupe é registrada normalmente depois do opt-out.
+    expect([...dedupeCache.keys()].some((key) => key.startsWith(`${instanceRecord.tenantId}:`))).toBe(true);
+    if (isOptOut) {
+      expect(outreachMocks.processAiAutoReply).not.toHaveBeenCalled();
+    } else {
+      expect(outreachMocks.processAiAutoReply).toHaveBeenCalledWith(expect.objectContaining({ messageId: 'timeline-optout' }));
+    }
+  });
+
+  it('falha ao gravar o opt-out propaga o erro e não registra a chave de dedupe (o job é reprocessado)', async () => {
+    outreachMocks.aiEnabled.value = true;
+    outreachMocks.handleInboundOptOut.mockRejectedValueOnce(new Error('db down'));
+    const instanceRecord = { id: 'wa-optout-fail', tenantId: 'tenant-optout-fail', name: 'WhatsApp', brokerId: 'wa-optout-fail' } as const;
+    const event = {
+      id: 'event-optout-fail',
+      instanceId: instanceRecord.id,
+      tenantId: instanceRecord.tenantId,
+      direction: 'INBOUND',
+      contact: { phone: '+5511988887777', name: 'Cliente' },
+      message: { id: 'broker-optout-fail', text: 'SAIR' },
+      timestamp: new Date().toISOString(),
+      metadata: { requestId: 'req-optout-fail' },
+      chatId: null,
+      externalId: null,
+      sessionId: null,
+    } as unknown as InboundEvent;
+
+    findFirstMock.mockResolvedValueOnce({ id: 'queue-1', tenantId: instanceRecord.tenantId });
+    campaignFindManyMock.mockResolvedValueOnce([]);
+    campaignUpsertMock.mockResolvedValueOnce({ id: 'campaign-1', tenantId: instanceRecord.tenantId, whatsappInstanceId: instanceRecord.id });
+    createTicketMock.mockResolvedValueOnce({ id: 'ticket-optout-fail' });
+    contactFindUniqueMock.mockResolvedValueOnce(null);
+    contactFindFirstMock.mockResolvedValueOnce(null);
+    contactCreateMock.mockResolvedValueOnce({
+      id: 'contact-optout-fail',
+      tenantId: instanceRecord.tenantId,
+      displayName: 'Cliente',
+      fullName: 'Cliente',
+      primaryPhone: '+5511988887777',
+    });
+    sendMessageMock.mockResolvedValueOnce({ id: 'timeline-optout-fail', createdAt: new Date(), metadata: {}, content: 'SAIR' });
+    ticketFindUniqueMock.mockResolvedValueOnce({ id: 'ticket-optout-fail', status: 'OPEN', updatedAt: new Date() });
+
+    try {
+      await expect(
+        testing.processStandardInboundEvent(event, Date.now(), {
+          preloadedInstance: instanceRecord as unknown as Parameters<TestingHelpers['processStandardInboundEvent']>[2]['preloadedInstance'],
+        })
+      ).rejects.toThrow('db down');
+    } finally {
+      outreachMocks.aiEnabled.value = false;
+    }
+
+    expect(outreachMocks.handleInboundOptOut).toHaveBeenCalledTimes(1);
+    expect(outreachMocks.processAiAutoReply).not.toHaveBeenCalled();
+    expect([...dedupeCache.keys()].some((key) => key.startsWith(`${instanceRecord.tenantId}:`))).toBe(false);
   });
 
   it('prefers WhatsApp push name over contact name when deriving identity', async () => {

@@ -9,6 +9,7 @@ import {
 } from '@ticketz/storage';
 
 import { emitMessageUpdatedEvents } from '../../../../services/ticket-service';
+import { handleRestrictedAck } from '../../../../services/outreach/instance-state';
 import { normalizeBaileysMessageStatus } from '../../services/baileys-status-normalizer';
 import type { RawBaileysUpsertEvent } from '../../services/baileys-raw-normalizer';
 import { normalizeChatId } from '../../utils/poll-helpers';
@@ -25,6 +26,17 @@ export type MessageLookupResult = {
 };
 
 const ACK_RANK: Record<string, number> = { SENT: 1, DELIVERED: 2, READ: 3 };
+
+/** Erro 463 (NACK: conta com restrição de contato), sinalizado pelo broker em `update.error`. */
+const RESTRICTED_ACK_ERROR = '463';
+
+const readAckError = (...candidates: unknown[]): string | null => {
+  for (const candidate of candidates) {
+    if (typeof candidate === 'number' && Number.isFinite(candidate)) return String(candidate);
+    if (typeof candidate === 'string' && candidate.trim()) return candidate.trim();
+  }
+  return null;
+};
 const ackRank = (status: string | null | undefined): number => {
   if (!status) return 0;
   const key = status.toString().toUpperCase();
@@ -188,6 +200,7 @@ export const processMessagesUpdate = async (
       normalizeChatId(readString(keyRecord?.remoteJid, updateRecord.remoteJid, participant, updateDetails?.jid)) ?? null;
 
     let lookup: MessageLookupResult | null = null;
+    const ackError = readAckError(updateDetails?.error, updateRecord.error);
 
     try {
       lookup = await findMessageForStatusUpdate({
@@ -195,6 +208,46 @@ export const processMessagesUpdate = async (
         messageId,
         ticketId: readString(updateRecord.ticketId, ticketCandidate),
       });
+
+      // 463 = restrição de contato: pausa primeiros contatos do número (24 h até o WHATSAPP_INSTANCE_STATE refinar).
+      // Vale mesmo se a mensagem não for encontrada: o sinal é do número, não da mensagem. Nunca reenviamos.
+      if (ackError === RESTRICTED_ACK_ERROR) {
+        const restrictedTenantId = lookup?.tenantId ?? tenantCandidate;
+        const restrictedInstanceId = context.instanceId ?? lookup?.instanceId ?? null;
+        if (restrictedTenantId && restrictedInstanceId) {
+          try {
+            const outcome = await handleRestrictedAck({
+              tenantId: restrictedTenantId,
+              instanceId: restrictedInstanceId,
+              messageId: lookup?.messageId ?? null,
+              errorText: readString(updateDetails?.errorText, updateRecord.errorText),
+            });
+            logger.warn('whatsapp.ack.restricted_463', {
+              requestId: context.requestId,
+              tenantId: restrictedTenantId,
+              instanceId: restrictedInstanceId,
+              messageId,
+              pausedUntil: outcome.pausedUntil,
+              deduplicated: outcome.deduplicated,
+            });
+            whatsappWebhookEventsCounter.inc({
+              origin: 'webhook',
+              tenantId: restrictedTenantId,
+              instanceId: restrictedInstanceId,
+              result: 'accepted',
+              reason: 'ack_restricted_463',
+            });
+          } catch (restrictionError) {
+            logger.error('whatsapp.ack.restricted_463.failed', {
+              requestId: context.requestId,
+              tenantId: restrictedTenantId,
+              instanceId: restrictedInstanceId,
+              error: restrictionError instanceof Error ? restrictionError.message : String(restrictionError),
+            });
+            throw restrictionError;
+          }
+        }
+      }
 
       if (!lookup || (context.instanceId && lookup.instanceId !== context.instanceId)) {
         whatsappWebhookEventsCounter.inc({

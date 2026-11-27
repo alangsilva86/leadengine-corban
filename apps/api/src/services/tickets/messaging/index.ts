@@ -3,12 +3,15 @@ import { sendMessage, emitMessageUpdatedEvents } from './send-message';
 import { resolveWhatsAppInstanceId, normalizeBrokerStatus } from '../shared/whatsapp';
 import { createTicket } from '../mutations/lifecycle';
 import { OPEN_STATUSES } from '../constants';
+import { assertWhatsAppSendAllowed } from '../whatsapp-policy';
 
 const whatsappSendModule = createWhatsAppSendModule({
   sendMessage,
   resolveWhatsAppInstanceId,
   createTicket,
   openStatuses: OPEN_STATUSES,
+  assertProspectiveSendAllowed: ({ tenantId, contactId, instanceId, content }) =>
+    assertWhatsAppSendAllowed({ tenantId, ticketId: null, contactId, instanceId, phase: 'precheck', content }),
 });
 
 export const sendOnTicket = whatsappSendModule.sendOnTicket;

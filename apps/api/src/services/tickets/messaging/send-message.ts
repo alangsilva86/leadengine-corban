@@ -17,6 +17,13 @@ import { resolveTicketAgreementId } from '../shared/realtime';
 import { resolveProviderMessageId, resolveWhatsAppInstanceId, normalizeBrokerStatus } from '../shared/whatsapp';
 import { mergeEnrichmentMetadata } from '../enrichment';
 import { assertWhatsAppSendAllowed } from '../whatsapp-policy';
+import {
+  isOutreachPolicyError,
+  recordOutreachSendFailure,
+  recordOutreachSendOutcome,
+  summarizeOutboundContent,
+  type SendPolicyDecision,
+} from '../../outreach';
 import { hashIdempotentPayload } from '../../../utils/idempotency';
 import { logger } from '../../../config/logger';
 import { prisma } from '../../../lib/prisma';
@@ -225,7 +232,29 @@ export const sendMessage = async (
     if (prior) return prior;
     messageMetadata.outboundIntentHash = intentHash;
   }
-  if (shouldDispatch) await assertWhatsAppSendAllowed({ tenantId, ticketId: ticket.id, contactId: ticket.contactId, instanceId: effectiveInstanceId });
+  // Política de outreach (services/outreach/policy.ts): pré-checagem antes de gravar a mensagem — um envio bloqueado
+  // não deixa linha FAILED. Ecos do provedor (fromMe) e mensagens recebidas nunca passam por aqui.
+  const outreachPurpose = dependencies.outreachPurpose;
+  const outboundContent = shouldDispatch
+    ? summarizeOutboundContent({
+        type: input.type ?? 'TEXT',
+        content: input.content ?? null,
+        caption: input.caption ?? null,
+        mediaUrl: input.mediaUrl ?? null,
+        metadata: messageMetadata,
+      })
+    : null;
+  if (shouldDispatch) {
+    await assertWhatsAppSendAllowed({
+      tenantId,
+      ticketId: ticket.id,
+      contactId: ticket.contactId,
+      instanceId: effectiveInstanceId,
+      phase: 'precheck',
+      content: outboundContent,
+      ...(outreachPurpose ? { purpose: outreachPurpose } : {}),
+    });
+  }
   mergeEnrichmentMetadata(messageMetadata, input.metadata ?? null, ticket.metadata ?? null);
 
   if (effectiveInstanceId) {
@@ -470,6 +499,8 @@ export const sendMessage = async (
         let dispatchInstanceId: string | null = null;
         let dispatchBrokerId: string | null = null;
         let attemptedDispatch = false;
+        let policyDecision: SendPolicyDecision | null = null;
+        let policyBlocked = false;
         try {
           const dispatchResolution = await resolveDispatchInstanceId(instanceId, overrideRecord ?? undefined);
           dispatchInstanceId = dispatchResolution.dispatchInstanceId;
@@ -531,8 +562,22 @@ export const sendMessage = async (
             transportPayload.contacts = contactsMetadata;
           }
 
-          // Recheck just before the network call to respect suppression changes during preparation.
-          await assertWhatsAppSendAllowed({ tenantId, ticketId: ticket.id, contactId: ticket.contactId, instanceId });
+          // Recheck just before the network call to respect suppression changes during preparation. Na fase
+          // `dispatch` o primeiro contato reserva a vez (ritmo/orçamento) sob lock por instância.
+          try {
+            policyDecision = await assertWhatsAppSendAllowed({
+              tenantId,
+              ticketId: ticket.id,
+              contactId: ticket.contactId,
+              instanceId,
+              phase: 'dispatch',
+              content: outboundContent,
+              ...(outreachPurpose ? { purpose: outreachPurpose } : {}),
+            });
+          } catch (policyError) {
+            policyBlocked = true;
+            throw policyError;
+          }
           attemptedDispatch = true;
           const dispatchResult = await transport.sendMessage(
             dispatchInstanceId,
@@ -579,6 +624,8 @@ export const sendMessage = async (
             message = updated;
             statusChanged = true;
           }
+
+          await recordOutreachSendOutcome({ decision: policyDecision, messageId: message.id });
 
           if (circuitKey) {
             const wasOpen = recordCircuitSuccess(circuitKey);
@@ -639,6 +686,8 @@ export const sendMessage = async (
             // A mensagem fica PENDING (resultado incerto), mas a falha do broker ainda conta para o
             // circuit breaker; sem isso um broker fora do ar (5xx/timeout) nunca abria o circuito.
             registerCircuitFailure();
+            // Resultado incerto: a mensagem pode ter sido entregue — conta para orçamento/frequência.
+            await recordOutreachSendOutcome({ decision: policyDecision, messageId: message.id, uncertain: true });
             return message;
           }
           const rawErrorCode = transportError?.code ?? brokerError?.code;
@@ -704,7 +753,14 @@ export const sendMessage = async (
 
           await markAsFailed(failurePayload);
 
-          registerCircuitFailure();
+          // Bloqueio de política não é falha do transporte: não conta para o circuit breaker (senão envios
+          // recusados abririam o circuito e travariam também as respostas).
+          if (!policyBlocked && !isOutreachPolicyError(error)) {
+            registerCircuitFailure();
+          }
+          if (attemptedDispatch) {
+            await recordOutreachSendFailure({ decision: policyDecision, errorCode: typeof code === 'string' ? code : null });
+          }
 
           await emitUpdatesIfNeeded();
           throw error;

@@ -1,0 +1,530 @@
+import { ConflictError, NotFoundError } from '@ticketz/core';
+import type { SuppressionEntry } from '@prisma/client';
+
+import { logger } from '../../config/logger';
+import { prisma } from '../../lib/prisma';
+import type { BudgetFactor } from './budget';
+import { isValidFirstContactConsent } from './consent';
+import { checkFirstMessageContent, type OutboundContentSummary } from './content';
+import { OutreachPolicyError, type OutreachErrorCode } from './errors';
+import { recordOutreachEvent, recordOutreachEventWithRetry } from './events';
+import { evaluateContactFrequency } from './frequency';
+import { loadInstanceSnapshot, resolveSnapshotPause } from './health';
+import { evaluateContactHours, resolveTimeZone } from './hours';
+import {
+  applyInstanceStateSignal,
+  BROKER_STATE_FRESH_MS,
+  normalizeInstancePhone,
+  parseInstanceOutreachState,
+  patchInstanceOutreachState,
+  persistHealthPause,
+  refreshInstanceStateFromBroker,
+  resolveHardStop,
+  toDate,
+  withInstanceLock,
+  type BrokerInstanceFetcher,
+  type InstanceOutreachState,
+} from './instance-state';
+import { fingerprintPhone } from './phone-hash';
+import { addSuppression, findActiveSuppressionsByHash } from './suppression';
+import { loadOutreachSettings, type OutreachSettings } from './settings';
+
+/**
+ * Motor de política de envio (docs/outreach-guardrails.md). Chamado no ponto único de despacho
+ * (services/tickets/messaging/send-message.ts) — cobre todas as rotas, a IA e os envios em lote.
+ *
+ *   * Resposta (INBOUND do contato no mesmo ticket + instância nas últimas 24 h): liberada, salvo bloqueio total do
+ *     número, contato bloqueado ou opt-out POSTERIOR à mensagem recebida.
+ *   * Iniciada pela empresa: primeiro contato (nunca escreveu nesta instância, ou há mais de 90 dias) ou
+ *     reengajamento (escreveu nos últimos 90 dias). Checagens 1–12 na ordem da tabela; a primeira falha vence.
+ */
+
+const HOUR_MS = 3_600_000;
+const DAY_MS = 86_400_000;
+const SERVICE_WINDOW_MS = 24 * HOUR_MS;
+const REENGAGEMENT_WINDOW_MS = 90 * DAY_MS;
+
+export type SendKind = 'REPLY' | 'FIRST_CONTACT' | 'REENGAGEMENT';
+export type PolicyPhase = 'precheck' | 'dispatch';
+export type PolicyPurpose = 'DEFAULT' | 'OPT_OUT_CONFIRMATION';
+
+export type SendPolicyInput = {
+  tenantId: string;
+  /** `null` = ticket ainda não existe (pré-checagem de sendToContact): não há janela de resposta. */
+  ticketId: string | null;
+  contactId: string;
+  instanceId: string | null;
+  content?: OutboundContentSummary | null;
+  phase?: PolicyPhase;
+  /** Só código do servidor define (nunca vem do cliente HTTP). */
+  purpose?: PolicyPurpose;
+  now?: Date;
+};
+
+export type SendPolicyDecision = {
+  kind: SendKind;
+  tenantId: string;
+  contactId: string;
+  instanceId: string;
+  phone: string | null;
+  /** Primeiro contato que reservou a vez (ritmo) na fase de despacho. */
+  reserved: boolean;
+};
+
+export type PolicyDependencies = {
+  brokerFetcher?: BrokerInstanceFetcher;
+  loadSettings?: (tenantId: string) => Promise<OutreachSettings>;
+};
+
+const fail = (code: OutreachErrorCode, details: Record<string, unknown> = {}, message?: string): never => {
+  throw new OutreachPolicyError(code, details, message);
+};
+
+const iso = (date: Date | null | undefined): string | null => (date ? date.toISOString() : null);
+
+/** Opt-out vence outras listas; o restante vira CONTACT_SUPPRESSED com o motivo. */
+const pickSuppression = (entries: readonly SuppressionEntry[]) =>
+  entries.find((entry) => entry.reason === 'OPT_OUT') ?? entries[0] ?? null;
+
+export const evaluateSendPolicy = async (
+  input: SendPolicyInput,
+  deps: PolicyDependencies = {}
+): Promise<SendPolicyDecision> => {
+  const { tenantId, ticketId, contactId, instanceId } = input;
+  const now = input.now ?? new Date();
+  const phase = input.phase ?? 'precheck';
+  const purpose = input.purpose ?? 'DEFAULT';
+
+  if (!instanceId) {
+    throw new ConflictError('Selecione uma instância WhatsApp para enviar.');
+  }
+
+  const nowMs = now.getTime();
+  const [contact, instance, inbound] = await Promise.all([
+    prisma.contact.findFirst({
+      where: { id: contactId, tenantId },
+      select: {
+        isBlocked: true,
+        primaryPhone: true,
+        timezone: true,
+        isInssBeneficiary: true,
+        inssBenefitGrantedAt: true,
+      },
+    }),
+    prisma.whatsAppInstance.findFirst({
+      where: { id: instanceId, tenantId },
+      select: { id: true, brokerId: true, metadata: true, phoneNumber: true },
+    }),
+    ticketId
+      ? prisma.message.findFirst({
+          where: {
+            tenantId,
+            ticketId,
+            contactId,
+            instanceId,
+            direction: 'INBOUND',
+            externalId: { not: null },
+            createdAt: { gt: new Date(nowMs - SERVICE_WINDOW_MS) },
+            AND: [
+              { metadata: { path: ['normalizedTimestamp'], gt: nowMs - SERVICE_WINDOW_MS } },
+              { metadata: { path: ['normalizedTimestamp'], lte: nowMs } },
+            ],
+          },
+          orderBy: { createdAt: 'desc' },
+          select: { id: true, createdAt: true },
+        })
+      : Promise.resolve(null),
+  ]);
+
+  if (!contact) throw new NotFoundError('Contact', contactId);
+  if (!instance) throw new NotFoundError('WhatsAppInstance', instanceId);
+
+  const fingerprint = fingerprintPhone(contact.primaryPhone);
+  const suppressions = fingerprint ? await findActiveSuppressionsByHash(tenantId, fingerprint.hash, now) : [];
+  let state = parseInstanceOutreachState(instance.metadata);
+
+  let kind: SendKind = 'REPLY';
+  const decision = (): SendPolicyDecision => ({
+    kind,
+    tenantId,
+    contactId,
+    instanceId,
+    phone: contact.primaryPhone ?? null,
+    reserved: false,
+  });
+
+  const block = async (code: OutreachErrorCode, details: Record<string, unknown> = {}, message?: string): Promise<never> => {
+    await recordOutreachEvent({
+      tenantId,
+      type: 'BLOCKED',
+      code,
+      contactId,
+      instanceId,
+      details: { ...details, kind, phase, ticketId },
+    });
+    return fail(code, details, message);
+  };
+
+  const checkHardStop = async (): Promise<void> => {
+    const hardStop = resolveHardStop(state, now);
+    if (hardStop) {
+      await block('NUMBER_RESTRICTED', { reason: hardStop.reason, until: iso(hardStop.until), hardStop: true });
+    }
+  };
+
+  /* ---------------------------------------------------------------- Resposta na janela de 24 h */
+  if (inbound) {
+    if (contact.isBlocked) {
+      await block('CONTACT_SUPPRESSED', { reason: 'CONTACT_BLOCKED' }, 'O contato está bloqueado para comunicação.');
+    }
+    const optOut = suppressions.find((entry) => entry.reason === 'OPT_OUT');
+    const inboundAt = inbound.createdAt instanceof Date ? inbound.createdAt.getTime() : 0;
+    if (optOut && purpose !== 'OPT_OUT_CONFIRMATION' && optOut.createdAt.getTime() > inboundAt) {
+      await block('CONTACT_OPTED_OUT', { reason: 'OPT_OUT', optedOutAt: optOut.createdAt.toISOString() });
+    }
+    await checkHardStop();
+    return decision();
+  }
+
+  /* ---------------------------------------------------------------- Iniciada pela empresa */
+  const settings = await (deps.loadSettings ?? loadOutreachSettings)(tenantId);
+  const limits = settings.limits;
+
+  // Número da instância mudou (outro chip) desde o último estado gravado: registra e zera rampa/primeira conexão.
+  const rowPhone = normalizeInstancePhone(instance.phoneNumber);
+  if (rowPhone && rowPhone !== state.phoneNumber) {
+    const applied = await applyInstanceStateSignal({
+      tenantId,
+      instanceId,
+      signal: { phoneNumber: rowPhone },
+      source: 'phone_number_sync',
+      now,
+      limits,
+    });
+    if (applied) state = applied.state;
+  }
+
+  // Reengajamento só conta mensagens recebidas pelo número ATUAL da instância (depois de um reset/troca de chip
+  // o histórico do número anterior não vale: é primeiro contato).
+  const numberSince = toDate(state.numberSince);
+  const classificationFloor = Math.max(nowMs - REENGAGEMENT_WINDOW_MS, numberSince?.getTime() ?? 0);
+  const lastInbound = await prisma.message.findFirst({
+    where: { tenantId, contactId, instanceId, direction: 'INBOUND', createdAt: { gte: new Date(classificationFloor) } },
+    orderBy: { createdAt: 'desc' },
+    select: { createdAt: true },
+  });
+  kind = lastInbound ? 'REENGAGEMENT' : 'FIRST_CONTACT';
+  const isFirstContact = kind === 'FIRST_CONTACT';
+
+  // 1. Outreach desligado: comportamento de antes (só respostas), com código próprio.
+  if (!settings.enabled) {
+    await block('OUTREACH_DISABLED', {});
+  }
+
+  // 2. Supressão (qualquer motivo) ou contato bloqueado.
+  const suppression = pickSuppression(suppressions);
+  if (suppression?.reason === 'OPT_OUT') {
+    await block('CONTACT_OPTED_OUT', { reason: 'OPT_OUT', optedOutAt: suppression.createdAt.toISOString() });
+  } else if (suppression) {
+    await block('CONTACT_SUPPRESSED', { reason: suppression.reason });
+  } else if (contact.isBlocked) {
+    await block('CONTACT_SUPPRESSED', { reason: 'CONTACT_BLOCKED' }, 'O contato está bloqueado para comunicação.');
+  }
+
+  // 3. Base legal (só primeiro contato).
+  let consent: Awaited<ReturnType<typeof prisma.contactConsent.findFirst>> = null;
+  if (isFirstContact) {
+    consent = await prisma.contactConsent.findFirst({
+      where: { tenantId, contactId, revokedAt: null, legalBasis: 'CONSENT' },
+      orderBy: { createdAt: 'desc' },
+    });
+    if (!isValidFirstContactConsent(consent)) {
+      await block('MISSING_LEGAL_BASIS', { required: ['legalBasis=CONSENT', 'source', 'collectedAt', 'consentText'] });
+    }
+  }
+
+  // 4. Beneficiário do INSS (IN 138/2022, art. 35, II e VII).
+  if (isFirstContact && contact.isInssBeneficiary) {
+    const grantedAt = contact.inssBenefitGrantedAt;
+    if (!grantedAt) {
+      await block('INSS_CONTACT_RESTRICTED', { reason: 'MISSING_BENEFIT_GRANT_DATE' });
+    } else {
+      const allowedFrom = new Date(grantedAt.getTime() + 180 * DAY_MS);
+      if (nowMs < allowedFrom.getTime()) {
+        await block('INSS_CONTACT_RESTRICTED', { reason: 'WITHIN_180_DAYS_OF_GRANT', allowedFrom: allowedFrom.toISOString() });
+      }
+      if (consent?.sourceType !== 'DIRECT') {
+        await block('INSS_CONTACT_RESTRICTED', { reason: 'CONSENT_NOT_DIRECT', sourceType: consent?.sourceType ?? null });
+      }
+    }
+  }
+
+  // 5. Horário de contato (fuso do contato, senão do tenant).
+  const hours = evaluateContactHours({
+    now,
+    timeZone: resolveTimeZone(contact.timezone, settings.timezone),
+    hours: settings.contactHours,
+    extraClosedDates: settings.extraClosedDates,
+  });
+  if (!hours.open) {
+    await block('OUTSIDE_CONTACT_HOURS', {
+      nextWindowAt: iso(hours.nextWindowAt),
+      timeZone: hours.timeZone,
+      closedReason: hours.closedReason,
+    });
+  }
+
+  // 6. Frequência por contato (envios da empresa desde a última mensagem recebida, qualquer instância).
+  const lastInboundAny = await prisma.message.findFirst({
+    where: { tenantId, contactId, direction: 'INBOUND' },
+    orderBy: { createdAt: 'desc' },
+    select: { createdAt: true },
+  });
+  const unanswered = await prisma.outreachEvent.findMany({
+    where: {
+      tenantId,
+      contactId,
+      type: { in: ['FIRST_CONTACT_SENT', 'REENGAGEMENT_SENT'] },
+      ...(lastInboundAny ? { createdAt: { gt: lastInboundAny.createdAt } } : {}),
+    },
+    orderBy: { createdAt: 'desc' },
+    take: 20,
+    select: { createdAt: true },
+  });
+  const frequency = evaluateContactFrequency({
+    now,
+    unansweredSends: (unanswered ?? []).map((event) => event.createdAt),
+    limits,
+  });
+  if (!frequency.ok) {
+    if (frequency.code === 'CONTACT_FOLLOW_UP_TOO_SOON') {
+      await block('CONTACT_FOLLOW_UP_TOO_SOON', { retryAt: frequency.retryAt.toISOString(), unanswered: frequency.unansweredInCycle });
+    } else {
+      await block('CONTACT_COOLDOWN', { until: frequency.until.toISOString(), unanswered: frequency.unansweredInCycle });
+    }
+  }
+
+  // Primeiro contato: relê restrição/cota no broker (timeout curto) antes das checagens do número.
+  let brokerStateUnknown = false;
+  if (isFirstContact) {
+    const updatedAt = toDate(state.stateUpdatedAt);
+    if (!updatedAt || nowMs - updatedAt.getTime() > BROKER_STATE_FRESH_MS) {
+      const refreshed = await refreshInstanceStateFromBroker({
+        tenantId,
+        instanceId,
+        brokerId: instance.brokerId,
+        now,
+        limits,
+        ...(deps.brokerFetcher ? { fetcher: deps.brokerFetcher } : {}),
+      });
+      if (refreshed.ok) {
+        state = refreshed.state;
+      } else if (!state.stateUpdatedAt) {
+        // Fail-closed: sem estado guardado e sem broker não há como saber se o número está restrito.
+        brokerStateUnknown = true;
+      }
+    }
+  }
+
+  // 7. Bloqueio total do número (todos os envios).
+  await checkHardStop();
+
+  if (!isFirstContact) {
+    return decision();
+  }
+
+  // 8. Pausa de primeiros contatos (restrição, 463, cota, saúde).
+  if (brokerStateUnknown) {
+    await block('NUMBER_RESTRICTED', { reason: 'BROKER_STATE_UNKNOWN', until: null });
+  }
+  const snapshot = await loadInstanceSnapshot({ tenantId, instanceId, state, settings, now, stampFirstConnection: true });
+  if (snapshot.health.pause) {
+    const pausedUntil = toDate(state.pausedUntil);
+    if (!pausedUntil || pausedUntil.getTime() < snapshot.health.pause.until.getTime()) {
+      await persistHealthPause({
+        tenantId,
+        instanceId,
+        reason: snapshot.health.pause.reason,
+        until: snapshot.health.pause.until,
+        details: {
+          replyRate: snapshot.health.replyRate,
+          possibleBlockRate: snapshot.health.possibleBlockRate,
+          sample: snapshot.replies.sent,
+          deliverySample: snapshot.delivery.sample,
+        },
+      }).catch((error) =>
+        logger.error('outreach.health_pause.persist_failed', {
+          tenantId,
+          instanceId,
+          error: error instanceof Error ? error.message : String(error),
+        })
+      );
+    }
+  }
+  const pause = resolveSnapshotPause(snapshot, settings, now);
+  if (pause) {
+    await block('NUMBER_RESTRICTED', { reason: pause.reason, until: iso(pause.until) });
+  }
+
+  // 9. Número novo demais.
+  const firstConnectedAt = snapshot.firstConnectedAt ?? now;
+  const matureAt = new Date(firstConnectedAt.getTime() + limits.newNumberHours * HOUR_MS);
+  if (nowMs < matureAt.getTime()) {
+    await block('NUMBER_TOO_NEW', { until: matureAt.toISOString(), firstConnectedAt: firstConnectedAt.toISOString() });
+  }
+
+  // 10. Orçamento diário.
+  if (snapshot.firstContactsToday >= snapshot.dailyLimit) {
+    await block('OUTREACH_DAILY_CAP_REACHED', {
+      limit: snapshot.dailyLimit,
+      used: snapshot.firstContactsToday,
+      resetAt: snapshot.resetAt.toISOString(),
+      factors: snapshot.budgetFactors,
+    });
+  }
+
+  // 11. Ritmo.
+  const pacingMs = limits.pacingSeconds * 1000;
+  if (snapshot.lastFirstContactAt && nowMs - snapshot.lastFirstContactAt.getTime() < pacingMs) {
+    await block('OUTREACH_PACING', { retryAt: new Date(snapshot.lastFirstContactAt.getTime() + pacingMs).toISOString() });
+  }
+
+  // 12. Conteúdo da primeira mensagem.
+  if (input.content) {
+    const check = checkFirstMessageContent({ content: input.content, companyName: settings.identity.companyName });
+    if (!check.compliant) {
+      await block('FIRST_MESSAGE_NONCOMPLIANT', { missing: check.missing });
+    }
+  }
+
+  // Reserva atômica da vez (ritmo + orçamento) sob lock por instância: envios concorrentes do mesmo número não
+  // passam juntos. A reserva só acontece imediatamente antes da chamada ao transporte.
+  if (phase === 'dispatch') {
+    await reserveFirstContactSlot({
+      tenantId,
+      instanceId,
+      now,
+      dailyLimit: snapshot.dailyLimit,
+      budgetFactors: snapshot.budgetFactors,
+      dayStart: snapshot.dayStart,
+      resetAt: snapshot.resetAt,
+      pacingMs,
+      onBlock: block,
+    });
+    return { ...decision(), reserved: true };
+  }
+
+  return decision();
+};
+
+const reserveFirstContactSlot = async ({
+  tenantId,
+  instanceId,
+  now,
+  dailyLimit,
+  budgetFactors,
+  dayStart,
+  resetAt,
+  pacingMs,
+  onBlock,
+}: {
+  tenantId: string;
+  instanceId: string;
+  now: Date;
+  dailyLimit: number;
+  /** Mesmos `details.factors` da checagem 10 (o corpo do erro não muda conforme a fase). */
+  budgetFactors: BudgetFactor[];
+  dayStart: Date;
+  resetAt: Date;
+  pacingMs: number;
+  onBlock: (code: OutreachErrorCode, details: Record<string, unknown>) => Promise<never>;
+}): Promise<void> => {
+  const outcome = await withInstanceLock(instanceId, async (tx) => {
+    const used = await tx.outreachEvent.count({
+      where: { tenantId, instanceId, type: 'FIRST_CONTACT_SENT', createdAt: { gte: dayStart } },
+    });
+    if (used >= dailyLimit) {
+      return { code: 'OUTREACH_DAILY_CAP_REACHED' as const, details: { limit: dailyLimit, used, resetAt: resetAt.toISOString(), factors: budgetFactors } };
+    }
+    const [lastEvent, row] = await Promise.all([
+      tx.outreachEvent.findFirst({
+        where: { tenantId, instanceId, type: 'FIRST_CONTACT_SENT' },
+        orderBy: { createdAt: 'desc' },
+        select: { createdAt: true },
+      }),
+      tx.whatsAppInstance.findFirst({ where: { id: instanceId, tenantId }, select: { metadata: true } }),
+    ]);
+    const reservedAt = toDate(parseInstanceOutreachState(row?.metadata).lastFirstContactAt);
+    const last = [lastEvent?.createdAt ?? null, reservedAt].reduce<Date | null>(
+      (best, date) => (date && (!best || date > best) ? date : best),
+      null
+    );
+    if (last && now.getTime() - last.getTime() < pacingMs) {
+      return { code: 'OUTREACH_PACING' as const, details: { retryAt: new Date(last.getTime() + pacingMs).toISOString() } };
+    }
+    await patchInstanceOutreachState(tx, tenantId, instanceId, { lastFirstContactAt: now.toISOString() });
+    return null;
+  });
+  if (outcome) {
+    await onBlock(outcome.code, outcome.details);
+  }
+};
+
+/* ------------------------------------------------------------------------------------------------
+ * Depois do transporte
+ * ---------------------------------------------------------------------------------------------- */
+
+/**
+ * Registra FIRST_CONTACT_SENT / REENGAGEMENT_SENT depois que o transporte aceitou a mensagem. `uncertain` = o broker
+ * não respondeu (5xx/timeout) e a mensagem ficou PENDING para conciliação: conta assim mesmo, porque pode ter sido
+ * entregue (é o lado conservador para orçamento e frequência).
+ */
+export const recordOutreachSendOutcome = async ({
+  decision,
+  messageId,
+  uncertain = false,
+}: {
+  decision: SendPolicyDecision | null;
+  messageId: string;
+  uncertain?: boolean;
+}): Promise<void> => {
+  if (!decision || decision.kind === 'REPLY') return;
+  await recordOutreachEventWithRetry({
+    tenantId: decision.tenantId,
+    type: decision.kind === 'FIRST_CONTACT' ? 'FIRST_CONTACT_SENT' : 'REENGAGEMENT_SENT',
+    contactId: decision.contactId,
+    instanceId: decision.instanceId,
+    messageId,
+    details: uncertain ? { uncertain: true } : {},
+  });
+};
+
+/** INVALID_TO num primeiro contato → supressão INVALID_NUMBER (não insistir em número inexistente). */
+export const recordOutreachSendFailure = async ({
+  decision,
+  errorCode,
+}: {
+  decision: SendPolicyDecision | null;
+  errorCode: string | null | undefined;
+}): Promise<void> => {
+  if (!decision || decision.kind !== 'FIRST_CONTACT' || !decision.phone) return;
+  if ((errorCode ?? '').toUpperCase() !== 'INVALID_TO') return;
+  try {
+    await addSuppression({
+      tenantId: decision.tenantId,
+      phone: decision.phone,
+      reason: 'INVALID_NUMBER',
+      source: 'broker:INVALID_TO',
+      contactId: decision.contactId,
+      instanceId: decision.instanceId,
+    });
+  } catch (error) {
+    logger.error('outreach.invalid_number.suppression_failed', {
+      tenantId: decision.tenantId,
+      contactId: decision.contactId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+};
+
+export type { InstanceOutreachState };

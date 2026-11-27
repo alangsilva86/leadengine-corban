@@ -49,7 +49,7 @@ if (process.env.NODE_ENV !== 'production') {
     })
   );
 } else {
-  // Produção: logs em JSON para Railway capturar
+  // Produção: JSON no stdout para a plataforma de hospedagem capturar
   logger.add(
     new winston.transports.Console({
       format: combine(

@@ -61,6 +61,7 @@ import { upsertLeadFromInbound } from './lead-service';
 import { ensureTicketForContact } from './ticket-service';
 import type { MessageType } from '../../../../types/tickets';
 import { processAiAutoReply } from '../../../../services/ai-auto-reply-service';
+import { handleInboundOptOut, type OptOutSendMessage } from '../../../../services/outreach/opt-out-service';
 
 const resolveTimelineMessageType = (message: NormalizedInboundMessage): MessageType => {
   switch ((message as any).type) {
@@ -897,6 +898,49 @@ export const processStandardInboundEvent = async (
     );
   }
 
+  // Opt-out ("SAIR", "pare", "não quero"…): supressão + UMA confirmação, ANTES da IA (que é pulada) e ANTES de
+  // registrar a chave de dedupe. Se gravar a supressão falhar, o erro sobe: o job da fila inbound
+  // (inbound-queue.ts) é reprocessado com backoff (até 5 tentativas) — a mensagem já gravada é reaproveitada
+  // pelo externalId único, a chave de dedupe ainda não existe, então o opt-out roda de novo. A confirmação só sai
+  // quando a supressão é criada (e tem idempotencyKey própria), logo nunca duplica.
+  let optOutMatched = false;
+  if (persistedMessage && direction === 'INBOUND' && persistedMessage.content) {
+    try {
+      const optOut = await handleInboundOptOut({
+        tenantId,
+        ticketId,
+        contactId: contactRecord.id,
+        instanceId: resolvedInstanceId ?? null,
+        phone: (contactRecord as { primaryPhone?: string | null }).primaryPhone ?? normalizedPhone ?? null,
+        messageId: persistedMessage.id,
+        text: persistedMessage.content,
+        sendMessage: sendMessageService as unknown as OptOutSendMessage,
+      });
+      optOutMatched = optOut.matched;
+      if (optOut.matched) {
+        logger.info('🎯 LeadEngine • WhatsApp :: 🚫 Opt-out recebido', {
+          requestId,
+          tenantId,
+          ticketId,
+          contactId: contactRecord.id,
+          messageId: persistedMessage.id,
+          keyword: optOut.keyword,
+          suppressionCreated: optOut.suppressionCreated,
+          confirmationSent: optOut.confirmationSent,
+        });
+      }
+    } catch (error) {
+      logger.error('🎯 LeadEngine • WhatsApp :: 🚨 Falha ao gravar opt-out — o evento será reprocessado', {
+        error: mapErrorForLog(error),
+        requestId,
+        tenantId,
+        ticketId,
+        messageId: persistedMessage.id,
+      });
+      throw error;
+    }
+  }
+
   if (persistedMessage) {
     await registerDedupeKey(dedupeKeyMessage, now, DEFAULT_DEDUPE_TTL_MS);
 
@@ -1005,7 +1049,13 @@ export const processStandardInboundEvent = async (
     const skipServerAiFlag = metadataFlags?.skipServerAi === true;
 
     if (direction === 'INBOUND' && persistedMessage.content) {
-      if (skipServerAiFlag) {
+      if (optOutMatched) {
+        logger.info('🤖 AI AUTO-REPLY :: ⏭️ PULADO - mensagem de opt-out', {
+          tenantId,
+          ticketId,
+          messageId: persistedMessage.id,
+        });
+      } else if (skipServerAiFlag) {
         logger.info('🤖 AI AUTO-REPLY :: ⏭️ PULADO - sinalizado via metadata.flags.skipServerAi', {
           tenantId,
           ticketId,

@@ -34,6 +34,7 @@ import {
   parseOrRespond,
 } from './contacts/schemas';
 import { normalizePaginationQuery } from '../utils/pagination';
+import { ContactInssPatchSchema, applyContactInssPatch, hasInssPatch } from '../services/outreach/contact-inss';
 
 const router: Router = Router();
 
@@ -217,6 +218,12 @@ router.patch(
       return;
     }
 
+    // Beneficiário do INSS (outreach, IN 138/2022): campos fora do schema de @ticketz/core.
+    const inssPatch = parseOrRespond(ContactInssPatchSchema, req.body, res);
+    if (!inssPatch) {
+      return;
+    }
+
     const tenantId = req.user!.tenantId;
     let contact: Awaited<ReturnType<typeof updateContact>>;
     try {
@@ -227,6 +234,12 @@ router.patch(
 
     if (!contact) {
       throw new NotFoundError('Contact', params.contactId);
+    }
+
+    if (hasInssPatch(inssPatch)) {
+      const inss = await applyContactInssPatch(tenantId, params.contactId, inssPatch);
+      res.json({ success: true, data: { ...contact, ...inss } });
+      return;
     }
 
     res.json({ success: true, data: contact });

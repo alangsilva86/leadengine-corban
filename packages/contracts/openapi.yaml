@@ -15,6 +15,10 @@ tags:
     description: Operações relacionadas ao envio de mensagens outbound.
   - name: users
     description: Operações de gestão de usuários e convites por tenant.
+  - name: outreach
+    description: >-
+      Proteções de prospecção pelo WhatsApp — consentimento, opt-out, lista de supressão, horário, limites por
+      número e restrições do WhatsApp (docs/outreach-guardrails.md).
   - name: crm
     description: >-
       Funil único do lead — a mesma lista de etapas (LeadStage) no Inbox, no CRM e nas Oportunidades.
@@ -412,6 +416,406 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/LeadStageTransitionErrorResponse'
+  /api/outreach/settings:
+    get:
+      operationId: getOutreachSettings
+      summary: Configurações de outreach do tenant (efetivas, já normalizadas)
+      description: >-
+        Lê `tenants.settings.outreach`. Padrão `enabled:false` = só respostas a quem escreveu nas últimas 24 h
+        (bloqueio com `OUTREACH_DISABLED`). Regras em docs/outreach-guardrails.md.
+      tags: [outreach]
+      responses:
+        '200':
+          description: Configurações efetivas e os padrões.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OutreachSettingsResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+    put:
+      operationId: updateOutreachSettings
+      summary: Atualiza as configurações de outreach (somente ADMIN)
+      description: >-
+        Atualização parcial. Limites (`limits`) e janelas de horário só podem ficar mais restritivos que os padrões:
+        valores mais permissivos são recortados. Ativar exige `identity.companyName`, `cnpj` e `partnerBank`.
+      tags: [outreach]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OutreachSettingsUpdate'
+      responses:
+        '200':
+          description: Configurações salvas (efetivas).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OutreachSettingsResponse'
+        '400':
+          description: Corpo inválido (`VALIDATION_ERROR`) ou identidade incompleta ao ativar (`OUTREACH_IDENTITY_REQUIRED`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OutreachErrorResponse'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+  /api/outreach/instances/{instanceId}/health:
+    get:
+      operationId: getOutreachInstanceHealth
+      summary: Saúde e orçamento de primeiros contatos de um número
+      description: Contagens vêm de outreach_events; o estado de restrição/cota vem de whatsapp_instances.metadata.outreach.
+      tags: [outreach]
+      parameters:
+        - name: instanceId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Orçamento do dia, pausas, bloqueio total, cota do WhatsApp e taxas de resposta/entrega.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OutreachInstanceHealthResponse'
+        '404':
+          description: Instância inexistente no tenant.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /api/outreach/suppressions:
+    get:
+      operationId: checkOutreachSuppression
+      summary: Consulta um telefone na lista de supressão (ou lista tudo, ADMIN/SUPERVISOR)
+      description: A lista guarda só o sha256 dos dígitos E.164 e os 4 últimos dígitos; vale para todas as instâncias do tenant.
+      tags: [outreach]
+      parameters:
+        - name: phone
+          in: query
+          required: false
+          description: Telefone em qualquer formato (canonizado para E.164; o número nunca é devolvido, só os 4 últimos dígitos).
+          schema:
+            type: string
+        - name: page
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 200
+      responses:
+        '200':
+          description: Com `phone`, `{ suppressed, phoneLast4, entries }`; sem `phone`, `{ items, total, page, limit }`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuppressionCheckResponse'
+        '400':
+          description: Telefone inválido (`INVALID_PHONE`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+    post:
+      operationId: addOutreachSuppression
+      summary: Inclui um telefone na lista de supressão (idempotente por motivo)
+      description: >-
+        Grava SUPPRESSION_ADDED na auditoria quando cria a entrada. Com `reason=OPT_OUT` também revoga os
+        consentimentos ativos de todos os contatos do tenant com esse número (principal ou secundário) e devolve a
+        quantidade em `consentsRevoked` (0 nos demais motivos).
+      tags: [outreach]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AddSuppressionRequest'
+      responses:
+        '200':
+          description: Já existia (`created:false`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuppressionEntryResponse'
+        '201':
+          description: Incluído.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SuppressionEntryResponse'
+        '400':
+          description: Telefone ou motivo inválido.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /api/outreach/suppressions/import:
+    post:
+      operationId: importOutreachSuppressions
+      summary: Importa uma lista (Não Me Perturbe, lista estadual, bloqueio manual) — somente ADMIN
+      description: >-
+        `text/csv`/`text/plain` (um telefone por linha; `reason` e `source` na query) ou JSON
+        `{ phones, reason, source }`. Até 100 000 telefones por chamada.
+      tags: [outreach]
+      parameters:
+        - name: reason
+          in: query
+          required: false
+          description: Obrigatório no envio em texto/CSV.
+          schema:
+            $ref: '#/components/schemas/ImportableSuppressionReason'
+        - name: source
+          in: query
+          required: false
+          description: Obrigatório no envio em texto/CSV.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ImportSuppressionsRequest'
+          text/csv:
+            schema:
+              type: string
+          text/plain:
+            schema:
+              type: string
+      responses:
+        '200':
+          description: Contagens da importação.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ImportSuppressionsResponse'
+        '400':
+          description: Motivo/origem ausentes ou corpo sem telefones.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '413':
+          description: Mais de 100 000 telefones.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /api/outreach/suppressions/{id}:
+    delete:
+      operationId: deleteOutreachSuppression
+      summary: Remove uma entrada MANUAL ou INVALID_NUMBER (ADMIN/SUPERVISOR)
+      description: Opt-out só sai com novo consentimento explícito; listas externas e reclamações não saem.
+      tags: [outreach]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Removida (auditada como SUPPRESSION_REMOVED).
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, data]
+                properties:
+                  success:
+                    type: boolean
+                  data:
+                    type: object
+                    properties:
+                      id:
+                        type: string
+                      removed:
+                        type: boolean
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          description: Entrada inexistente no tenant.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: Motivo não removível (`SUPPRESSION_NOT_REMOVABLE`).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /api/outreach/first-message-preview:
+    get:
+      operationId: previewOutreachFirstMessage
+      summary: Prévia do modelo de primeira mensagem preenchido e a checagem de conformidade
+      description: Preenche {{nome}}, {{agente}}, {{empresa}}, {{cnpj}}, {{banco}}, {{motivo}} e {{origem}} (origem do consentimento ativo).
+      tags: [outreach]
+      parameters:
+        - name: contactId
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: instanceId
+          in: query
+          required: false
+          schema:
+            type: string
+        - name: motivo
+          in: query
+          required: false
+          schema:
+            type: string
+            maxLength: 300
+      responses:
+        '200':
+          description: Texto renderizado e resultado da checagem 12 (empresa, SAIR, sem links/anexos).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FirstMessagePreviewResponse'
+        '400':
+          description: Parâmetros inválidos (`VALIDATION_ERROR`; `contactId` é obrigatório).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Contato ou instância inexistente no tenant.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /api/contacts/{contactId}/consents:
+    get:
+      operationId: listContactConsents
+      summary: Registros de base legal/consentimento do contato (mais recentes primeiro)
+      description: Inclui os dados de beneficiário do INSS e as supressões vigentes do telefone do contato.
+      tags: [outreach]
+      parameters:
+        - name: contactId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Consentimentos, dados do INSS e supressões vigentes do telefone.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ContactConsentsResponse'
+        '404':
+          description: Contato inexistente no tenant.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    post:
+      operationId: createContactConsent
+      summary: Registra um consentimento (somente inserção)
+      description: >-
+        Um registro com `legalBasis=CONSENT` remove o OPT_OUT do telefone, mas só quando o corpo traz
+        `acknowledgeOptOutReversal: true` e `collectedAt` é posterior ao opt-out; senão responde 409
+        `CONTACT_OPTED_OUT` e nada muda. A reversão é auditada (SUPPRESSION_REMOVED com quem, quando e o consentimento).
+      tags: [outreach]
+      parameters:
+        - name: contactId
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateContactConsentRequest'
+      responses:
+        '201':
+          description: Consentimento registrado.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ContactConsentResponse'
+        '400':
+          description: Corpo inválido.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Contato inexistente no tenant.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: Telefone com opt-out sem `acknowledgeOptOutReversal` ou consentimento anterior ao opt-out.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OutreachErrorResponse'
+  /api/contacts/{contactId}:
+    patch:
+      operationId: updateContact
+      summary: Atualiza um contato (inclui os campos de beneficiário do INSS)
+      description: >-
+        Além dos campos de contato de sempre, aceita `isInssBeneficiary` e `inssBenefitGrantedAt` (DDB), usados
+        na checagem 4 da política de outreach (IN PRES/INSS 138/2022).
+      tags: [outreach]
+      parameters:
+        - name: contactId
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ContactInssPatch'
+      responses:
+        '200':
+          description: Contato atualizado.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [success, data]
+                properties:
+                  success:
+                    type: boolean
+                  data:
+                    type: object
+                    additionalProperties: true
+        '400':
+          description: Corpo inválido.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Contato inexistente no tenant.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
 components:
   schemas:
     LeadStage:
@@ -2185,3 +2589,578 @@ components:
               type: integer
           additionalProperties: false
       additionalProperties: false
+    OutreachErrorCode:
+      type: string
+      description: >-
+        Bloqueios da política de outreach (docs/outreach-guardrails.md). Não são falhas de conexão nem devem ser
+        repetidos automaticamente. HTTP — 409: OUTREACH_DISABLED, CONTACT_OPTED_OUT (details.reason, details.optedOutAt;
+        no registro de consentimento, reason OPT_OUT_REVERSAL_NOT_ACKNOWLEDGED + requiredField ou
+        CONSENT_PREDATES_OPT_OUT), CONTACT_SUPPRESSED (details.reason = motivo da lista ou CONTACT_BLOCKED),
+        OUTSIDE_CONTACT_HOURS (details.nextWindowAt, details.timeZone, details.closedReason), CONTACT_COOLDOWN
+        (details.until, details.unanswered), NUMBER_TOO_NEW (details.until, details.firstConnectedAt);
+        422: MISSING_LEGAL_BASIS (details.required[]), INSS_CONTACT_RESTRICTED (details.reason, details.allowedFrom,
+        details.sourceType), FIRST_MESSAGE_NONCOMPLIANT (details.missing[]); 429: CONTACT_FOLLOW_UP_TOO_SOON
+        (details.retryAt, details.unanswered), OUTREACH_DAILY_CAP_REACHED (details.limit, details.used,
+        details.resetAt, details.factors[]), OUTREACH_PACING (details.retryAt); 423: NUMBER_RESTRICTED
+        (details.reason, details.until — null = sem previsão; details.hardStop=true no bloqueio total, que vale também
+        para respostas); 400: OUTREACH_IDENTITY_REQUIRED (details.missing[]).
+      enum:
+        - OUTREACH_DISABLED
+        - CONTACT_OPTED_OUT
+        - CONTACT_SUPPRESSED
+        - MISSING_LEGAL_BASIS
+        - INSS_CONTACT_RESTRICTED
+        - OUTSIDE_CONTACT_HOURS
+        - CONTACT_FOLLOW_UP_TOO_SOON
+        - CONTACT_COOLDOWN
+        - NUMBER_RESTRICTED
+        - NUMBER_TOO_NEW
+        - OUTREACH_DAILY_CAP_REACHED
+        - OUTREACH_PACING
+        - FIRST_MESSAGE_NONCOMPLIANT
+        - OUTREACH_IDENTITY_REQUIRED
+    OutreachErrorResponse:
+      type: object
+      required: [success, error]
+      properties:
+        success:
+          type: boolean
+          enum: [false]
+        error:
+          type: object
+          required: [code, message, details]
+          properties:
+            code:
+              $ref: '#/components/schemas/OutreachErrorCode'
+            message:
+              type: string
+              description: Mensagem pt-BR para o operador.
+            details:
+              type: object
+              additionalProperties: true
+            requestId:
+              type: string
+              nullable: true
+          additionalProperties: true
+      additionalProperties: false
+    TimeWindow:
+      type: array
+      minItems: 2
+      maxItems: 2
+      items:
+        type: string
+        pattern: '^([01][0-9]|2[0-3]):[0-5][0-9]$'
+      example: ['09:00', '18:00']
+    OutreachLimits:
+      type: object
+      description: Só podem ficar mais restritivos que os padrões (valores mais permissivos são recortados).
+      properties:
+        dailyCap:
+          type: number
+          example: 80
+        rampStart:
+          type: number
+          example: 20
+        rampStepPerWeek:
+          type: number
+          example: 10
+        pacingSeconds:
+          type: number
+          example: 90
+        newNumberHours:
+          type: number
+          example: 72
+        followUpHours:
+          type: number
+          example: 72
+        maxUnanswered:
+          type: number
+          example: 2
+        cooldownDays:
+          type: number
+          example: 90
+        quotaUsageShare:
+          type: number
+          example: 0.8
+        healthMinSample:
+          type: number
+          example: 20
+        replyRateHalveBelow:
+          type: number
+          example: 0.1
+        replyRatePauseBelow:
+          type: number
+          example: 0.05
+        replyRatePauseDays:
+          type: number
+          example: 7
+        possibleBlockRate:
+          type: number
+          example: 0.05
+        possibleBlockPauseHours:
+          type: number
+          example: 24
+        restrictionBufferHours:
+          type: number
+          example: 24
+        postRestrictionDays:
+          type: number
+          example: 7
+      additionalProperties: false
+    OutreachIdentity:
+      type: object
+      properties:
+        companyName:
+          type: string
+          nullable: true
+        cnpj:
+          type: string
+          nullable: true
+        partnerBank:
+          type: string
+          nullable: true
+      additionalProperties: false
+    OutreachSettings:
+      type: object
+      required: [enabled, identity, timezone, contactHours, extraClosedDates, optOutConfirmation, firstMessageTemplate, limits]
+      properties:
+        enabled:
+          type: boolean
+        identity:
+          $ref: '#/components/schemas/OutreachIdentity'
+        timezone:
+          type: string
+          example: America/Sao_Paulo
+        contactHours:
+          type: object
+          properties:
+            weekdays:
+              $ref: '#/components/schemas/TimeWindow'
+            saturday:
+              allOf:
+                - $ref: '#/components/schemas/TimeWindow'
+              nullable: true
+        extraClosedDates:
+          type: array
+          items:
+            type: string
+            format: date
+        optOutConfirmation:
+          type: string
+        firstMessageTemplate:
+          type: string
+          description: 'Variáveis: {{nome}}, {{agente}}, {{empresa}}, {{cnpj}}, {{banco}}, {{motivo}}, {{origem}}.'
+        limits:
+          $ref: '#/components/schemas/OutreachLimits'
+    OutreachSettingsUpdate:
+      type: object
+      description: Atualização parcial de OutreachSettings (mesmos campos, todos opcionais).
+      properties:
+        enabled:
+          type: boolean
+        identity:
+          $ref: '#/components/schemas/OutreachIdentity'
+        timezone:
+          type: string
+        contactHours:
+          type: object
+          properties:
+            weekdays:
+              $ref: '#/components/schemas/TimeWindow'
+            saturday:
+              allOf:
+                - $ref: '#/components/schemas/TimeWindow'
+              nullable: true
+          additionalProperties: false
+        extraClosedDates:
+          type: array
+          items:
+            type: string
+            format: date
+        optOutConfirmation:
+          type: string
+        firstMessageTemplate:
+          type: string
+        limits:
+          $ref: '#/components/schemas/OutreachLimits'
+      additionalProperties: false
+    OutreachSettingsResponse:
+      type: object
+      required: [success, data]
+      properties:
+        success:
+          type: boolean
+        data:
+          $ref: '#/components/schemas/OutreachSettings'
+        meta:
+          type: object
+          properties:
+            defaults:
+              $ref: '#/components/schemas/OutreachSettings'
+    OutreachInstanceHealth:
+      type: object
+      required: [instanceId, firstContactsToday, dailyLimit, nextAllowedAt, paused, hardStop, capStatus, quota, replyRate7d, possibleBlockRate, firstConnectedAt]
+      properties:
+        instanceId:
+          type: string
+        firstContactsToday:
+          type: integer
+        dailyLimit:
+          type: integer
+        nextAllowedAt:
+          type: string
+          format: date-time
+          nullable: true
+        paused:
+          type: object
+          nullable: true
+          properties:
+            until:
+              type: string
+              format: date-time
+              nullable: true
+            reason:
+              type: string
+              example: REACHOUT_TIMELOCK
+        hardStop:
+          type: object
+          nullable: true
+          properties:
+            reason:
+              type: string
+              enum: [TEMPORARILY_BANNED, LOCKED, BANNED]
+            until:
+              type: string
+              format: date-time
+              nullable: true
+        capStatus:
+          type: string
+          nullable: true
+          enum: [NONE, FIRST_WARNING, SECOND_WARNING, CAPPED]
+        quota:
+          type: object
+          nullable: true
+          properties:
+            total:
+              type: number
+            used:
+              type: number
+            cycleEndsAt:
+              type: string
+              format: date-time
+              nullable: true
+        replyRate7d:
+          type: number
+          nullable: true
+        possibleBlockRate:
+          type: number
+          nullable: true
+        firstConnectedAt:
+          type: string
+          format: date-time
+          nullable: true
+        outreachEnabled:
+          type: boolean
+        budget:
+          type: object
+          additionalProperties: true
+        samples:
+          type: object
+          additionalProperties: true
+        stateUpdatedAt:
+          type: string
+          format: date-time
+          nullable: true
+    OutreachInstanceHealthResponse:
+      type: object
+      required: [success, data]
+      properties:
+        success:
+          type: boolean
+        data:
+          $ref: '#/components/schemas/OutreachInstanceHealth'
+    SuppressionReason:
+      type: string
+      enum: [OPT_OUT, NAO_ME_PERTURBE, STATE_LIST, MANUAL, INVALID_NUMBER, COMPLAINT]
+    ImportableSuppressionReason:
+      type: string
+      enum: [NAO_ME_PERTURBE, STATE_LIST, MANUAL]
+    SuppressionEntry:
+      type: object
+      required: [id, reason, phoneLast4, createdAt]
+      properties:
+        id:
+          type: string
+        reason:
+          $ref: '#/components/schemas/SuppressionReason'
+        phoneLast4:
+          type: string
+        source:
+          type: string
+          nullable: true
+        createdById:
+          type: string
+          nullable: true
+        createdAt:
+          type: string
+          format: date-time
+        expiresAt:
+          type: string
+          format: date-time
+          nullable: true
+        created:
+          type: boolean
+          description: Só em POST /api/outreach/suppressions.
+        consentsRevoked:
+          type: integer
+          description: Só em POST /api/outreach/suppressions — consentimentos revogados (OPT_OUT).
+    SuppressionEntryResponse:
+      type: object
+      required: [success, data]
+      properties:
+        success:
+          type: boolean
+        data:
+          $ref: '#/components/schemas/SuppressionEntry'
+    SuppressionCheckResponse:
+      type: object
+      required: [success, data]
+      properties:
+        success:
+          type: boolean
+        data:
+          type: object
+          properties:
+            suppressed:
+              type: boolean
+            phoneLast4:
+              type: string
+            entries:
+              type: array
+              items:
+                $ref: '#/components/schemas/SuppressionEntry'
+            items:
+              type: array
+              items:
+                $ref: '#/components/schemas/SuppressionEntry'
+            total:
+              type: integer
+            page:
+              type: integer
+            limit:
+              type: integer
+    AddSuppressionRequest:
+      type: object
+      required: [phone, reason]
+      properties:
+        phone:
+          type: string
+          example: '+55 11 98888-7777'
+        reason:
+          $ref: '#/components/schemas/SuppressionReason'
+        source:
+          type: string
+      additionalProperties: false
+    ImportSuppressionsRequest:
+      type: object
+      required: [phones, reason, source]
+      properties:
+        phones:
+          type: array
+          maxItems: 100000
+          items:
+            type: string
+        reason:
+          $ref: '#/components/schemas/ImportableSuppressionReason'
+        source:
+          type: string
+          example: naomeperturbe.com.br 2026-11
+    ImportSuppressionsResponse:
+      type: object
+      required: [success, data]
+      properties:
+        success:
+          type: boolean
+        data:
+          type: object
+          required: [imported, duplicates, invalid]
+          properties:
+            imported:
+              type: integer
+            duplicates:
+              type: integer
+            invalid:
+              type: integer
+    FirstMessagePreviewResponse:
+      type: object
+      required: [success, data]
+      properties:
+        success:
+          type: boolean
+        data:
+          type: object
+          properties:
+            text:
+              type: string
+            template:
+              type: string
+            unresolved:
+              type: array
+              items:
+                type: string
+            companyName:
+              type: string
+              nullable: true
+            compliance:
+              type: object
+              properties:
+                compliant:
+                  type: boolean
+                missing:
+                  type: array
+                  items:
+                    type: string
+                    enum: [COMPANY_NAME, SAIR_INSTRUCTION, NO_URL, NO_MEDIA]
+                unresolved:
+                  type: array
+                  items:
+                    type: string
+            outreachEnabled:
+              type: boolean
+            consent:
+              type: object
+              nullable: true
+              additionalProperties: true
+    CreateContactConsentRequest:
+      type: object
+      required: [legalBasis, sourceType, source, collectedAt, consentText]
+      properties:
+        legalBasis:
+          type: string
+          enum: [CONSENT, LEGITIMATE_INTEREST, CONTRACT]
+        sourceType:
+          type: string
+          enum: [DIRECT, PARTNER, INBOUND]
+        source:
+          type: string
+          maxLength: 500
+        collectedAt:
+          type: string
+          format: date-time
+        consentText:
+          type: string
+          maxLength: 5000
+        consentVersion:
+          type: string
+        evidenceUrl:
+          type: string
+          format: uri
+        acknowledgeOptOutReversal:
+          type: boolean
+          description: >-
+            Obrigatório (`true`) quando o telefone do contato tem OPT_OUT e `legalBasis=CONSENT`: confirma que este
+            consentimento (coletado depois do opt-out) revoga o pedido de saída.
+      additionalProperties: false
+    ContactConsent:
+      type: object
+      properties:
+        id:
+          type: string
+        contactId:
+          type: string
+        legalBasis:
+          type: string
+          enum: [CONSENT, LEGITIMATE_INTEREST, CONTRACT]
+        sourceType:
+          type: string
+          enum: [DIRECT, PARTNER, INBOUND]
+        source:
+          type: string
+        collectedAt:
+          type: string
+          format: date-time
+        consentText:
+          type: string
+        consentVersion:
+          type: string
+          nullable: true
+        evidenceUrl:
+          type: string
+          nullable: true
+        recordedById:
+          type: string
+          nullable: true
+        createdAt:
+          type: string
+          format: date-time
+        revokedAt:
+          type: string
+          format: date-time
+          nullable: true
+        active:
+          type: boolean
+        validForFirstContact:
+          type: boolean
+        optOutCleared:
+          type: boolean
+    ContactConsentResponse:
+      type: object
+      required: [success, data]
+      properties:
+        success:
+          type: boolean
+        data:
+          $ref: '#/components/schemas/ContactConsent'
+    ContactConsentsResponse:
+      type: object
+      required: [success, data]
+      properties:
+        success:
+          type: boolean
+        data:
+          type: object
+          properties:
+            items:
+              type: array
+              items:
+                $ref: '#/components/schemas/ContactConsent'
+            activeConsentId:
+              type: string
+              nullable: true
+            firstContactAllowedByConsent:
+              type: boolean
+            isInssBeneficiary:
+              type: boolean
+            inssBenefitGrantedAt:
+              type: string
+              format: date-time
+              nullable: true
+            suppressions:
+              type: array
+              items:
+                $ref: '#/components/schemas/SuppressionEntry'
+    ContactInssPatch:
+      type: object
+      description: Campos de beneficiário do INSS; os demais campos do contato seguem aceitos como antes.
+      properties:
+        isInssBeneficiary:
+          type: boolean
+        inssBenefitGrantedAt:
+          type: string
+          format: date-time
+          nullable: true
+          description: Data de despacho do benefício (DDB). Não pode estar no futuro.
+      additionalProperties: true
+  responses:
+    Unauthorized:
+      description: Requisição não autenticada.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    Forbidden:
+      description: Papel sem permissão (ADMIN exigido para salvar configurações e importar listas).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'

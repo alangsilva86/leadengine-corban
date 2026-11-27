@@ -1,29 +1,50 @@
-import { ConflictError, NotFoundError } from '@ticketz/core';
-import { prisma } from '../../lib/prisma';
+import {
+  evaluateSendPolicy,
+  type PolicyDependencies,
+  type PolicyPhase,
+  type PolicyPurpose,
+  type SendPolicyDecision,
+} from '../outreach/policy';
+import type { OutboundContentSummary } from '../outreach/content';
 
-const SERVICE_WINDOW_MS = 24 * 60 * 60 * 1000;
-
-/** The pilot permits replies in a verified service window. Campaigns need a homologated template path. */
-export const assertWhatsAppSendAllowed = async ({ tenantId, ticketId, contactId, instanceId }: {
-  tenantId: string; ticketId: string; contactId: string; instanceId: string | null;
-}) => {
-  if (!instanceId) throw new ConflictError('Selecione uma instância WhatsApp para enviar.');
-  const now = Date.now();
-  const [contact, instance, inbound] = await Promise.all([
-    prisma.contact.findFirst({ where: { id: contactId, tenantId }, select: { isBlocked: true } }),
-    prisma.whatsAppInstance.findFirst({ where: { id: instanceId, tenantId }, select: { id: true } }),
-    prisma.message.findFirst({ where: {
-      tenantId, ticketId, contactId, instanceId, direction: 'INBOUND',
-      externalId: { not: null },
-      createdAt: { gt: new Date(now - SERVICE_WINDOW_MS) },
-      AND: [
-        { metadata: { path: ['normalizedTimestamp'], gt: now - SERVICE_WINDOW_MS } },
-        { metadata: { path: ['normalizedTimestamp'], lte: now } },
-      ],
-    }, select: { id: true } }),
-  ]);
-  if (!contact) throw new NotFoundError('Contact', contactId);
-  if (!instance) throw new NotFoundError('WhatsAppInstance', instanceId);
-  if (contact.isBlocked) throw new ConflictError('O contato está bloqueado para comunicação.');
-  if (!inbound) throw new ConflictError('A janela de atendimento do WhatsApp está fechada.');
-};
+/**
+ * Política de envio WhatsApp (ponto único: send-message.ts). Com `tenants.settings.outreach.enabled` ausente/false
+ * reproduz a regra anterior — só respostas a um INBOUND do contato no mesmo ticket + instância nas últimas 24 h —
+ * agora com o código OUTREACH_DISABLED (mesma mensagem). Opt-out/supressão e bloqueios totais do número valem
+ * sempre. Regras completas: services/outreach/policy.ts e docs/outreach-guardrails.md.
+ */
+export const assertWhatsAppSendAllowed = async (
+  {
+    tenantId,
+    ticketId,
+    contactId,
+    instanceId,
+    phase,
+    content,
+    purpose,
+    now,
+  }: {
+    tenantId: string;
+    ticketId: string | null;
+    contactId: string;
+    instanceId: string | null;
+    phase?: PolicyPhase;
+    content?: OutboundContentSummary | null;
+    purpose?: PolicyPurpose;
+    now?: Date;
+  },
+  deps: PolicyDependencies = {}
+): Promise<SendPolicyDecision> =>
+  evaluateSendPolicy(
+    {
+      tenantId,
+      ticketId,
+      contactId,
+      instanceId,
+      ...(phase ? { phase } : {}),
+      ...(content ? { content } : {}),
+      ...(purpose ? { purpose } : {}),
+      ...(now ? { now } : {}),
+    },
+    deps
+  );

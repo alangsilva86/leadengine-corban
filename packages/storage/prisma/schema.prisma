@@ -47,6 +47,9 @@ model Tenant {
   aiSuggestions       AiSuggestion[]
   aiRuns              AiRun[]
   aiMemories          AiMemory[]
+  contactConsents     ContactConsent[]
+  suppressionEntries  SuppressionEntry[]
+  outreachEvents      OutreachEvent[]
 
   @@map("tenants")
 }
@@ -194,6 +197,10 @@ model Contact {
   ownerId           String?
   isBlocked         Boolean               @default(false)
   isVip             Boolean               @default(false)
+  /// Beneficiário do INSS (IN PRES/INSS 138/2022): restringe o primeiro contato (ver docs/outreach-guardrails.md).
+  isInssBeneficiary    Boolean   @default(false)
+  /// Data de despacho do benefício (DDB); primeiro contato só ≥ DDB + 180 dias.
+  inssBenefitGrantedAt DateTime? @db.Timestamptz(3)
   timezone          String?
   locale            String?
   birthDate         DateTime?
@@ -220,6 +227,7 @@ model Contact {
   contactTasks        ContactTask[]
   tasks               Task[]
   aiMemories          AiMemory[]
+  consents            ContactConsent[]
 
   @@unique([tenantId, primaryPhone])
   @@unique([tenantId, primaryEmail])
@@ -888,6 +896,104 @@ model WhatsAppSession {
   updatedAt  DateTime @updatedAt @map("updated_at")
 
   @@map("whatsapp_sessions")
+}
+
+// ============================================================================
+// Outreach guardrails (docs/outreach-guardrails.md)
+// ============================================================================
+
+enum ConsentLegalBasis {
+  CONSENT
+  LEGITIMATE_INTEREST
+  CONTRACT
+}
+
+enum ConsentSourceType {
+  DIRECT
+  PARTNER
+  INBOUND
+}
+
+enum SuppressionReason {
+  OPT_OUT
+  NAO_ME_PERTURBE
+  STATE_LIST
+  MANUAL
+  INVALID_NUMBER
+  COMPLAINT
+}
+
+enum OutreachEventType {
+  FIRST_CONTACT_SENT
+  REENGAGEMENT_SENT
+  BLOCKED
+  OPT_OUT_RECEIVED
+  SUPPRESSION_ADDED
+  SUPPRESSION_REMOVED
+  RESTRICTION_DETECTED
+  RESTRICTION_CLEARED
+  CAP_WARNING
+}
+
+/// Registro de base legal/consentimento (LGPD arts. 7º e 8º). Somente inserção; a revogação preenche revokedAt.
+model ContactConsent {
+  id             String            @id @default(cuid())
+  tenantId       String
+  contactId      String
+  legalBasis     ConsentLegalBasis
+  sourceType     ConsentSourceType
+  source         String
+  collectedAt    DateTime
+  consentText    String
+  consentVersion String?
+  evidenceUrl    String?
+  recordedById   String?
+  createdAt      DateTime          @default(now())
+  revokedAt      DateTime?
+
+  tenant  Tenant  @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  contact Contact @relation(fields: [contactId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, contactId, createdAt])
+  @@map("contact_consents")
+}
+
+/// Lista de supressão por telefone (sha256 dos dígitos E.164), válida para todas as instâncias do tenant.
+model SuppressionEntry {
+  id          String            @id @default(cuid())
+  tenantId    String
+  phoneHash   String
+  phoneLast4  String
+  reason      SuppressionReason
+  source      String?
+  createdById String?
+  createdAt   DateTime          @default(now())
+  expiresAt   DateTime?
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, phoneHash, reason])
+  @@index([tenantId, createdAt])
+  @@map("suppression_entries")
+}
+
+/// Trilha de auditoria do outreach (somente inserção). Base das contagens de orçamento e ritmo.
+model OutreachEvent {
+  id         String            @id @default(cuid())
+  tenantId   String
+  contactId  String?
+  instanceId String?
+  messageId  String?
+  type       OutreachEventType
+  code       String?
+  details    Json              @default("{}")
+  createdAt  DateTime          @default(now())
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, instanceId, type, createdAt])
+  @@index([tenantId, contactId, createdAt])
+  @@map("outreach_events")
 }
 
 // ============================================================================

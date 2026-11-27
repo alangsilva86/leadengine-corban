@@ -25,6 +25,8 @@ import { queuesRouter } from '../routes/queues';
 import { preferencesRouter } from '../routes/preferences';
 import { tenantsRouter } from '../routes/tenants';
 import { usersRouter } from '../routes/users';
+import { outreachRouter } from '../routes/outreach';
+import { contactConsentsRouter } from '../routes/contact-consents';
 import { whatsappDebugRouter } from '../features/debug/routes/whatsapp-debug';
 import { isWhatsappDebugToolsEnabled } from '../config/feature-flags';
 import { errorHandler } from '../middleware/error-handler';
@@ -280,7 +282,9 @@ export const registerRouters = (app: Application, { logger, nodeEnv, debugMessag
 
   app.use('/api/tickets', authMiddleware, requireTenant, ticketsRouter);
   app.use('/api/leads', authMiddleware, requireTenant, leadsRouter);
+  app.use('/api/contacts', authMiddleware, contactConsentsRouter);
   app.use('/api/contacts', authMiddleware, contactsRouter);
+  app.use('/api/outreach', authMiddleware, outreachRouter);
   app.use('/api/tasks', authMiddleware, contactTasksRouter);
   app.use('/api', authMiddleware, requireTenant, ticketMessagesRouter);
   app.use('/api', authMiddleware, contactMessagesRouter);

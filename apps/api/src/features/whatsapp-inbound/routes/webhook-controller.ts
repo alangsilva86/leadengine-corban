@@ -27,6 +27,7 @@ import {
 } from './context';
 import { normalizeContractEvent } from './webhook/normalize-contract-event';
 import { processMessagesUpdate } from './webhook/process-messages-update';
+import { processInstanceStateEvent } from './webhook/process-instance-state';
 import { processNormalizedMessage } from './webhook/process-normalized-message';
 import { processPollChoiceEvent } from './webhook/process-poll-choice-event';
 import {
@@ -164,6 +165,7 @@ const createHandleWhatsAppWebhook = (config: WhatsAppWebhookControllerConfig) =>
     let pollPersisted = 0;
     let pollIgnored = 0;
     let pollFailures = 0;
+    let stateFailures = 0;
     let rejectedContexts = 0;
 
     for (const entry of events) {
@@ -219,6 +221,18 @@ const createHandleWhatsAppWebhook = (config: WhatsAppWebhookControllerConfig) =>
 
         ackPersisted += ackOutcome.persisted;
         ackFailures += ackOutcome.failures;
+        continue;
+      }
+
+      if (eventType === 'WHATSAPP_INSTANCE_STATE') {
+        const stateOutcome = await processInstanceStateEvent(eventRecord as Record<string, unknown>, {
+          requestId,
+          tenantId: tenantOverride,
+          instanceId: instanceOverride,
+        });
+        if (!stateOutcome.ok) {
+          stateFailures += 1;
+        }
         continue;
       }
 
@@ -339,7 +353,7 @@ const createHandleWhatsAppWebhook = (config: WhatsAppWebhookControllerConfig) =>
       res.status(403).end();
       return;
     }
-    if (prepFailures > 0 || ackFailures > 0 || pollFailures > 0) {
+    if (prepFailures > 0 || ackFailures > 0 || pollFailures > 0 || stateFailures > 0) {
       res.status(503).setHeader('Retry-After', '5').end();
       return;
     }

@@ -52,6 +52,77 @@ export interface paths {
      */
     patch: operations["updateLeadStage"];
   };
+  "/api/outreach/settings": {
+    /**
+     * Configurações de outreach do tenant (efetivas, já normalizadas)
+     * @description Lê `tenants.settings.outreach`. Padrão `enabled:false` = só respostas a quem escreveu nas últimas 24 h (bloqueio com `OUTREACH_DISABLED`). Regras em docs/outreach-guardrails.md.
+     */
+    get: operations["getOutreachSettings"];
+    /**
+     * Atualiza as configurações de outreach (somente ADMIN)
+     * @description Atualização parcial. Limites (`limits`) e janelas de horário só podem ficar mais restritivos que os padrões: valores mais permissivos são recortados. Ativar exige `identity.companyName`, `cnpj` e `partnerBank`.
+     */
+    put: operations["updateOutreachSettings"];
+  };
+  "/api/outreach/instances/{instanceId}/health": {
+    /**
+     * Saúde e orçamento de primeiros contatos de um número
+     * @description Contagens vêm de outreach_events; o estado de restrição/cota vem de whatsapp_instances.metadata.outreach.
+     */
+    get: operations["getOutreachInstanceHealth"];
+  };
+  "/api/outreach/suppressions": {
+    /**
+     * Consulta um telefone na lista de supressão (ou lista tudo, ADMIN/SUPERVISOR)
+     * @description A lista guarda só o sha256 dos dígitos E.164 e os 4 últimos dígitos; vale para todas as instâncias do tenant.
+     */
+    get: operations["checkOutreachSuppression"];
+    /**
+     * Inclui um telefone na lista de supressão (idempotente por motivo)
+     * @description Grava SUPPRESSION_ADDED na auditoria quando cria a entrada. Com `reason=OPT_OUT` também revoga os consentimentos ativos de todos os contatos do tenant com esse número (principal ou secundário) e devolve a quantidade em `consentsRevoked` (0 nos demais motivos).
+     */
+    post: operations["addOutreachSuppression"];
+  };
+  "/api/outreach/suppressions/import": {
+    /**
+     * Importa uma lista (Não Me Perturbe, lista estadual, bloqueio manual) — somente ADMIN
+     * @description `text/csv`/`text/plain` (um telefone por linha; `reason` e `source` na query) ou JSON `{ phones, reason, source }`. Até 100 000 telefones por chamada.
+     */
+    post: operations["importOutreachSuppressions"];
+  };
+  "/api/outreach/suppressions/{id}": {
+    /**
+     * Remove uma entrada MANUAL ou INVALID_NUMBER (ADMIN/SUPERVISOR)
+     * @description Opt-out só sai com novo consentimento explícito; listas externas e reclamações não saem.
+     */
+    delete: operations["deleteOutreachSuppression"];
+  };
+  "/api/outreach/first-message-preview": {
+    /**
+     * Prévia do modelo de primeira mensagem preenchido e a checagem de conformidade
+     * @description Preenche {{nome}}, {{agente}}, {{empresa}}, {{cnpj}}, {{banco}}, {{motivo}} e {{origem}} (origem do consentimento ativo).
+     */
+    get: operations["previewOutreachFirstMessage"];
+  };
+  "/api/contacts/{contactId}/consents": {
+    /**
+     * Registros de base legal/consentimento do contato (mais recentes primeiro)
+     * @description Inclui os dados de beneficiário do INSS e as supressões vigentes do telefone do contato.
+     */
+    get: operations["listContactConsents"];
+    /**
+     * Registra um consentimento (somente inserção)
+     * @description Um registro com `legalBasis=CONSENT` remove o OPT_OUT do telefone, mas só quando o corpo traz `acknowledgeOptOutReversal: true` e `collectedAt` é posterior ao opt-out; senão responde 409 `CONTACT_OPTED_OUT` e nada muda. A reversão é auditada (SUPPRESSION_REMOVED com quem, quando e o consentimento).
+     */
+    post: operations["createContactConsent"];
+  };
+  "/api/contacts/{contactId}": {
+    /**
+     * Atualiza um contato (inclui os campos de beneficiário do INSS)
+     * @description Além dos campos de contato de sempre, aceita `isInssBeneficiary` e `inssBenefitGrantedAt` (DDB), usados na checagem 4 da política de outreach (IN PRES/INSS 138/2022).
+     */
+    patch: operations["updateContact"];
+  };
 }
 
 export type webhooks = Record<string, never>;
@@ -877,8 +948,305 @@ export interface components {
         etaSeconds?: number;
       };
     };
+    /**
+     * @description Bloqueios da política de outreach (docs/outreach-guardrails.md). Não são falhas de conexão nem devem ser repetidos automaticamente. HTTP — 409: OUTREACH_DISABLED, CONTACT_OPTED_OUT (details.reason, details.optedOutAt; no registro de consentimento, reason OPT_OUT_REVERSAL_NOT_ACKNOWLEDGED + requiredField ou CONSENT_PREDATES_OPT_OUT), CONTACT_SUPPRESSED (details.reason = motivo da lista ou CONTACT_BLOCKED), OUTSIDE_CONTACT_HOURS (details.nextWindowAt, details.timeZone, details.closedReason), CONTACT_COOLDOWN (details.until, details.unanswered), NUMBER_TOO_NEW (details.until, details.firstConnectedAt); 422: MISSING_LEGAL_BASIS (details.required[]), INSS_CONTACT_RESTRICTED (details.reason, details.allowedFrom, details.sourceType), FIRST_MESSAGE_NONCOMPLIANT (details.missing[]); 429: CONTACT_FOLLOW_UP_TOO_SOON (details.retryAt, details.unanswered), OUTREACH_DAILY_CAP_REACHED (details.limit, details.used, details.resetAt, details.factors[]), OUTREACH_PACING (details.retryAt); 423: NUMBER_RESTRICTED (details.reason, details.until — null = sem previsão; details.hardStop=true no bloqueio total, que vale também para respostas); 400: OUTREACH_IDENTITY_REQUIRED (details.missing[]).
+     * @enum {string}
+     */
+    OutreachErrorCode: "OUTREACH_DISABLED" | "CONTACT_OPTED_OUT" | "CONTACT_SUPPRESSED" | "MISSING_LEGAL_BASIS" | "INSS_CONTACT_RESTRICTED" | "OUTSIDE_CONTACT_HOURS" | "CONTACT_FOLLOW_UP_TOO_SOON" | "CONTACT_COOLDOWN" | "NUMBER_RESTRICTED" | "NUMBER_TOO_NEW" | "OUTREACH_DAILY_CAP_REACHED" | "OUTREACH_PACING" | "FIRST_MESSAGE_NONCOMPLIANT" | "OUTREACH_IDENTITY_REQUIRED";
+    OutreachErrorResponse: {
+      /** @enum {boolean} */
+      success: false;
+      error: {
+        code: components["schemas"]["OutreachErrorCode"];
+        /** @description Mensagem pt-BR para o operador. */
+        message: string;
+        details: {
+          [key: string]: unknown;
+        };
+        requestId?: string | null;
+        [key: string]: unknown;
+      };
+    };
+    /**
+     * @example [
+     *   "09:00",
+     *   "18:00"
+     * ]
+     */
+    TimeWindow: string[];
+    /** @description Só podem ficar mais restritivos que os padrões (valores mais permissivos são recortados). */
+    OutreachLimits: {
+      /** @example 80 */
+      dailyCap?: number;
+      /** @example 20 */
+      rampStart?: number;
+      /** @example 10 */
+      rampStepPerWeek?: number;
+      /** @example 90 */
+      pacingSeconds?: number;
+      /** @example 72 */
+      newNumberHours?: number;
+      /** @example 72 */
+      followUpHours?: number;
+      /** @example 2 */
+      maxUnanswered?: number;
+      /** @example 90 */
+      cooldownDays?: number;
+      /** @example 0.8 */
+      quotaUsageShare?: number;
+      /** @example 20 */
+      healthMinSample?: number;
+      /** @example 0.1 */
+      replyRateHalveBelow?: number;
+      /** @example 0.05 */
+      replyRatePauseBelow?: number;
+      /** @example 7 */
+      replyRatePauseDays?: number;
+      /** @example 0.05 */
+      possibleBlockRate?: number;
+      /** @example 24 */
+      possibleBlockPauseHours?: number;
+      /** @example 24 */
+      restrictionBufferHours?: number;
+      /** @example 7 */
+      postRestrictionDays?: number;
+    };
+    OutreachIdentity: {
+      companyName?: string | null;
+      cnpj?: string | null;
+      partnerBank?: string | null;
+    };
+    OutreachSettings: {
+      enabled: boolean;
+      identity: components["schemas"]["OutreachIdentity"];
+      /** @example America/Sao_Paulo */
+      timezone: string;
+      contactHours: {
+        weekdays?: components["schemas"]["TimeWindow"];
+        saturday?: components["schemas"]["TimeWindow"] | null;
+      };
+      extraClosedDates: string[];
+      optOutConfirmation: string;
+      /** @description Variáveis: {{nome}}, {{agente}}, {{empresa}}, {{cnpj}}, {{banco}}, {{motivo}}, {{origem}}. */
+      firstMessageTemplate: string;
+      limits: components["schemas"]["OutreachLimits"];
+    };
+    /** @description Atualização parcial de OutreachSettings (mesmos campos, todos opcionais). */
+    OutreachSettingsUpdate: {
+      enabled?: boolean;
+      identity?: components["schemas"]["OutreachIdentity"];
+      timezone?: string;
+      contactHours?: {
+        weekdays?: components["schemas"]["TimeWindow"];
+        saturday?: components["schemas"]["TimeWindow"] | null;
+      };
+      extraClosedDates?: string[];
+      optOutConfirmation?: string;
+      firstMessageTemplate?: string;
+      limits?: components["schemas"]["OutreachLimits"];
+    };
+    OutreachSettingsResponse: {
+      success: boolean;
+      data: components["schemas"]["OutreachSettings"];
+      meta?: {
+        defaults?: components["schemas"]["OutreachSettings"];
+      };
+    };
+    OutreachInstanceHealth: {
+      instanceId: string;
+      firstContactsToday: number;
+      dailyLimit: number;
+      /** Format: date-time */
+      nextAllowedAt: string | null;
+      paused: ({
+        /** Format: date-time */
+        until?: string | null;
+        /** @example REACHOUT_TIMELOCK */
+        reason?: string;
+      }) | null;
+      hardStop: ({
+        /** @enum {string} */
+        reason?: "TEMPORARILY_BANNED" | "LOCKED" | "BANNED";
+        /** Format: date-time */
+        until?: string | null;
+      }) | null;
+      /** @enum {string|null} */
+      capStatus: "NONE" | "FIRST_WARNING" | "SECOND_WARNING" | "CAPPED" | null;
+      quota: ({
+        total?: number;
+        used?: number;
+        /** Format: date-time */
+        cycleEndsAt?: string | null;
+      }) | null;
+      replyRate7d: number | null;
+      possibleBlockRate: number | null;
+      /** Format: date-time */
+      firstConnectedAt: string | null;
+      outreachEnabled?: boolean;
+      budget?: {
+        [key: string]: unknown;
+      };
+      samples?: {
+        [key: string]: unknown;
+      };
+      /** Format: date-time */
+      stateUpdatedAt?: string | null;
+    };
+    OutreachInstanceHealthResponse: {
+      success: boolean;
+      data: components["schemas"]["OutreachInstanceHealth"];
+    };
+    /** @enum {string} */
+    SuppressionReason: "OPT_OUT" | "NAO_ME_PERTURBE" | "STATE_LIST" | "MANUAL" | "INVALID_NUMBER" | "COMPLAINT";
+    /** @enum {string} */
+    ImportableSuppressionReason: "NAO_ME_PERTURBE" | "STATE_LIST" | "MANUAL";
+    SuppressionEntry: {
+      id: string;
+      reason: components["schemas"]["SuppressionReason"];
+      phoneLast4: string;
+      source?: string | null;
+      createdById?: string | null;
+      /** Format: date-time */
+      createdAt: string;
+      /** Format: date-time */
+      expiresAt?: string | null;
+      /** @description Só em POST /api/outreach/suppressions. */
+      created?: boolean;
+      /** @description Só em POST /api/outreach/suppressions — consentimentos revogados (OPT_OUT). */
+      consentsRevoked?: number;
+    };
+    SuppressionEntryResponse: {
+      success: boolean;
+      data: components["schemas"]["SuppressionEntry"];
+    };
+    SuppressionCheckResponse: {
+      success: boolean;
+      data: {
+        suppressed?: boolean;
+        phoneLast4?: string;
+        entries?: components["schemas"]["SuppressionEntry"][];
+        items?: components["schemas"]["SuppressionEntry"][];
+        total?: number;
+        page?: number;
+        limit?: number;
+      };
+    };
+    AddSuppressionRequest: {
+      /** @example +55 11 98888-7777 */
+      phone: string;
+      reason: components["schemas"]["SuppressionReason"];
+      source?: string;
+    };
+    ImportSuppressionsRequest: {
+      phones: string[];
+      reason: components["schemas"]["ImportableSuppressionReason"];
+      /** @example naomeperturbe.com.br 2026-11 */
+      source: string;
+    };
+    ImportSuppressionsResponse: {
+      success: boolean;
+      data: {
+        imported: number;
+        duplicates: number;
+        invalid: number;
+      };
+    };
+    FirstMessagePreviewResponse: {
+      success: boolean;
+      data: {
+        text?: string;
+        template?: string;
+        unresolved?: string[];
+        companyName?: string | null;
+        compliance?: {
+          compliant?: boolean;
+          missing?: ("COMPANY_NAME" | "SAIR_INSTRUCTION" | "NO_URL" | "NO_MEDIA")[];
+          unresolved?: string[];
+        };
+        outreachEnabled?: boolean;
+        consent?: {
+          [key: string]: unknown;
+        } | null;
+      };
+    };
+    CreateContactConsentRequest: {
+      /** @enum {string} */
+      legalBasis: "CONSENT" | "LEGITIMATE_INTEREST" | "CONTRACT";
+      /** @enum {string} */
+      sourceType: "DIRECT" | "PARTNER" | "INBOUND";
+      source: string;
+      /** Format: date-time */
+      collectedAt: string;
+      consentText: string;
+      consentVersion?: string;
+      /** Format: uri */
+      evidenceUrl?: string;
+      /** @description Obrigatório (`true`) quando o telefone do contato tem OPT_OUT e `legalBasis=CONSENT`: confirma que este consentimento (coletado depois do opt-out) revoga o pedido de saída. */
+      acknowledgeOptOutReversal?: boolean;
+    };
+    ContactConsent: {
+      id?: string;
+      contactId?: string;
+      /** @enum {string} */
+      legalBasis?: "CONSENT" | "LEGITIMATE_INTEREST" | "CONTRACT";
+      /** @enum {string} */
+      sourceType?: "DIRECT" | "PARTNER" | "INBOUND";
+      source?: string;
+      /** Format: date-time */
+      collectedAt?: string;
+      consentText?: string;
+      consentVersion?: string | null;
+      evidenceUrl?: string | null;
+      recordedById?: string | null;
+      /** Format: date-time */
+      createdAt?: string;
+      /** Format: date-time */
+      revokedAt?: string | null;
+      active?: boolean;
+      validForFirstContact?: boolean;
+      optOutCleared?: boolean;
+    };
+    ContactConsentResponse: {
+      success: boolean;
+      data: components["schemas"]["ContactConsent"];
+    };
+    ContactConsentsResponse: {
+      success: boolean;
+      data: {
+        items?: components["schemas"]["ContactConsent"][];
+        activeConsentId?: string | null;
+        firstContactAllowedByConsent?: boolean;
+        isInssBeneficiary?: boolean;
+        /** Format: date-time */
+        inssBenefitGrantedAt?: string | null;
+        suppressions?: components["schemas"]["SuppressionEntry"][];
+      };
+    };
+    /** @description Campos de beneficiário do INSS; os demais campos do contato seguem aceitos como antes. */
+    ContactInssPatch: {
+      isInssBeneficiary?: boolean;
+      /**
+       * Format: date-time
+       * @description Data de despacho do benefício (DDB). Não pode estar no futuro.
+       */
+      inssBenefitGrantedAt?: string | null;
+      [key: string]: unknown;
+    };
   };
-  responses: never;
+  responses: {
+    /** @description Requisição não autenticada. */
+    Unauthorized: {
+      content: {
+        "application/json": components["schemas"]["ErrorResponse"];
+      };
+    };
+    /** @description Papel sem permissão (ADMIN exigido para salvar configurações e importar listas). */
+    Forbidden: {
+      content: {
+        "application/json": components["schemas"]["ErrorResponse"];
+      };
+    };
+  };
   parameters: never;
   requestBodies: never;
   headers: never;
@@ -1252,6 +1620,353 @@ export interface operations {
       409: {
         content: {
           "application/json": components["schemas"]["LeadStageTransitionErrorResponse"];
+        };
+      };
+    };
+  };
+  /**
+   * Configurações de outreach do tenant (efetivas, já normalizadas)
+   * @description Lê `tenants.settings.outreach`. Padrão `enabled:false` = só respostas a quem escreveu nas últimas 24 h (bloqueio com `OUTREACH_DISABLED`). Regras em docs/outreach-guardrails.md.
+   */
+  getOutreachSettings: {
+    responses: {
+      /** @description Configurações efetivas e os padrões. */
+      200: {
+        content: {
+          "application/json": components["schemas"]["OutreachSettingsResponse"];
+        };
+      };
+      401: components["responses"]["Unauthorized"];
+    };
+  };
+  /**
+   * Atualiza as configurações de outreach (somente ADMIN)
+   * @description Atualização parcial. Limites (`limits`) e janelas de horário só podem ficar mais restritivos que os padrões: valores mais permissivos são recortados. Ativar exige `identity.companyName`, `cnpj` e `partnerBank`.
+   */
+  updateOutreachSettings: {
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["OutreachSettingsUpdate"];
+      };
+    };
+    responses: {
+      /** @description Configurações salvas (efetivas). */
+      200: {
+        content: {
+          "application/json": components["schemas"]["OutreachSettingsResponse"];
+        };
+      };
+      /** @description Corpo inválido (`VALIDATION_ERROR`) ou identidade incompleta ao ativar (`OUTREACH_IDENTITY_REQUIRED`). */
+      400: {
+        content: {
+          "application/json": components["schemas"]["OutreachErrorResponse"];
+        };
+      };
+      403: components["responses"]["Forbidden"];
+    };
+  };
+  /**
+   * Saúde e orçamento de primeiros contatos de um número
+   * @description Contagens vêm de outreach_events; o estado de restrição/cota vem de whatsapp_instances.metadata.outreach.
+   */
+  getOutreachInstanceHealth: {
+    parameters: {
+      path: {
+        instanceId: string;
+      };
+    };
+    responses: {
+      /** @description Orçamento do dia, pausas, bloqueio total, cota do WhatsApp e taxas de resposta/entrega. */
+      200: {
+        content: {
+          "application/json": components["schemas"]["OutreachInstanceHealthResponse"];
+        };
+      };
+      /** @description Instância inexistente no tenant. */
+      404: {
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+    };
+  };
+  /**
+   * Consulta um telefone na lista de supressão (ou lista tudo, ADMIN/SUPERVISOR)
+   * @description A lista guarda só o sha256 dos dígitos E.164 e os 4 últimos dígitos; vale para todas as instâncias do tenant.
+   */
+  checkOutreachSuppression: {
+    parameters: {
+      query?: {
+        /** @description Telefone em qualquer formato (canonizado para E.164; o número nunca é devolvido, só os 4 últimos dígitos). */
+        phone?: string;
+        page?: number;
+        limit?: number;
+      };
+    };
+    responses: {
+      /** @description Com `phone`, `{ suppressed, phoneLast4, entries }`; sem `phone`, `{ items, total, page, limit }`. */
+      200: {
+        content: {
+          "application/json": components["schemas"]["SuppressionCheckResponse"];
+        };
+      };
+      /** @description Telefone inválido (`INVALID_PHONE`). */
+      400: {
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+      403: components["responses"]["Forbidden"];
+    };
+  };
+  /**
+   * Inclui um telefone na lista de supressão (idempotente por motivo)
+   * @description Grava SUPPRESSION_ADDED na auditoria quando cria a entrada. Com `reason=OPT_OUT` também revoga os consentimentos ativos de todos os contatos do tenant com esse número (principal ou secundário) e devolve a quantidade em `consentsRevoked` (0 nos demais motivos).
+   */
+  addOutreachSuppression: {
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["AddSuppressionRequest"];
+      };
+    };
+    responses: {
+      /** @description Já existia (`created:false`). */
+      200: {
+        content: {
+          "application/json": components["schemas"]["SuppressionEntryResponse"];
+        };
+      };
+      /** @description Incluído. */
+      201: {
+        content: {
+          "application/json": components["schemas"]["SuppressionEntryResponse"];
+        };
+      };
+      /** @description Telefone ou motivo inválido. */
+      400: {
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+    };
+  };
+  /**
+   * Importa uma lista (Não Me Perturbe, lista estadual, bloqueio manual) — somente ADMIN
+   * @description `text/csv`/`text/plain` (um telefone por linha; `reason` e `source` na query) ou JSON `{ phones, reason, source }`. Até 100 000 telefones por chamada.
+   */
+  importOutreachSuppressions: {
+    parameters: {
+      query?: {
+        /** @description Obrigatório no envio em texto/CSV. */
+        reason?: components["schemas"]["ImportableSuppressionReason"];
+        /** @description Obrigatório no envio em texto/CSV. */
+        source?: string;
+      };
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["ImportSuppressionsRequest"];
+        "text/csv": string;
+        "text/plain": string;
+      };
+    };
+    responses: {
+      /** @description Contagens da importação. */
+      200: {
+        content: {
+          "application/json": components["schemas"]["ImportSuppressionsResponse"];
+        };
+      };
+      /** @description Motivo/origem ausentes ou corpo sem telefones. */
+      400: {
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+      403: components["responses"]["Forbidden"];
+      /** @description Mais de 100 000 telefones. */
+      413: {
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+    };
+  };
+  /**
+   * Remove uma entrada MANUAL ou INVALID_NUMBER (ADMIN/SUPERVISOR)
+   * @description Opt-out só sai com novo consentimento explícito; listas externas e reclamações não saem.
+   */
+  deleteOutreachSuppression: {
+    parameters: {
+      path: {
+        id: string;
+      };
+    };
+    responses: {
+      /** @description Removida (auditada como SUPPRESSION_REMOVED). */
+      200: {
+        content: {
+          "application/json": {
+            success: boolean;
+            data: {
+              id?: string;
+              removed?: boolean;
+            };
+          };
+        };
+      };
+      403: components["responses"]["Forbidden"];
+      /** @description Entrada inexistente no tenant. */
+      404: {
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+      /** @description Motivo não removível (`SUPPRESSION_NOT_REMOVABLE`). */
+      409: {
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+    };
+  };
+  /**
+   * Prévia do modelo de primeira mensagem preenchido e a checagem de conformidade
+   * @description Preenche {{nome}}, {{agente}}, {{empresa}}, {{cnpj}}, {{banco}}, {{motivo}} e {{origem}} (origem do consentimento ativo).
+   */
+  previewOutreachFirstMessage: {
+    parameters: {
+      query: {
+        contactId: string;
+        instanceId?: string;
+        motivo?: string;
+      };
+    };
+    responses: {
+      /** @description Texto renderizado e resultado da checagem 12 (empresa, SAIR, sem links/anexos). */
+      200: {
+        content: {
+          "application/json": components["schemas"]["FirstMessagePreviewResponse"];
+        };
+      };
+      /** @description Parâmetros inválidos (`VALIDATION_ERROR`; `contactId` é obrigatório). */
+      400: {
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+      /** @description Contato ou instância inexistente no tenant. */
+      404: {
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+    };
+  };
+  /**
+   * Registros de base legal/consentimento do contato (mais recentes primeiro)
+   * @description Inclui os dados de beneficiário do INSS e as supressões vigentes do telefone do contato.
+   */
+  listContactConsents: {
+    parameters: {
+      path: {
+        contactId: string;
+      };
+    };
+    responses: {
+      /** @description Consentimentos, dados do INSS e supressões vigentes do telefone. */
+      200: {
+        content: {
+          "application/json": components["schemas"]["ContactConsentsResponse"];
+        };
+      };
+      /** @description Contato inexistente no tenant. */
+      404: {
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+    };
+  };
+  /**
+   * Registra um consentimento (somente inserção)
+   * @description Um registro com `legalBasis=CONSENT` remove o OPT_OUT do telefone, mas só quando o corpo traz `acknowledgeOptOutReversal: true` e `collectedAt` é posterior ao opt-out; senão responde 409 `CONTACT_OPTED_OUT` e nada muda. A reversão é auditada (SUPPRESSION_REMOVED com quem, quando e o consentimento).
+   */
+  createContactConsent: {
+    parameters: {
+      path: {
+        contactId: string;
+      };
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["CreateContactConsentRequest"];
+      };
+    };
+    responses: {
+      /** @description Consentimento registrado. */
+      201: {
+        content: {
+          "application/json": components["schemas"]["ContactConsentResponse"];
+        };
+      };
+      /** @description Corpo inválido. */
+      400: {
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+      /** @description Contato inexistente no tenant. */
+      404: {
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+      /** @description Telefone com opt-out sem `acknowledgeOptOutReversal` ou consentimento anterior ao opt-out. */
+      409: {
+        content: {
+          "application/json": components["schemas"]["OutreachErrorResponse"];
+        };
+      };
+    };
+  };
+  /**
+   * Atualiza um contato (inclui os campos de beneficiário do INSS)
+   * @description Além dos campos de contato de sempre, aceita `isInssBeneficiary` e `inssBenefitGrantedAt` (DDB), usados na checagem 4 da política de outreach (IN PRES/INSS 138/2022).
+   */
+  updateContact: {
+    parameters: {
+      path: {
+        contactId: string;
+      };
+    };
+    requestBody: {
+      content: {
+        "application/json": components["schemas"]["ContactInssPatch"];
+      };
+    };
+    responses: {
+      /** @description Contato atualizado. */
+      200: {
+        content: {
+          "application/json": {
+            success: boolean;
+            data: {
+              [key: string]: unknown;
+            };
+          };
+        };
+      };
+      /** @description Corpo inválido. */
+      400: {
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
+        };
+      };
+      /** @description Contato inexistente no tenant. */
+      404: {
+        content: {
+          "application/json": components["schemas"]["ErrorResponse"];
         };
       };
     };

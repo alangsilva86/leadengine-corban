@@ -27,7 +27,7 @@ describe('WhatsAppBrokerClient', () => {
     process.env.WHATSAPP_BROKER_URL = 'https://broker.test';
     process.env.WHATSAPP_BROKER_API_KEY = 'test-key';
     process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN = 'verify-token';
-    process.env.WHATSAPP_BROKER_WEBHOOK_URL = 'https://ticketzapi-production.up.railway.app/api/integrations/whatsapp/webhook';
+    process.env.WHATSAPP_BROKER_WEBHOOK_URL = 'https://api.example.test/api/integrations/whatsapp/webhook';
     refreshWhatsAppEnv();
   });
 
@@ -127,7 +127,7 @@ describe('WhatsAppBrokerClient', () => {
       id: 'crm-instance',
       instanceId: 'crm-instance',
       name: 'CRM Principal',
-      webhookUrl: 'https://ticketzapi-production.up.railway.app/api/integrations/whatsapp/webhook',
+      webhookUrl: 'https://api.example.test/api/integrations/whatsapp/webhook',
       verifyToken: 'verify-token',
     });
   });
