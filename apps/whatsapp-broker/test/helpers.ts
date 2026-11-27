@@ -9,6 +9,7 @@ import { vi } from 'vitest';
 
 import type { BrokerConfig } from '../src/config.js';
 import type { Downloader } from '../src/media/download.js';
+import type { OutboundMediaFetcher } from '../src/media/outbound.js';
 import type { FileAuthState } from '../src/instances/auth-state.js';
 import { SessionManager } from '../src/instances/manager.js';
 import type { BrokerSocket } from '../src/instances/session.js';
@@ -31,6 +32,7 @@ export const makeConfig = (overrides: Partial<BrokerConfig> = {}): BrokerConfig 
   logLevel: 'silent',
   baileysLogLevel: 'silent',
   waVersion: null,
+  media: { allowHttp: true, allowedHosts: null },
   ...overrides,
 });
 
@@ -150,6 +152,8 @@ export const makeManager = async (
     config?: Partial<BrokerConfig>;
     pairedAuth?: boolean;
     downloader?: Downloader;
+    /** Download de media.url no send-media (sem isto: o fetcher real, com a proteção contra SSRF). */
+    fetchMedia?: OutboundMediaFetcher;
     /** Reaproveita o diretório (simula restart do broker); o cleanup apaga do mesmo jeito. */
     dataDir?: string;
     now?: () => number;
@@ -178,6 +182,7 @@ export const makeManager = async (
     resolveVersion: async () => [2, 3000, 1],
     renderQr: async (qr) => `data:image/png;base64,${Buffer.from(qr).toString('base64')}`,
     ...(options.downloader ? { downloader: options.downloader } : {}),
+    ...(options.fetchMedia ? { fetchMedia: options.fetchMedia } : {}),
     ...(options.now ? { now: options.now } : {}),
   });
   await manager.init();

@@ -1,4 +1,5 @@
 import { release } from 'node:os';
+import path from 'node:path';
 
 import makeWASocket, { type BaileysEventMap, type WAMessageUpdate, type WAVersion } from 'baileys';
 import type { Logger } from 'pino';
@@ -7,7 +8,13 @@ import QRCode from 'qrcode';
 import type { BrokerConfig } from '../config.js';
 import { BrokerError, instanceNotFound, sessionNotConnected } from '../errors.js';
 import { downloadMedia, MediaRequestError, MediaTimeoutError, MediaTooLargeError, type Downloader } from '../media/download.js';
-import { IdempotencyStore } from '../messages/idempotency.js';
+import {
+  createOutboundMediaFetcher,
+  MediaFetchError,
+  MediaUrlNotAllowedError,
+  type OutboundMediaFetcher,
+} from '../media/outbound.js';
+import { IdempotencyInDoubtError, IdempotencyStore } from '../messages/idempotency.js';
 import {
   InvalidRecipientError,
   isGroupJid,
@@ -15,7 +22,7 @@ import {
   JidResolver,
   RecipientNotOnWhatsAppError,
 } from '../messages/jid.js';
-import { buildMessageContent, SendPayloadError } from '../messages/send.js';
+import { buildMessageContent, mediaSourceOf, SendPayloadError, withMediaBuffer } from '../messages/send.js';
 import {
   INSTANCE_STATE_KEYS,
   type BrokerService,
@@ -47,10 +54,25 @@ export type SessionManagerOptions = {
   resolveVersion?: () => Promise<WAVersion>;
   renderQr?: (qr: string) => Promise<string>;
   downloader?: Downloader;
+  /** Download de `media.url` no send-media (padrão: com a política de BROKER_MEDIA_ALLOWED_HOSTS/NODE_ENV). */
+  fetchMedia?: OutboundMediaFetcher;
   now?: () => number;
 };
 
 const ACK_CHUNK_SIZE = 50;
+/** Journal das Idempotency-Key de envio (ver IdempotencyStore). */
+export const IDEMPOTENCY_JOURNAL_FILE = 'idempotency.jsonl';
+
+const isSendResult = (value: unknown): value is SendResult => {
+  const record = value as Partial<SendResult> | null;
+  return Boolean(
+    record &&
+      typeof record.id === 'string' &&
+      typeof record.messageId === 'string' &&
+      record.status === 'SENT' &&
+      typeof record.timestamp === 'string',
+  );
+};
 
 export const renderQrDataUrl = (qr: string): Promise<string> =>
   QRCode.toDataURL(qr, { errorCorrectionLevel: 'M', margin: 1, width: 320 });
@@ -60,6 +82,7 @@ export class SessionManager implements BrokerService {
   private readonly registry: InstanceRegistry;
   private readonly jidResolvers = new Map<string, JidResolver>();
   private readonly idempotency: IdempotencyStore<SendResult>;
+  private readonly fetchMedia: OutboundMediaFetcher;
   private readonly baileysLogger: Logger;
   private readonly resolveVersion: () => Promise<WAVersion>;
   /** Último WHATSAPP_INSTANCE_STATE enfileirado por instância (sem o timestamp), para deduplicar. */
@@ -71,7 +94,15 @@ export class SessionManager implements BrokerService {
 
   constructor(private readonly options: SessionManagerOptions) {
     this.registry = options.registry ?? new InstanceRegistry(options.config.dataDir);
-    this.idempotency = new IdempotencyStore<SendResult>(options.now ? { now: options.now } : {});
+    this.idempotency = new IdempotencyStore<SendResult>({
+      ...(options.now ? { now: options.now } : {}),
+      journal: {
+        file: path.join(options.config.dataDir, IDEMPOTENCY_JOURNAL_FILE),
+        logger: options.logger.child({ module: 'idempotency' }),
+        isValue: isSendResult,
+      },
+    });
+    this.fetchMedia = options.fetchMedia ?? createOutboundMediaFetcher(options.config.media);
     this.baileysLogger = options.logger.child({ module: 'baileys' }, { level: options.config.baileysLogLevel });
     this.resolveVersion =
       options.resolveVersion ??
@@ -84,6 +115,8 @@ export class SessionManager implements BrokerService {
 
   /** Carrega o registro e reconecta as instâncias que já têm aparelho pareado. */
   async init(): Promise<void> {
+    // Antes de aceitar qualquer envio: chaves de antes do restart (inclusive as "em andamento") valem já.
+    await this.idempotency.load();
     const metas = await this.registry.load((dir, error) =>
       this.logger.error({ dir, error }, 'meta.json inválido; instância ignorada'),
     );
@@ -321,35 +354,69 @@ export class SessionManager implements BrokerService {
     const session = this.requireSession(id);
     const key = options.idempotencyKey ? `${id}\u0000${options.idempotencyKey}` : null;
 
-    const { value, replayed } = await this.idempotency.run(key, async () => {
-      let content;
-      try {
-        content = buildMessageContent(body, options.kind);
-      } catch (error) {
-        if (error instanceof SendPayloadError) throw new BrokerError(400, error.code, error.message);
-        throw error;
-      }
-
-      const sock = session.connectedSocket();
-      if (!sock) throw sessionNotConnected(id);
-
-      const to = typeof body.to === 'string' ? body.to : '';
-      let jid: string;
-      try {
-        jid = await this.resolverFor(id).resolve(to, (...numbers) => sock.onWhatsApp(...numbers));
-      } catch (error) {
-        if (error instanceof RecipientNotOnWhatsAppError || error instanceof InvalidRecipientError) {
-          throw new BrokerError(422, 'INVALID_TO', error.message);
+    try {
+      const { value, replayed } = await this.idempotency.run(key, async (context) => {
+        let content;
+        try {
+          content = buildMessageContent(body, options.kind);
+        } catch (error) {
+          if (error instanceof SendPayloadError) throw new BrokerError(400, error.code, error.message);
+          throw error;
         }
-        throw new BrokerError(502, 'RECIPIENT_LOOKUP_FAILED', 'Falha ao consultar o número no WhatsApp');
+
+        const sock = session.connectedSocket();
+        if (!sock) throw sessionNotConnected(id);
+
+        const to = typeof body.to === 'string' ? body.to : '';
+        let jid: string;
+        try {
+          jid = await this.resolverFor(id).resolve(to, (...numbers) => sock.onWhatsApp(...numbers));
+        } catch (error) {
+          if (error instanceof RecipientNotOnWhatsAppError || error instanceof InvalidRecipientError) {
+            throw new BrokerError(422, 'INVALID_TO', error.message);
+          }
+          throw new BrokerError(502, 'RECIPIENT_LOOKUP_FAILED', 'Falha ao consultar o número no WhatsApp');
+        }
+
+        const media = mediaSourceOf(content);
+        if (media) content = withMediaBuffer(content, media.field, await this.downloadForSend(id, media.url));
+
+        // Daqui em diante o envio pode sair: a chave vai para o journal como "em andamento" antes do sendMessage.
+        await context.beginSend();
+        const sent = await session.sendMessage(jid, content);
+        const messageId = sent.key.id!;
+        return { id: messageId, messageId, status: 'SENT', timestamp: new Date(this.options.now?.() ?? Date.now()).toISOString() };
+      });
+      return { result: value, replayed };
+    } catch (error) {
+      if (error instanceof IdempotencyInDoubtError) {
+        this.logger.warn({ instanceId: id, idempotencyKey: options.idempotencyKey }, 'retry de envio com resultado desconhecido: não reenviado');
+        // 5xx de propósito: a API trata >= 500 como "resultado incerto" (mantém PENDING, não marca falha nem reenvia).
+        throw new BrokerError(502, 'SEND_OUTCOME_UNKNOWN', error.message);
       }
+      throw error;
+    }
+  }
 
-      const sent = await session.sendMessage(jid, content);
-      const messageId = sent.key.id!;
-      return { id: messageId, messageId, status: 'SENT', timestamp: new Date(this.options.now?.() ?? Date.now()).toISOString() };
-    });
-
-    return { result: value, replayed };
+  /**
+   * Baixa `media.url` antes do envio (SSRF: ver src/media/outbound.ts). Nada foi enviado se isto falhar, por isso as
+   * falhas são 4xx: `400 MEDIA_URL_NOT_ALLOWED` (política), `413 MEDIA_TOO_LARGE` e `424 MEDIA_FETCH_FAILED`.
+   */
+  private async downloadForSend(id: string, url: URL): Promise<Buffer> {
+    try {
+      return (await this.fetchMedia(url)).buffer;
+    } catch (error) {
+      if (error instanceof MediaUrlNotAllowedError) {
+        this.logger.warn({ instanceId: id, host: url.hostname, reason: error.reason }, 'media.url recusada');
+        // `reason` no topo (contrato do broker) e em `details.reason` (mesmo formato do erro da API).
+        throw new BrokerError(400, 'MEDIA_URL_NOT_ALLOWED', error.message, { reason: error.reason, details: { reason: error.reason } });
+      }
+      if (error instanceof MediaTooLargeError) throw new BrokerError(413, 'MEDIA_TOO_LARGE', error.message);
+      const reason = error instanceof MediaTimeoutError ? 'TIMEOUT' : error instanceof MediaFetchError ? error.reason : 'NETWORK_ERROR';
+      // Só o host no log: a URL é assinada (o token daria acesso ao arquivo).
+      this.logger.warn({ instanceId: id, host: url.hostname, reason, error }, 'falha ao baixar media.url para envio');
+      throw new BrokerError(424, 'MEDIA_FETCH_FAILED', 'Não foi possível baixar a mídia de media.url', { reason, details: { reason } });
+    }
   }
 
   private resolverFor(id: string): JidResolver {
@@ -389,6 +456,7 @@ export class SessionManager implements BrokerService {
       }),
     );
     await Promise.all(this.metaWrites.values());
+    await this.idempotency.close();
   }
 
   // -------------------------------------------------------------------------------------------

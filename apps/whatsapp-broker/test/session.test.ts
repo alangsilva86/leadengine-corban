@@ -439,6 +439,68 @@ describe('WhatsAppSession', () => {
     expect(hooks.onMessagesUpdate).toHaveBeenCalledTimes(1);
   });
 
+  it('rajada de creds.update vira no máximo um save gravando e um na fila (sempre com o estado mais novo)', async () => {
+    const { session, sockets, loadAuthState } = makeSession();
+    await session.start();
+    const auth = (await loadAuthState.mock.results[0]!.value) as FakeAuth;
+    let release: () => void = () => undefined;
+    const snapshots: unknown[] = [];
+    auth.saveCreds.mockImplementation(async () => {
+      snapshots.push(auth.state.creds.nextPreKeyId);
+      await new Promise<void>((resolve) => {
+        release = resolve;
+      });
+    });
+
+    // Antes: 50 updates = 50 gravações do creds.json (cada uma com fsync).
+    for (let index = 1; index <= 50; index += 1) {
+      auth.state.creds.nextPreKeyId = index; // o Baileys faz Object.assign(creds, update) antes dos nossos listeners
+      sockets[0]!.ev.emit('creds.update', { nextPreKeyId: index });
+    }
+    await tick();
+    expect(auth.saveCreds).toHaveBeenCalledTimes(1);
+    expect(snapshots).toEqual([50]);
+
+    // Update durante a gravação: um (só um) save novo na fila, que grava o valor mais recente.
+    for (let index = 51; index <= 60; index += 1) {
+      auth.state.creds.nextPreKeyId = index;
+      sockets[0]!.ev.emit('creds.update', { nextPreKeyId: index });
+    }
+    release();
+    await tick();
+    expect(auth.saveCreds).toHaveBeenCalledTimes(2);
+    expect(snapshots).toEqual([50, 60]);
+    release();
+    await tick();
+    expect(auth.saveCreds).toHaveBeenCalledTimes(2);
+  });
+
+  it('cache de chaves Signal é do estado de autenticação: sobrevive à reconexão e some no wipe', async () => {
+    const { session, sockets, loadAuthState } = makeSession({ paired: true });
+    await session.start();
+    const auth = (await loadAuthState.mock.results[0]!.value) as FakeAuth;
+    const storeGet = vi.spyOn(auth.state.keys, 'get');
+    sockets[0]!.open();
+    await tick();
+    await sockets[0]!.config.auth.keys.set({ session: { 'a.0': Buffer.from('s') } });
+
+    // Queda + reconexão: socket novo, mesmo cache (antes: um NodeCache novo por socket, com setInterval nunca limpo).
+    vi.useFakeTimers();
+    sockets[0]!.emitClose(DisconnectReason.connectionClosed);
+    await vi.advanceTimersByTimeAsync(2_000);
+    vi.useRealTimers();
+    await tick();
+    expect(sockets).toHaveLength(2);
+    const cached = await sockets[1]!.config.auth.keys.get('session', ['a.0']);
+    expect(Buffer.from(cached['a.0']!)).toEqual(Buffer.from('s'));
+    expect(storeGet).not.toHaveBeenCalled();
+
+    await session.wipe();
+    await session.start();
+    const fresh = await sockets[2]!.config.auth.keys.get('session', ['a.0']);
+    expect(fresh['a.0']).toBeUndefined();
+  });
+
   it('pedido de passkey no vínculo vira lastError=PASSKEY_REQUIRED e sobrevive ao close', async () => {
     const { session, sockets } = makeSession();
     await session.start();

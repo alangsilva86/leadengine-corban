@@ -46,7 +46,7 @@ curl -s -H "X-API-Key: $BROKER_API_KEY" localhost:4100/instances  # {"instances"
 |---|---|---|---|
 | `BROKER_API_KEY` | sim | — | Esperada em `X-API-Key` (ou `Authorization: Bearer`) em todas as rotas, menos `GET /health`. Comparação em tempo constante. Sem ela o broker não sobe. |
 | `PORT` / `HOST` | não | `4100` / `0.0.0.0` | Endereço HTTP. |
-| `BROKER_DATA_DIR` | não | `./data` (Docker: `/data`) | Registro das instâncias e credenciais do WhatsApp. **Nunca versionar**; em Docker, volume. |
+| `BROKER_DATA_DIR` | não | `./data` (Docker: `/data`) | Registro das instâncias, credenciais do WhatsApp, journal de `Idempotency-Key` e spool de webhooks. **Nunca versionar**; em Docker, volume. |
 | `BROKER_WEBHOOK_URL` | não | — | Webhook usado quando a instância não tem `webhookUrl` (a API envia um no create). |
 | `BROKER_WEBHOOK_API_KEY` | não | `BROKER_API_KEY` | Enviada em `x-api-key` nos webhooks. Igual a `WHATSAPP_WEBHOOK_API_KEY` da API. |
 | `BROKER_WEBHOOK_HMAC_SECRET` | em produção | — | Assina cada webhook. Igual a `WHATSAPP_WEBHOOK_HMAC_SECRET`. Com `NODE_ENV=production` (padrão da imagem Docker) o broker **não sobe** sem ela — a API rejeitaria todo webhook sem assinatura (401). Fora de produção sobe com aviso. |
@@ -55,12 +55,14 @@ curl -s -H "X-API-Key: $BROKER_API_KEY" localhost:4100/instances  # {"instances"
 | `BROKER_BROWSER_NAME` | não | `LeadEngine` | Nome exibido no celular em "Aparelhos conectados". |
 | `BROKER_LOG_LEVEL` | não | `info` | Nível do log (pino, JSON). |
 | `BROKER_BAILEYS_LOG_LEVEL` | não | `warn` | Nível do log interno do Baileys. |
+| `BROKER_MEDIA_ALLOWED_HOSTS` | não | — (qualquer host público) | Hosts de onde o `send-media` aceita baixar `media.url`, separados por vírgula: `host`, `host:porta`, URL completa ou `*.dominio` (só subdomínios). Mesmo formato de `WHATSAPP_MEDIA_ALLOWED_HOSTS` da API — normalmente o host do storage (`S3_ENDPOINT`), ex.: `*.supabase.co`. Entrada inválida impede o boot. Ver "Mídia de envio (SSRF)". |
 | `BROKER_WA_VERSION` | não | — | Fixa a versão do WhatsApp Web (`2.3000.x`). Sem ela: `web.whatsapp.com/sw.js` → master do Baileys → versão embutida (o log diz qual fonte foi usada). Útil quando aparece "Connection Failure" no login. |
 
 ## API HTTP (contrato com `apps/api`)
 
 Toda resposta de sucesso é JSON (ou binário no download de mídia). Erros: `{"error":{"code","message","requestId"}}`
-com status HTTP significativo. Ids de instância vêm da API (podem ter espaço, acento, `/`, `@`) e vão
+com status HTTP significativo; alguns códigos trazem também `reason` (repetido em `details.reason`, o formato de erro da
+API). Ids de instância vêm da API (podem ter espaço, acento, `/`, `@`) e vão
 codificados na URL; o broker devolve o id exatamente como recebeu.
 
 Instância (objeto **plano** — a API trata qualquer objeto aninhado com `id`/`status`/`metadata` como outra
@@ -101,8 +103,8 @@ conectado. Cada consulta tem timeout de 15 s e falhas só vão para o log — nu
 | `POST /instances/:id/logout` | Conectado: desloga no WhatsApp e apaga as credenciais → `200 {"ok":true}`. Não conectado: encerra o que estiver rodando, apaga credenciais e responde `409 SESSION_NOT_CONNECTED` (a API trata como "já desconectado"). O registro continua; o próximo QR inicia do zero. |
 | `POST /instances/:id/session/wipe` | Fecha o socket e apaga as credenciais. `200 {"ok":true}`. |
 | `DELETE /instances/:id` | Logout (se conectado), apaga credenciais e o registro. `200 {"ok":true}`. |
-| `POST /instances/:id/send-text` | `{to:"+55…", type:text\|template\|location\|contact, text/message, location, contact/contacts}`. Resolve o JID com `onWhatsApp` (testa o número com e sem o 9º dígito em celulares brasileiros; cache de 24 h). `200 {"id","messageId","status":"SENT","timestamp"}` — `id` é o id do WhatsApp; **nunca** ecoa `externalId`. `Idempotency-Key` repetida em 24 h devolve a mesma resposta sem reenviar (header `Idempotent-Replayed: true`). Erros: `409 SESSION_NOT_CONNECTED`, `422 INVALID_TO`, `400 INVALID_PAYLOAD`, `502 RECIPIENT_LOOKUP_FAILED` e `502 SEND_FAILED` (o Baileys recusou o envio; falha não fica na idempotência). O broker não bloqueia envios por restrição: só expõe os sinais, e quem decide é a API. |
-| `POST /instances/:id/send-media` | Igual, com `type` image/video/audio/document e `media:{url,mimetype,fileName}` + `caption`. Áudio ogg/opus vai como mensagem de voz (sem legenda). |
+| `POST /instances/:id/send-text` | `{to:"+55…", type:text\|template\|location\|contact, text/message, location, contact/contacts}`. Resolve o JID com `onWhatsApp` (testa o número com e sem o 9º dígito em celulares brasileiros; cache de 24 h). `200 {"id","messageId","status":"SENT","timestamp"}` — `id` é o id do WhatsApp; **nunca** ecoa `externalId`. `Idempotency-Key` repetida em 24 h devolve a mesma resposta sem reenviar (header `Idempotent-Replayed: true`), **inclusive depois de um restart** (ver "Idempotência persistente"). Erros: `409 SESSION_NOT_CONNECTED`, `422 INVALID_TO`, `400 INVALID_PAYLOAD`, `502 RECIPIENT_LOOKUP_FAILED`, `502 SEND_FAILED` (o Baileys recusou o envio; falha não fica na idempotência) e `502 SEND_OUTCOME_UNKNOWN` (a chave pertence a um envio que estava no ar quando o broker morreu: o resultado é desconhecido e o broker **não** reenvia). O broker não bloqueia envios por restrição: só expõe os sinais, e quem decide é a API. |
+| `POST /instances/:id/send-media` | Igual, com `type` image/video/audio/document e `media:{url,mimetype,fileName}` + `caption`. Áudio ogg/opus vai como mensagem de voz (sem legenda). O broker baixa `media.url` ele mesmo (com a proteção da seção "Mídia de envio (SSRF)") e entrega o arquivo ao Baileys. Erros extras, todos antes de qualquer envio: `400 MEDIA_URL_NOT_ALLOWED` com `reason` (`PROTOCOL_NOT_ALLOWED`, `CREDENTIALS_NOT_ALLOWED`, `HOST_NOT_ALLOWED`, `PRIVATE_ADDRESS`), `413 MEDIA_TOO_LARGE` (> 100 MB) e `424 MEDIA_FETCH_FAILED` com `reason` (`DNS_LOOKUP_FAILED`, `NETWORK_ERROR`, `HTTP_STATUS`, `TOO_MANY_REDIRECTS`, `EMPTY_BODY`, `TIMEOUT` — 60 s). São 4xx de propósito: a API trata 5xx de envio como "resultado incerto", e aqui é certo que nada saiu. |
 | `POST /instances/:id/media/download` | `{directPath, mediaKey (base64), mediaType: IMAGE\|VIDEO\|AUDIO\|DOCUMENT\|STICKER}` → binário com `Content-Type` detectado e `Content-Length`. `directPath` é um caminho do CDN (ganha `/` inicial se faltar) ou uma URL `https://*.whatsapp.net` — qualquer outro destino é `400 INVALID_MEDIA_REQUEST` (sem isso o broker buscaria URLs arbitrárias: SSRF). Limite de 100 MB (`413 MEDIA_TOO_LARGE`) e 60 s (`504 MEDIA_DOWNLOAD_TIMEOUT`); demais falhas `502 MEDIA_DOWNLOAD_FAILED`. Não precisa de sessão conectada. |
 | `POST /instances/:id/pair` `{phoneNumber}` | Pareamento por código (a API ainda não usa): `200 {"pairingCode":"ABCD1234"}`. |
 
@@ -171,13 +173,72 @@ calculado sobre os bytes exatos enviados (mesmo algoritmo de `webhook-controller
   sockets **sem deslogar**, tenta entregar os webhooks por até 4 s e grava o restante no spool. Saída forçada aos
   9 s (cabe no `stop_grace_period` padrão de 10 s do Docker).
 
+## Idempotência persistente
+
+`Idempotency-Key` (a API manda o id interno da mensagem) é por instância, vale 24 h e fica em
+`BROKER_DATA_DIR/idempotency.jsonl` — um journal append-only, uma linha JSON por mudança:
+
+1. validação, sessão conectada, consulta do número e download da mídia acontecem **sem** gravar nada (se falharem,
+   nada saiu e a API pode repetir com a mesma chave);
+2. imediatamente antes do `sendMessage`, a linha `"p"` (em andamento) é gravada e o broker **espera a escrita
+   terminar** antes de enviar;
+3. depois, `"d"` com a resposta (repetições devolvem a mesma resposta) ou `"x"` se o Baileys recusou (chave liberada:
+   mesma regra de antes — falha não fica na idempotência).
+
+Sem `fsync` por envio: o `write()` concluído já está no kernel, que sobrevive à morte do processo (OOM, SIGKILL,
+crash) — o caso que importa aqui. Só uma queda da máquina inteira pode perder as últimas linhas, e um `fsync` em todo
+envio custaria milissegundos por mensagem em volume de rede (Railway) para cobrir apenas esse caso. Custo por envio
+com chave: duas escritas pequenas no fim do arquivo.
+
+No boot o journal é recarregado (vale a última linha de cada chave), chaves expiradas são descartadas, no máximo
+50 000 chaves ficam (as mais antigas saem) e o arquivo é reescrito compactado (temporário + `fsync` + `rename`). A
+compactação também roda sozinha quando as linhas acrescentadas passam de max(1000, 2 × chaves vivas), e o `DELETE`
+da instância tira as chaves dela do disco. Linha ilegível (ex.: a última, cortada por um SIGKILL no meio da escrita —
+o envio dela não chegou a sair) é ignorada; o arquivo original vai para `idempotency.jsonl.corrupt-<timestamp>` e o
+boot segue. Arquivo ilegível ou maior que 128 MB: log de erro, quarentena e idempotência recomeça vazia — nunca
+derruba o boot. Falha de disco ao gravar vai para o log e o envio continua (a idempotência segue valendo em memória).
+
+**Chave "em andamento" encontrada no boot** (o processo morreu entre o `"p"` e o resultado): o envio pode ou não ter
+chegado ao WhatsApp, e o broker não tem como saber. Reenviar arriscaria mensagem duplicada para o contato (pior para
+o número do que uma mensagem a menos); responder "enviado" sem o id do WhatsApp seria mentir. Então todo retry com
+essa chave recebe `502 SEND_OUTCOME_UNKNOWN`, sem reenviar, até a chave expirar (24 h desde o início do envio) — o
+log de boot diz quantas chaves estão nesse estado. 5xx de propósito: a API trata 5xx de envio como resultado incerto
+(mensagem fica `PENDING` aguardando conciliação, não vira falha nem é reenviada). Se a mensagem saiu, os acks dela
+chegam pelo webhook com o id do WhatsApp; decidir reenviar com uma chave nova é com o operador.
+
+## Mídia de envio (SSRF)
+
+Antes o Baileys baixava `media.url` de dentro da rede do broker para qualquer destino. Agora o broker baixa a URL
+ele mesmo (`src/media/outbound.ts`) e entrega um Buffer ao Baileys — que nunca recebe uma URL para buscar. A API
+valida a URL do lado dela; isto é defesa em profundidade:
+
+- `https:` sempre; `http:` só com `NODE_ENV` diferente de `production`. Sem usuário/senha na URL.
+- Com `BROKER_MEDIA_ALLOWED_HOSTS`, só os hosts listados.
+- **Todos** os endereços que o DNS devolve precisam ser públicos: nada de privado (`10/8`, `172.16/12`, `192.168/16`),
+  loopback, link-local (inclui `169.254.169.254`, metadata da nuvem), CGNAT (`100.64/10`), `0/8`, multicast,
+  reservados, documentação, IPv6 ULA (`fc00::/7`, inclui `fd00:ec2::254`), link-local, site-local, multicast, Teredo,
+  nem IPv4 embutido em IPv6 (`::ffff:…`, NAT64 `64:ff9b::/96`, 6to4 `2002::/16`) apontando para essas faixas. IP
+  literal na URL passa pela mesma regra.
+- **DNS rebinding**: o host é resolvido uma vez por salto e a conexão usa exatamente os endereços validados (`lookup`
+  fixado, sem pool de conexões); um DNS que muda a resposta entre a validação e o `connect` não tem efeito.
+- Redirecionamentos: até 3, cada salto validado de novo (inclusive o DNS).
+- Limite de 100 MB (`Content-Length` declarado ou contado no corpo) e 60 s no total (DNS incluído).
+- Exceção, igual à da API: fora de produção, um host listado em `BROKER_MEDIA_ALLOWED_HOSTS` **sem curinga** pode
+  resolver para IP interno (MinIO/Supabase local, ex.: `BROKER_MEDIA_ALLOWED_HOSTS=minio:9000`). Em produção, nunca.
+
+O arquivo inteiro fica em memória durante o envio (como o Baileys já fazia ao baixar a URL).
+
 ## Persistência e limites conhecidos (piloto)
 
 - **Armazenamento**: `BROKER_DATA_DIR/instances/<base64url do id>/meta.json` + `auth/` (credenciais no mesmo layout do
   `useMultiFileAuthState`, mas com escrita atômica: arquivo temporário + `rename`, e `fsync` do `creds.json`).
+  Rajadas de `creds.update` (pre-keys, sync de app state) viram no máximo uma gravação do `creds.json` em curso e uma
+  na fila, sempre com o estado mais novo. O cache das chaves Signal é um por credencial e sobrevive às reconexões
+  (o padrão do Baileys criava um por socket, com um `setInterval` nunca limpo que prendia o cache na memória).
   O `meta.json` guarda também `firstConnectedAt` (+ `firstConnectedCredsId`) e `accountState` (último estado conhecido
   de restrição, cota e bloqueio de login), para o restart não "esquecer" nada nem mandar à API um estado zerado.
   `BROKER_DATA_DIR/webhook-spool.json` guarda os webhooks não entregues no encerramento (some ao ser reenfileirado).
+  `BROKER_DATA_DIR/idempotency.jsonl` guarda as `Idempotency-Key` de envio (ver "Idempotência persistente").
   Arquivo ilegível é movido para `*.corrupt-<timestamp>` em vez de ser descartado em silêncio.
 - **Uma réplica só**, com o diretório em volume persistente. Duas réplicas com as mesmas credenciais se derrubam
   (`440 connectionReplaced`). **Antes de rodar mais de uma réplica ou ir para produção de verdade é preciso um
@@ -189,10 +250,9 @@ calculado sobre os bytes exatos enviados (mesmo algoritmo de `webhook-controller
   Baileys não implementa esse passo (issues #2672 e #2886). O broker detecta o pedido (`lastError: PASSKEY_REQUIRED`
   + log de erro); o vínculo não conclui. Contorno possível (não garantido): remover a passkey da conta no celular e
   gerar um novo QR, ou usar outro número.
-- `Idempotency-Key` e o cache de JIDs ficam em memória (um restart esquece). O encerramento espera os envios em
-  andamento, então o risco de envio duplicado fica para quedas abruptas (OOM/SIGKILL) seguidas de retry da API.
-- `send-media`: o Baileys baixa `media.url` sem limite de tamanho nem restrição de destino; a URL vem da API
-  (autenticada), que é quem precisa garantir que ela aponta para o armazenamento dela.
+- O cache de JIDs fica em memória (um restart esquece; só custa uma consulta `onWhatsApp`).
+- `SEND_FAILED` libera a chave (retry reenvia). Se o Baileys lançar depois de o frame já ter saído (conexão caiu no
+  exato momento), um retry pode duplicar — o mesmo comportamento de antes; só a morte do processo é coberta.
 - WhatsApp Web não oficial: há risco de bloqueio do número por uso fora do padrão (envio em massa, spam).
 
 ## Docker
@@ -220,4 +280,7 @@ WhatsApp. Cobrem autenticação, todas as rotas e códigos de erro, o formato pl
 algoritmo de varredura da API), idempotência, serialização do webhook, assinatura HMAC verificada por uma réplica
 da validação da API, mapeamento de acks (inclusive o 463), retry/backoff, a máquina de estados das quedas
 (inclusive 402/403/406), os sinais da conta com relógio falso (poll de 30 min e limpeza dos timers),
-`WHATSAPP_INSTANCE_STATE` deduplicado, a persistência de `firstConnectedAt` e o 9º dígito.
+`WHATSAPP_INSTANCE_STATE` deduplicado, a persistência de `firstConnectedAt`, o 9º dígito, o journal de idempotência
+(restart, chave em dúvida, arquivo corrompido, compactação), a proteção de `media.url` (faixas de IP, allowlist,
+redirecionamento, DNS rebinding, tamanho e timeout contra um servidor HTTP local) e a gravação de credenciais em
+rajada.

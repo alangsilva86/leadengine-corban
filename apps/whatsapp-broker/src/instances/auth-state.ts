@@ -8,6 +8,7 @@ import {
   proto,
   type AuthenticationCreds,
   type AuthenticationState,
+  type CacheStore,
   type SignalDataSet,
   type SignalDataTypeMap,
 } from 'baileys';
@@ -137,6 +138,72 @@ export const useAtomicFileAuthState = async (folder: string, logger?: Logger): P
     saveCreds: () => writeData(creds, 'creds.json', true),
   };
 };
+
+/** TTL do cache de chaves, igual ao padrão do Baileys (DEFAULT_CACHE_TTLS.SIGNAL_STORE). */
+const SIGNAL_KEY_CACHE_TTL_MS = 5 * 60_000;
+const SIGNAL_KEY_CACHE_MAX_ENTRIES = 20_000;
+
+/**
+ * Cache das chaves Signal para `makeCacheableSignalKeyStore`, um por estado de autenticação (reaproveitado nas
+ * reconexões). Sem ele o Baileys cria um NodeCache por socket com um `setInterval` que nunca é limpo: cada
+ * reconexão deixava um cache (e as chaves nele, até expirarem) preso na memória para sempre. Este expira na
+ * leitura e numa varredura a cada N escritas — sem timer.
+ */
+export class SignalKeyCache implements CacheStore {
+  private readonly entries = new Map<string, { value: unknown; expiresAt: number }>();
+  private writesSinceSweep = 0;
+
+  constructor(
+    private readonly options: { ttlMs?: number; maxEntries?: number; now?: () => number } = {},
+  ) {}
+
+  private now(): number {
+    return this.options.now?.() ?? Date.now();
+  }
+
+  get size(): number {
+    return this.entries.size;
+  }
+
+  get<T>(key: string): T | undefined {
+    const entry = this.entries.get(key);
+    if (!entry) return undefined;
+    if (entry.expiresAt <= this.now()) {
+      this.entries.delete(key);
+      return undefined;
+    }
+    return entry.value as T;
+  }
+
+  set<T>(key: string, value: T): void {
+    this.entries.delete(key);
+    this.entries.set(key, { value, expiresAt: this.now() + (this.options.ttlMs ?? SIGNAL_KEY_CACHE_TTL_MS) });
+    this.writesSinceSweep += 1;
+    const maxEntries = this.options.maxEntries ?? SIGNAL_KEY_CACHE_MAX_ENTRIES;
+    if (this.writesSinceSweep >= 1_000 || this.entries.size > maxEntries) this.sweep(maxEntries);
+  }
+
+  del(key: string): void {
+    this.entries.delete(key);
+  }
+
+  flushAll(): void {
+    this.entries.clear();
+  }
+
+  private sweep(maxEntries: number): void {
+    this.writesSinceSweep = 0;
+    const now = this.now();
+    for (const [key, entry] of this.entries) {
+      if (entry.expiresAt <= now) this.entries.delete(key);
+    }
+    // Ainda acima do teto: descarta as mais antigas (o Map mantém a ordem de escrita).
+    for (const key of this.entries.keys()) {
+      if (this.entries.size <= maxEntries) break;
+      this.entries.delete(key);
+    }
+  }
+}
 
 /** Credenciais de um aparelho já pareado (QR lido ou código de pareamento concluído). */
 export const isPaired = (creds: Partial<AuthenticationCreds> | null | undefined): boolean =>

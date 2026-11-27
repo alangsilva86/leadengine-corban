@@ -1,6 +1,8 @@
 import path from 'node:path';
 import { z } from 'zod';
 
+import { parseMediaHostRule } from './media/outbound.js';
+
 const LOG_LEVELS = ['fatal', 'error', 'warn', 'info', 'debug', 'trace', 'silent'] as const;
 
 const optionalString = z
@@ -44,6 +46,21 @@ const httpUrl = optionalString.refine(
   { message: 'precisa ser uma URL http(s) absoluta' },
 );
 
+/** BROKER_MEDIA_ALLOWED_HOSTS: mesmo formato de WHATSAPP_MEDIA_ALLOWED_HOSTS na API (`host`, `host:porta`, URL, `*.dominio`). */
+const hostList = optionalString.transform((value, ctx) => {
+  if (value === undefined) return null;
+  const hosts = value
+    .split(',')
+    .map((entry) => entry.trim().toLowerCase())
+    .filter(Boolean);
+  const invalid = hosts.filter((host) => parseMediaHostRule(host) === null);
+  if (invalid.length > 0) {
+    ctx.addIssue({ code: 'custom', message: `hosts inválidos: ${invalid.join(', ')} (use "cdn.exemplo.com" ou "*.exemplo.com")` });
+    return z.NEVER;
+  }
+  return hosts.length > 0 ? hosts : null;
+});
+
 const EnvSchema = z.object({
   NODE_ENV: optionalString,
   PORT: z.coerce.number().int().min(1).max(65_535).default(4100),
@@ -60,6 +77,7 @@ const EnvSchema = z.object({
   BROKER_BROWSER_NAME: optionalString,
   BROKER_LOG_LEVEL: logLevel('info'),
   BROKER_BAILEYS_LOG_LEVEL: logLevel('warn'),
+  BROKER_MEDIA_ALLOWED_HOSTS: hostList,
   BROKER_WA_VERSION: optionalString.refine((value) => value === undefined || /^\d+\.\d+\.\d+$/.test(value), {
     message: 'formato esperado: 2.3000.1234567890',
   }),
@@ -85,6 +103,13 @@ export type BrokerConfig = {
   baileysLogLevel: (typeof LOG_LEVELS)[number];
   /** Versão do WhatsApp Web fixada via BROKER_WA_VERSION (senão é descoberta no boot). */
   waVersion: [number, number, number] | null;
+  /** Download de `media.url` no send-media (ver src/media/outbound.ts). */
+  media: {
+    /** `http:` só fora de produção. */
+    allowHttp: boolean;
+    /** BROKER_MEDIA_ALLOWED_HOSTS (minúsculos); `null` = qualquer host público. Fora de produção, host listado sem curinga pode ser interno. */
+    allowedHosts: string[] | null;
+  };
 };
 
 export class ConfigError extends Error {
@@ -132,5 +157,9 @@ export const loadConfig = (env: NodeJS.ProcessEnv = process.env, cwd: string = p
     waVersion: values.BROKER_WA_VERSION
       ? (values.BROKER_WA_VERSION.split('.').map(Number) as [number, number, number])
       : null,
+    media: {
+      allowHttp: nodeEnv !== 'production',
+      allowedHosts: values.BROKER_MEDIA_ALLOWED_HOSTS,
+    },
   };
 };

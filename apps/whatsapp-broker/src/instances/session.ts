@@ -37,7 +37,7 @@ import {
   type FailureDetails,
   type HardStop,
 } from './account-signals.js';
-import { credsFingerprint, isPaired, type FileAuthState } from './auth-state.js';
+import { credsFingerprint, isPaired, SignalKeyCache, type FileAuthState } from './auth-state.js';
 import type { InstanceMeta } from './registry.js';
 
 export type SessionStatus = 'connected' | 'connecting' | 'disconnected' | 'qr_required';
@@ -254,6 +254,10 @@ export class WhatsAppSession {
   private reconnectAttempts = 0;
   private qrCount = 0;
   private pendingCredsSave: Promise<void> = Promise.resolve();
+  /** Há um save de creds na fila que ainda não começou (para este estado de autenticação): novos pedidos pegam carona. */
+  private credsSaveQueuedFor: FileAuthState | null = null;
+  /** Cache das chaves Signal, ligado ao estado de autenticação atual (sobrevive a reconexões; some no reset). */
+  private keyCache: { auth: FileAuthState; cache: SignalKeyCache } | null = null;
   private eventChain: Promise<void> = Promise.resolve();
   private readonly recentMessages = new Map<string, proto.IMessage>();
   private readonly log: Logger;
@@ -511,9 +515,15 @@ export class WhatsAppSession {
         },
       };
 
+      if (this.keyCache?.auth !== auth) {
+        this.keyCache = { auth, cache: new SignalKeyCache(this.deps.now ? { now: this.deps.now } : {}) };
+      }
       const sock = this.deps.createSocket({
         version,
-        auth: { creds: auth.state.creds, keys: makeCacheableSignalKeyStore(guardedKeys, this.deps.baileysLogger) },
+        auth: {
+          creds: auth.state.creds,
+          keys: makeCacheableSignalKeyStore(guardedKeys, this.deps.baileysLogger, this.keyCache.cache),
+        },
         browser: this.deps.browser,
         logger: this.deps.baileysLogger,
         markOnlineOnConnect: false,
@@ -539,10 +549,17 @@ export class WhatsAppSession {
   private bind(sock: BrokerSocket, generation: number, auth: FileAuthState): void {
     const isCurrent = () => generation === this.generation && this.sock === sock;
 
+    // O Baileys emite creds.update em rajadas (pre-keys, sync de app state, pushName…) e cada save grava o
+    // creds.json inteiro com fsync. O save lê o objeto `creds` (mutado pelo Baileys) na hora em que roda: com um
+    // save já na fila, os próximos updates pegam carona nele — no máximo um gravando e um esperando.
     sock.ev.on('creds.update', () => {
-      if (this.auth !== auth) return;
+      if (this.auth !== auth || this.credsSaveQueuedFor === auth) return;
+      this.credsSaveQueuedFor = auth;
       this.pendingCredsSave = this.pendingCredsSave
-        .then(() => (this.auth === auth ? auth.saveCreds() : undefined))
+        .then(() => {
+          if (this.credsSaveQueuedFor === auth) this.credsSaveQueuedFor = null;
+          return this.auth === auth ? auth.saveCreds() : undefined;
+        })
         .catch((error: unknown) => this.log.error({ error }, 'falha ao salvar credenciais'));
     });
 
@@ -807,6 +824,8 @@ export class WhatsAppSession {
   private async resetAuth(): Promise<void> {
     // Sem `this.auth`, saves e escritas de chave atrasadas do socket antigo são descartados (ver bind/openSocket).
     this.auth = null;
+    this.keyCache?.cache.flushAll();
+    this.keyCache = null;
     await this.pendingCredsSave.catch(() => undefined);
     this.state.phoneNumber = null;
     this.state.jid = null;

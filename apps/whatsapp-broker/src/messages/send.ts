@@ -257,3 +257,20 @@ export const buildMessageContent = (body: UnknownRecord, fallbackType: 'text' | 
       throw new SendPayloadError('UNSUPPORTED_MESSAGE_TYPE', `Tipo de mensagem não suportado: ${type}`);
   }
 };
+
+/**
+ * Mídia que precisa ser baixada antes do envio: o campo (`image`, `video`, `audio`, `document`) e a URL pedida.
+ * O broker baixa a URL ele mesmo (src/media/outbound.ts, com a proteção contra SSRF) e troca a fonte pelo Buffer
+ * com `withMediaBuffer` — o Baileys nunca recebe uma URL para buscar.
+ */
+export const mediaSourceOf = (content: AnyMessageContent): { field: MediaKind; url: URL } | null => {
+  const record = content as UnknownRecord;
+  for (const field of MEDIA_TYPES) {
+    const url = readString(asRecord(record[field])?.url);
+    if (url) return { field, url: new URL(url) };
+  }
+  return null;
+};
+
+export const withMediaBuffer = (content: AnyMessageContent, field: MediaKind, buffer: Buffer): AnyMessageContent =>
+  ({ ...content, [field]: buffer }) as AnyMessageContent;

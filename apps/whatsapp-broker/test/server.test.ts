@@ -3,7 +3,12 @@ import { PassThrough } from 'node:stream';
 import request from 'supertest';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { readFile } from 'node:fs/promises';
+import path from 'node:path';
+
 import type { Downloader } from '../src/media/download.js';
+import { MediaFetchError, type OutboundMediaFetcher } from '../src/media/outbound.js';
+import { IDEMPOTENCY_JOURNAL_FILE } from '../src/instances/manager.js';
 import { createApp } from '../src/server.js';
 import { API_KEY, makeManager, silentLogger, tick, type ManagerHarness } from './helpers.js';
 
@@ -75,6 +80,7 @@ describe('HTTP do broker (E1–E12) com sessões falsas', () => {
   let harness: ManagerHarness;
   let app: ReturnType<typeof createApp>;
   const downloader = vi.fn<Downloader>();
+  const fetchMedia = vi.fn<OutboundMediaFetcher>();
 
   const api = () => ({
     get: (url: string) => request(app).get(url).set('X-API-Key', API_KEY).set('Accept', 'application/json'),
@@ -97,7 +103,8 @@ describe('HTTP do broker (E1–E12) com sessões falsas', () => {
 
   beforeEach(async () => {
     downloader.mockReset();
-    harness = await makeManager({ downloader });
+    fetchMedia.mockReset();
+    harness = await makeManager({ downloader, fetchMedia });
     app = createApp({ service: harness.manager, apiKey: API_KEY, logger: silentLogger });
   });
 
@@ -360,9 +367,11 @@ describe('HTTP do broker (E1–E12) com sessões falsas', () => {
       expect(response.body.error.code).toBe('INVALID_TO');
     });
 
-    it('envia mídia pela URL assinada', async () => {
+    it('envia mídia: o broker baixa a URL assinada e entrega o Buffer ao Baileys (nunca a URL)', async () => {
       await connect('s-4');
       const socket = harness.lastSocket();
+      const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1]);
+      fetchMedia.mockResolvedValue({ buffer: jpeg, contentType: 'image/jpeg' });
       await api()
         .post('/instances/s-4/send-media')
         .set('Idempotency-Key', 'm1')
@@ -374,11 +383,111 @@ describe('HTTP do broker (E1–E12) com sessões falsas', () => {
           media: { url: 'https://files.example/a.jpg?sig=1', mimetype: 'image/jpeg' },
         })
         .expect(200);
+      expect(fetchMedia).toHaveBeenCalledWith(new URL('https://files.example/a.jpg?sig=1'));
       expect(socket.sendMessage).toHaveBeenCalledWith('5511988887777@s.whatsapp.net', {
-        image: { url: 'https://files.example/a.jpg?sig=1' },
+        image: jpeg,
         caption: 'Foto',
         mimetype: 'image/jpeg',
       });
+    });
+
+    it('falha ao baixar media.url: 424 MEDIA_FETCH_FAILED com reason, nada enviado nem guardado', async () => {
+      await connect('s-6');
+      const socket = harness.lastSocket();
+      fetchMedia.mockRejectedValueOnce(new MediaFetchError('HTTP_STATUS', 'HTTP 403'));
+      const body = { to: '+5511988887777', type: 'document', media: { url: 'https://files.example/a.pdf' } };
+      const failed = await api().post('/instances/s-6/send-media').set('Idempotency-Key', 'mf').send(body).expect(424);
+      expect(failed.body.error).toMatchObject({ code: 'MEDIA_FETCH_FAILED', reason: 'HTTP_STATUS' });
+      expect(socket.sendMessage).not.toHaveBeenCalled();
+      fetchMedia.mockResolvedValueOnce({ buffer: Buffer.from('%PDF'), contentType: 'application/pdf' });
+      await api().post('/instances/s-6/send-media').set('Idempotency-Key', 'mf').send(body).expect(200);
+      expect(socket.sendMessage).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('E10 media.url: proteção contra SSRF (fetcher real)', () => {
+    const setup = async (media: { allowHttp: boolean; allowedHosts: string[] | null }) => {
+      await harness.cleanup();
+      harness = await makeManager({ config: { media } });
+      app = createApp({ service: harness.manager, apiKey: API_KEY, logger: silentLogger });
+      await connect('ssrf');
+      return harness.lastSocket();
+    };
+    const sendMedia = (url: string) =>
+      api().post('/instances/ssrf/send-media').set('Idempotency-Key', `k-${url}`).send({ to: '+5511988887777', type: 'image', media: { url } });
+
+    it.each([
+      ['http://127.0.0.1:4000/api/uploads/a.jpg', 'PRIVATE_ADDRESS'],
+      ['http://169.254.169.254/latest/meta-data/iam/', 'PRIVATE_ADDRESS'],
+      ['http://[fd00:ec2::254]/latest/', 'PRIVATE_ADDRESS'],
+      ['http://10.0.0.5/a.jpg', 'PRIVATE_ADDRESS'],
+      ['http://localhost/a.jpg', 'PRIVATE_ADDRESS'],
+    ])('%s → 400 MEDIA_URL_NOT_ALLOWED (%s)', async (url, reason) => {
+      const socket = await setup({ allowHttp: true, allowedHosts: null });
+      const response = await sendMedia(url).expect(400);
+      expect(response.body.error).toEqual({
+        code: 'MEDIA_URL_NOT_ALLOWED',
+        message: expect.any(String),
+        reason,
+        details: { reason },
+        requestId: expect.any(String),
+      });
+      expect(socket.sendMessage).not.toHaveBeenCalled();
+    });
+
+    it('http em produção e host fora de BROKER_MEDIA_ALLOWED_HOSTS', async () => {
+      const socket = await setup({ allowHttp: false, allowedHosts: ['*.supabase.co'] });
+      expect((await sendMedia('http://proj.supabase.co/a.jpg').expect(400)).body.error.reason).toBe('PROTOCOL_NOT_ALLOWED');
+      expect((await sendMedia('https://evil.example.net/a.jpg').expect(400)).body.error.reason).toBe('HOST_NOT_ALLOWED');
+      expect(socket.sendMessage).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('Idempotency-Key persistente (journal em BROKER_DATA_DIR)', () => {
+    const body = { to: '+5511988887777', type: 'text', text: 'oi' };
+    const stale: ManagerHarness['manager'][] = [];
+    afterEach(async () => {
+      await Promise.all(stale.splice(0).map((manager) => manager.shutdown()));
+    });
+
+    const restart = async (id: string) => {
+      // Novo processo sobre o mesmo diretório (o anterior não encerrou: simula OOM/SIGKILL).
+      stale.push(harness.manager);
+      harness = await makeManager({ dataDir: harness.dataDir, pairedAuth: true });
+      app = createApp({ service: harness.manager, apiKey: API_KEY, logger: silentLogger });
+      await harness.manager.qrStatus(id); // o fake não grava creds.json: sobe sob demanda
+      await tick();
+      harness.lastSocket().open();
+      await tick();
+      return harness.lastSocket();
+    };
+
+    it('resposta guardada sobrevive ao restart: retry não reenvia', async () => {
+      await connect('p-1');
+      const first = await api().post('/instances/p-1/send-text').set('Idempotency-Key', 'k1').send(body).expect(200);
+      await harness.manager.shutdown();
+      const socket = await restart('p-1');
+      const replay = await api().post('/instances/p-1/send-text').set('Idempotency-Key', 'k1').send(body).expect(200);
+      expect(replay.body).toEqual(first.body);
+      expect(replay.headers['idempotent-replayed']).toBe('true');
+      expect(socket.sendMessage).not.toHaveBeenCalled();
+    });
+
+    it('envio em andamento quando o processo morreu: retry recebe 502 SEND_OUTCOME_UNKNOWN e não reenvia', async () => {
+      await connect('p-2');
+      const old = harness.lastSocket();
+      old.sendMessage.mockImplementationOnce(() => new Promise(() => undefined)); // morre no meio do envio
+      void api().post('/instances/p-2/send-text').set('Idempotency-Key', 'k2').send(body).then(() => undefined);
+      await vi.waitFor(() => expect(old.sendMessage).toHaveBeenCalledTimes(1));
+      const journal = await readFile(path.join(harness.dataDir, IDEMPOTENCY_JOURNAL_FILE), 'utf8');
+      expect(journal).toContain('"s":"p"');
+
+      const socket = await restart('p-2');
+      const retried = await api().post('/instances/p-2/send-text').set('Idempotency-Key', 'k2').send(body).expect(502);
+      expect(retried.body.error.code).toBe('SEND_OUTCOME_UNKNOWN');
+      expect(socket.sendMessage).not.toHaveBeenCalled();
+      await api().post('/instances/p-2/send-text').set('Idempotency-Key', 'k3').send(body).expect(200);
+      expect(socket.sendMessage).toHaveBeenCalledTimes(1);
     });
   });
 

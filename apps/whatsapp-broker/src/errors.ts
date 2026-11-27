@@ -7,6 +7,8 @@ export class BrokerError extends Error {
     readonly status: number,
     readonly code: string,
     message: string,
+    /** Campos extras no corpo do erro, ao lado de `code`/`message` (ex.: `reason` do MEDIA_URL_NOT_ALLOWED). */
+    readonly details?: Record<string, unknown>,
   ) {
     super(message);
     this.name = 'BrokerError';

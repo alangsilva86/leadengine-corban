@@ -226,9 +226,10 @@ export const createApp = ({ service, apiKey, logger, defaultWebhookUrl = null }:
     let status = 500;
     let code = 'INTERNAL_ERROR';
     let message = 'Erro interno no broker';
+    let details: Record<string, unknown> | undefined;
 
     if (error instanceof BrokerError) {
-      ({ status, code, message } = error);
+      ({ status, code, message, details } = error);
     } else if ((error as { type?: string }).type === 'entity.parse.failed') {
       status = 400;
       code = 'INVALID_JSON';
@@ -250,7 +251,7 @@ export const createApp = ({ service, apiKey, logger, defaultWebhookUrl = null }:
       res.end();
       return;
     }
-    res.status(status).json({ error: { code, message, requestId: requestId ?? null } });
+    res.status(status).json({ error: { ...details, code, message, requestId: requestId ?? null } });
   });
 
   return app;
