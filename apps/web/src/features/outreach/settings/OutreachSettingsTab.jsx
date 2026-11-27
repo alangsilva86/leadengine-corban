@@ -32,11 +32,21 @@ const LoadingState = () => (
 );
 
 /**
- * Configurações → Proteção do WhatsApp (somente administradores).
- * Liga o início de conversas, identifica a empresa, define horário, mensagens e limites, e cuida da
- * lista de não contato (que vale sempre, ligado ou desligado).
+ * Supervisores: só a lista de não contato (consultar, incluir e remover entradas MANUAL/INVALID_NUMBER).
+ * Salvar as configurações e importar listas é só para administradores (a API recusa os demais), então
+ * nem carregamos as configurações aqui.
  */
-const OutreachSettingsTab = () => {
+const SuppressionOnlyView = () => (
+  <div className="space-y-4">
+    <p className="rounded-lg border border-border bg-surface px-4 py-3 text-sm text-muted-foreground">
+      Horário de contato, mensagens e limites da Proteção do WhatsApp são definidos pelos administradores. Aqui você cuida
+      da lista de não contato.
+    </p>
+    <SuppressionCard canImport={false} />
+  </div>
+);
+
+const OutreachSettingsForm = () => {
   const [loadState, setLoadState] = useState({ status: 'loading', error: null });
   const [saved, setSaved] = useState(null);
   const [form, setForm] = useState(null);
@@ -193,5 +203,12 @@ const OutreachSettingsTab = () => {
     </div>
   );
 };
+
+/**
+ * Configurações → Proteção do WhatsApp.
+ * Administradores: ligam o início de conversas, identificam a empresa, definem horário, mensagens e limites, e cuidam
+ * da lista de não contato (que vale sempre, ligado ou desligado). Supervisores (`canManage=false`): só a lista.
+ */
+const OutreachSettingsTab = ({ canManage = true }) => (canManage ? <OutreachSettingsForm /> : <SuppressionOnlyView />);
 
 export default OutreachSettingsTab;

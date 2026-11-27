@@ -179,6 +179,17 @@ export const resolveWaitingState = (ticket, now = Date.now()) => {
 };
 
 /**
+ * Fora da janela de 24 h a mensagem é um envio iniciado pela empresa (o broker não tem modelos aprovados da Meta):
+ * com o início de conversas desligado a API recusa (OUTREACH_DISABLED); ligado, passa pelas regras de
+ * reengajamento/primeiro contato da Proteção do WhatsApp (horário, frequência, limites do número…).
+ */
+export const WINDOW_CLOSED_NOTICE =
+  'A janela de 24 h encerrou: a próxima mensagem conta como contato iniciado pela empresa. Ela só sai se a empresa ativou o início de conversas e se passar pelas regras da Proteção do WhatsApp (horário, frequência e limites do número).';
+
+export const NO_INBOUND_NOTICE =
+  'O cliente ainda não escreveu: a primeira mensagem conta como primeiro contato e só sai se a empresa ativou o início de conversas e se passar pelas regras da Proteção do WhatsApp.';
+
+/**
  * Janela de 24 h do WhatsApp (a API informa `window.isOpen/expiresAt`).
  * `state`: 'open' | 'closing' | 'closed' | 'none' (cliente ainda não escreveu).
  */
@@ -207,7 +218,7 @@ export const resolveWindowState = (ticket, now = Date.now()) => {
       isOpen: false,
       expiresAt: null,
       remainingMs: null,
-      label: 'O cliente ainda não escreveu. Para iniciar, prefira um modelo aprovado.',
+      label: NO_INBOUND_NOTICE,
       shortLabel: null,
     };
   }
@@ -217,7 +228,7 @@ export const resolveWindowState = (ticket, now = Date.now()) => {
     isOpen: false,
     expiresAt,
     remainingMs: null,
-    label: 'A janela de 24 h encerrou. Envie um modelo aprovado para retomar.',
+    label: WINDOW_CLOSED_NOTICE,
     shortLabel: 'Janela encerrada',
   };
 };

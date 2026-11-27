@@ -4,8 +4,12 @@ import { fetchInstanceHealth } from '../api.js';
 
 const REFRESH_MS = 2 * 60 * 1000;
 
+const isPageHidden = () => typeof document !== 'undefined' && document.visibilityState === 'hidden';
+
 /**
  * Saúde de cada número (GET /api/outreach/instances/:id/health), atualizada a cada 2 min.
+ * Com a aba do navegador escondida não consulta (são N chamadas por ciclo); ao voltar, atualiza se o dado
+ * já passou de 2 min.
  * @returns {{ byId: Record<string, { status: 'loading'|'ready'|'error', data: any }>, refresh: () => void }}
  */
 export const useInstancesHealth = (instanceIds = []) => {
@@ -15,10 +19,12 @@ export const useInstancesHealth = (instanceIds = []) => {
   // Só a carga mais recente grava: uma resposta lenta (de outra lista de números ou de um ciclo anterior)
   // não sobrescreve um resultado mais novo.
   const requestRef = useRef(0);
+  const loadedAtRef = useRef(0);
 
   const load = useCallback(async () => {
     const ids = idsKey ? idsKey.split('|') : [];
     const requestId = ++requestRef.current;
+    loadedAtRef.current = Date.now();
     if (!ids.length) {
       setById({});
       return;
@@ -48,10 +54,17 @@ export const useInstancesHealth = (instanceIds = []) => {
   useEffect(() => {
     activeRef.current = true;
     void load();
-    const timer = setInterval(() => void load(), REFRESH_MS);
+    const timer = setInterval(() => {
+      if (!isPageHidden()) void load();
+    }, REFRESH_MS);
+    const handleVisibility = () => {
+      if (!isPageHidden() && Date.now() - loadedAtRef.current >= REFRESH_MS) void load();
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
     return () => {
       activeRef.current = false;
       clearInterval(timer);
+      document.removeEventListener('visibilitychange', handleVisibility);
     };
   }, [load]);
 

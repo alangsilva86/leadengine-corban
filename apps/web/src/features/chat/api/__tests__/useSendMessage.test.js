@@ -49,6 +49,40 @@ describe('useSendMessage', () => {
     expect(caught.payload.error).toMatchObject({ code, details: { retryAt: '2026-11-25T10:00:00Z' } });
   });
 
+  it.each([
+    [400, 'MEDIA_URL_NOT_ALLOWED', { reason: 'HOST_NOT_ALLOWED' }],
+    [413, 'MEDIA_TOO_LARGE', { source: 'broker' }],
+    [424, 'MEDIA_FETCH_FAILED', { reason: 'TIMEOUT', source: 'broker' }],
+    // Mesmo com status que normalmente seria repetido, o código vence.
+    [503, 'MEDIA_FETCH_FAILED', { reason: 'NETWORK_ERROR', source: 'broker' }],
+  ])('never retries media errors (%s %s)', async (status, code, details) => {
+    apiPostMock.mockRejectedValue(apiError(status, code, details));
+    const { result } = renderHook(() => useSendMessage({ fallbackTicketId: 't-1' }), { wrapper });
+
+    let caught = null;
+    await act(async () => {
+      caught = await result.current
+        .mutateAsync({ type: 'image', mediaUrl: 'https://example.com/foto.jpg', content: '' })
+        .catch((error) => error);
+    });
+
+    expect(apiPostMock).toHaveBeenCalledTimes(1);
+    expect(caught.payload.error).toMatchObject({ code, details });
+  });
+
+  it('never retries media errors returned in the response body', async () => {
+    apiPostMock.mockResolvedValue({ error: { code: 'MEDIA_FETCH_FAILED', status: 424, details: { reason: 'EMPTY_BODY' } } });
+    const { result } = renderHook(() => useSendMessage({ fallbackTicketId: 't-1' }), { wrapper });
+
+    let response = null;
+    await act(async () => {
+      response = await result.current.mutateAsync({ type: 'image', mediaUrl: 'https://example.com/foto.jpg', content: '' });
+    });
+
+    expect(apiPostMock).toHaveBeenCalledTimes(1);
+    expect(response.error.code).toBe('MEDIA_FETCH_FAILED');
+  });
+
   it('still retries transient gateway errors', async () => {
     apiPostMock
       .mockRejectedValueOnce(apiError(502, 'BROKER_ERROR'))

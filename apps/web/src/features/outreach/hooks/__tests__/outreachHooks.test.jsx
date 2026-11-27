@@ -51,6 +51,35 @@ describe('useInstancesHealth', () => {
     rerender({ ids: ['a'] });
     await waitFor(() => expect(Object.keys(result.current.byId)).toEqual(['a']));
   });
+
+  it('não consulta com a aba escondida e atualiza ao voltar', async () => {
+    vi.useFakeTimers();
+    let visibility = 'visible';
+    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => visibility });
+    try {
+      api.fetchInstanceHealth.mockResolvedValue({ firstContactsToday: 1 });
+      const { unmount } = renderHook(() => useInstancesHealth(['i-1']));
+      await act(async () => {});
+      expect(api.fetchInstanceHealth).toHaveBeenCalledTimes(1);
+
+      visibility = 'hidden';
+      await act(async () => {
+        vi.advanceTimersByTime(5 * 60 * 1000);
+      });
+      expect(api.fetchInstanceHealth).toHaveBeenCalledTimes(1);
+
+      visibility = 'visible';
+      await act(async () => {
+        document.dispatchEvent(new Event('visibilitychange'));
+      });
+      expect(api.fetchInstanceHealth).toHaveBeenCalledTimes(2);
+      unmount();
+    } finally {
+      // Volta ao getter do protótipo.
+      delete document.visibilityState;
+      vi.useRealTimers();
+    }
+  });
 });
 
 describe('useFirstMessagePreview', () => {

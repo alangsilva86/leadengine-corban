@@ -72,10 +72,12 @@ const Settings = () => {
           id: 'outreach',
           label: 'Proteção do WhatsApp',
           icon: ShieldCheck,
-          visible: isAdmin,
+          // Supervisores veem só a lista de não contato (a API deixa consultar, incluir e remover; salvar e
+          // importar é só ADMIN).
+          visible: managesWorkspace,
           render: () => (
             <Suspense fallback={<PageSkeleton />}>
-              <OutreachSettingsTab />
+              <OutreachSettingsTab canManage={isAdmin} />
             </Suspense>
           ),
         },

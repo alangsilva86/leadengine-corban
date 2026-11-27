@@ -244,6 +244,27 @@ describe('OutreachSettingsTab', () => {
     expect(api.removeSuppression).toHaveBeenCalledWith('s1');
   });
 
+  it('supervisor: só a lista de não contato (sem configurações nem importação)', async () => {
+    api.checkSuppression.mockResolvedValue({
+      suppressed: true,
+      entries: [{ id: 's1', reason: 'MANUAL', source: 'Cadastro manual', createdAt: '2026-11-01T12:00:00Z' }],
+    });
+    const user = userEvent.setup();
+    render(<OutreachSettingsTab canManage={false} />);
+
+    const section = (await screen.findByRole('heading', { name: 'Verificar um número' })).closest('section');
+    expect(screen.getByRole('heading', { name: 'Adicionar um número' })).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: 'Importar lista' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('switch', { name: /permitir iniciar conversas/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /salvar alterações/i })).not.toBeInTheDocument();
+    expect(api.fetchOutreachSettings).not.toHaveBeenCalled();
+
+    await user.type(within(section).getByLabelText('Telefone'), '(11) 98765-4321');
+    await user.click(within(section).getByRole('button', { name: /verificar/i }));
+    await user.click(await within(section).findByRole('button', { name: /remover/i }));
+    expect(api.removeSuppression).toHaveBeenCalledWith('s1');
+  });
+
   it('importa um CSV e mostra os totais', async () => {
     api.importSuppressions.mockResolvedValue({ imported: 2, duplicates: 1, invalid: 0 });
     const user = userEvent.setup();

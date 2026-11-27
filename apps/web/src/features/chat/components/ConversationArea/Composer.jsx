@@ -12,7 +12,7 @@ import InstanceSelector from './composer/InstanceSelector.jsx';
 import SlashPalette from './composer/SlashPalette.jsx';
 import TeammatesPresence from './composer/TeammatesPresence.jsx';
 import useComposerState, { ACCEPTED_FILE_TYPES } from './composer/useComposerState.js';
-import { fillTemplatePlaceholders, getFirstName } from './utils/presentation.js';
+import { fillTemplatePlaceholders, getFirstName, WINDOW_CLOSED_NOTICE } from './utils/presentation.js';
 
 const MODES = [
   { value: 'reply', label: 'Responder' },
@@ -462,7 +462,7 @@ export const Composer = forwardRef(function Composer(
         {windowClosed ? (
           <div className="flex flex-wrap items-center gap-2 border-b border-border bg-warning-soft px-3 py-2 text-sm text-warning-soft-foreground" role="status">
             <AlertCircle className="size-4 shrink-0" aria-hidden />
-            <p className="min-w-0 flex-1">A janela de 24 h encerrou. Envie um modelo aprovado para retomar.</p>
+            <p className="min-w-0 flex-1">{WINDOW_CLOSED_NOTICE}</p>
             <Button type="button" size="xs" variant="outline" onClick={() => setTemplatePickerOpen(true)}>
               <FileText aria-hidden />
               Escolher modelo

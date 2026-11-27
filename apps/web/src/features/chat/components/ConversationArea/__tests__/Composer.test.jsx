@@ -95,6 +95,20 @@ describe('Composer', () => {
     expect(getMessageInput().value).not.toContain('{{nome}}');
   });
 
+  it('janela de 24 h encerrada: explica a regra real (sem "modelo aprovado") e deixa escrever', async () => {
+    renderComposer({ windowState: { state: 'closed', isOpen: false } });
+    const user = userEvent.setup();
+
+    const banner = screen.getByText(/a janela de 24 h encerrou/i);
+    expect(banner).toHaveTextContent(/contato iniciado pela empresa/i);
+    expect(banner).toHaveTextContent(/ativou o início de conversas/i);
+    expect(banner).toHaveTextContent(/Proteção do WhatsApp/);
+    expect(banner).not.toHaveTextContent(/aprovado/i);
+
+    await user.type(getMessageInput(), 'Olá');
+    expect(screen.getByRole('button', { name: 'Enviar' })).toBeEnabled();
+  });
+
   it('abre respostas rápidas com "/" e insere a escolhida', async () => {
     const { props } = renderComposer();
     const user = userEvent.setup();

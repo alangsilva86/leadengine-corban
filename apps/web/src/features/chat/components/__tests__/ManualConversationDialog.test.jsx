@@ -106,6 +106,27 @@ describe('ManualConversationDialog', { timeout: 20_000 }, () => {
     vi.clearAllMocks();
   });
 
+  it('carrega os números uma vez por abertura, mesmo quando loadInstances muda de identidade', async () => {
+    const calls = [];
+    // Cada render devolve uma função nova (como o hook real faz depois de cada carga).
+    mockUseWhatsAppInstances.mockImplementation(() => ({
+      instances: [{ id: 'connected-1', name: 'Instância A', connected: true }],
+      loadInstances: (options) => {
+        calls.push(options);
+        return Promise.resolve();
+      },
+    }));
+    const { rerender } = renderDialog();
+    const user = userEvent.setup();
+    await user.type(screen.getByLabelText('Telefone'), '11');
+    rerender(
+      <MemoryRouter>
+        <ManualConversationDialog open onOpenChange={() => {}} onSubmit={vi.fn()} onSuccess={vi.fn()} />
+      </MemoryRouter>,
+    );
+    expect(calls).toEqual([{ forceRefresh: true }]);
+  });
+
   it('renderiza apenas instâncias conectadas no seletor', async () => {
     mockUseWhatsAppInstances.mockReturnValue({
       instances: [

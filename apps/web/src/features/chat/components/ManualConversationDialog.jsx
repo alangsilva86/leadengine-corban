@@ -182,11 +182,16 @@ const ManualConversationDialog = ({
     }
   }, [open, form, defaultValues]);
 
+  // Uma carga por abertura. `loadInstances` muda de identidade a cada carga (marca de refresh, instância
+  // selecionada…); como dependência, o efeito rodava de novo e repetia GET /instances enquanto o diálogo
+  // estava aberto.
+  const loadInstancesRef = useRef(loadInstances);
+  loadInstancesRef.current = loadInstances;
   useEffect(() => {
     if (open) {
-      loadInstances({ forceRefresh: true });
+      void loadInstancesRef.current?.({ forceRefresh: true });
     }
-  }, [loadInstances, open]);
+  }, [open]);
 
   // Contato já cadastrado: traz a resposta do INSS que já temos (o atendente pode corrigir). Se o telefone mudar
   // para outro contato, troca o que foi preenchido automaticamente — nunca o que o atendente marcou.

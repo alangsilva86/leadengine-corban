@@ -401,6 +401,15 @@ const buildDetail = (code, details, now) => {
   }
 };
 
+/** NUMBER_TOO_NEW: horas entre `firstConnectedAt` e `until` (ou `null` se faltar alguma data). */
+const newNumberHoursFromDetails = (details) => {
+  const start = toDate(details?.firstConnectedAt);
+  const end = toDate(details?.until);
+  if (!start || !end) return null;
+  const hours = Math.round((end.getTime() - start.getTime()) / 3_600_000);
+  return hours > 0 ? hours : null;
+};
+
 /**
  * Texto completo para um bloqueio de política.
  * Devolve `null` quando o código não é de outreach.
@@ -414,6 +423,20 @@ export const resolveOutreachErrorCopy = (code, details, { now } = {}) => {
     const reason = describeRestrictionReason(details?.reason);
     title = reason.title;
     description = reason.description;
+  }
+  if (normalized === 'CONTACT_FOLLOW_UP_TOO_SOON') {
+    // `details.followUpHours` = limite efetivo do tenant (`limits.followUpHours`); sem ele, o padrão de 72 h.
+    const hours = asNumber(details?.followUpHours);
+    if (hours !== null && hours > 0) {
+      description = `O contato não respondeu à mensagem anterior; o lembrete só pode sair ${hours} h depois dela.`;
+    }
+  }
+  if (normalized === 'NUMBER_TOO_NEW') {
+    // O prazo é configurável (`limits.newNumberHours`): quando a API manda as duas datas, usamos as horas reais.
+    const hours = newNumberHoursFromDetails(details);
+    if (hours !== null) {
+      description = `Nas primeiras ${hours} h após conectar, o número só responde a quem escrever, para não ser restringido.`;
+    }
   }
   return {
     code: normalized,

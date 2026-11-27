@@ -32,6 +32,25 @@ const NORMALIZED_WHATSAPP_ERRORS = {
     title: 'WhatsApp não configurado',
     description: 'Conecte um número de WhatsApp para enviar mensagens.',
   },
+  // Erros de mídia (API ou broker, `details.source: 'broker'`). Nenhum é repetido automaticamente (useSendMessage).
+  // 400, `details.reason`: INVALID_URL, PROTOCOL_NOT_ALLOWED, CREDENTIALS_NOT_ALLOWED, PRIVATE_ADDRESS, HOST_NOT_ALLOWED.
+  MEDIA_URL_NOT_ALLOWED: {
+    code: 'MEDIA_URL_NOT_ALLOWED',
+    title: 'Anexo não aceito',
+    description: 'Só dá para enviar arquivos anexados pelo Lead Engine, não links de outros sites. Anexe o arquivo de novo e envie.',
+  },
+  // 413: maior do que o WhatsApp aceita.
+  MEDIA_TOO_LARGE: {
+    code: 'MEDIA_TOO_LARGE',
+    title: 'Arquivo grande demais',
+    description: 'O WhatsApp não aceita um arquivo desse tamanho. Reduza o arquivo (ou envie em partes) e anexe de novo.',
+  },
+  // 424, `details.reason`: DNS_LOOKUP_FAILED, NETWORK_ERROR, HTTP_STATUS, TOO_MANY_REDIRECTS, EMPTY_BODY, TIMEOUT.
+  MEDIA_FETCH_FAILED: {
+    code: 'MEDIA_FETCH_FAILED',
+    title: 'Não conseguimos baixar o anexo',
+    description: 'O arquivo não pôde ser baixado para envio. Anexe o arquivo de novo e envie.',
+  },
   ...OUTREACH_ERRORS,
 };
 

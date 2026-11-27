@@ -45,6 +45,17 @@ describe('WhatsApp error copy helpers', () => {
     });
   });
 
+  it.each([
+    ['MEDIA_URL_NOT_ALLOWED', { reason: 'PRIVATE_ADDRESS' }, 'Anexo não aceito', 'Anexe o arquivo de novo'],
+    ['MEDIA_TOO_LARGE', { source: 'broker' }, 'Arquivo grande demais', 'Reduza o arquivo'],
+    ['MEDIA_FETCH_FAILED', { reason: 'DNS_LOOKUP_FAILED', source: 'broker' }, 'Não conseguimos baixar o anexo', 'Anexe o arquivo de novo'],
+  ])('explains media errors (%s) as send errors, not policy blocks', (code, details, title, hint) => {
+    const copy = resolveWhatsAppErrorCopy(code, 'Media error from server', details);
+    expect(copy).toMatchObject({ code, title, description: expect.stringContaining(hint) });
+    expect(copy.kind).toBeUndefined();
+    expect(isNormalizedWhatsAppError(code.toLowerCase())).toBe(true);
+  });
+
   it('falls back to provided message when code is unknown', () => {
     const fallback = 'Mensagem original';
     const copy = resolveWhatsAppErrorCopy('something_else', fallback);

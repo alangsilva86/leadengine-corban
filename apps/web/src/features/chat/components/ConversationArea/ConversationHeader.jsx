@@ -32,7 +32,8 @@ import {
 /**
  * Uma única ação principal, pelo estado da conversa:
  * sem responsável → "Assumir conversa"; IA no comando → "Assumir da IA";
- * janela de 24 h encerrada → "Enviar modelo"; lead em Liquidação, Ganho ou Perdido com a conversa
+ * janela de 24 h encerrada → "Enviar modelo" (modelo de mensagem interno, inserido no campo para revisão; não há
+ * modelos aprovados da Meta no broker e o envio segue as regras da Proteção do WhatsApp); lead em Liquidação, Ganho ou Perdido com a conversa
  * aberta → "Registrar resultado" (encerra a conversa com o resultado).
  */
 export const resolveHeaderPrimaryAction = ({

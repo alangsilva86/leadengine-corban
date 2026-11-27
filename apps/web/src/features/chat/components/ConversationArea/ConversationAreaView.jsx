@@ -10,6 +10,7 @@ import useTicketLeadStage from './hooks/useTicketLeadStage.js';
 import { usePhoneActions } from '../../hooks/usePhoneActions.js';
 import { getTicketIdentity } from '../../utils/ticketIdentity.js';
 import { useInboxLayout } from '../layout/InboxLayoutContext.js';
+import { NO_INBOUND_NOTICE } from './utils/presentation.js';
 
 /** Painel do contato fixo (≥1440px): não-modal, ao lado da conversa. */
 const ContextPane = ({ title, onClose, children }) => {
@@ -156,7 +157,7 @@ export const ConversationAreaView = ({ timeline, composer, header, currentUser =
 
   const emptyDescription =
     (windowState ?? composerWindowState)?.state === 'none'
-      ? 'O cliente ainda não escreveu. Para iniciar a conversa, use um modelo aprovado.'
+      ? NO_INBOUND_NOTICE
       : 'Escreva abaixo para começar a conversa.';
 
   return (

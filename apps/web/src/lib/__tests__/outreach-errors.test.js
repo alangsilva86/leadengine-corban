@@ -65,6 +65,25 @@ describe('outreach error copy', () => {
     );
   });
 
+  it('uses the tenant follow-up interval (details.followUpHours), falling back to 72 h', () => {
+    const retryAt = new Date(2026, 10, 26, 14, 0).toISOString();
+    const copy = resolveOutreachErrorCopy('CONTACT_FOLLOW_UP_TOO_SOON', { retryAt, unanswered: 1, followUpHours: 96 }, { now: NOW });
+    expect(copy.description).toContain('96 h depois');
+    expect(copy.description).not.toContain('72 h');
+    expect(copy.detail).toBe('Próximo envio permitido: amanhã 14:00');
+    expect(resolveOutreachErrorCopy('CONTACT_FOLLOW_UP_TOO_SOON', { retryAt }, { now: NOW }).description).toContain('72 h depois');
+  });
+
+  it('uses the real new-number period when the API sends both dates', () => {
+    const copy = resolveOutreachErrorCopy(
+      'NUMBER_TOO_NEW',
+      { firstConnectedAt: new Date(2026, 10, 25, 8, 0).toISOString(), until: new Date(2026, 10, 30, 8, 0).toISOString() },
+      { now: NOW },
+    );
+    expect(copy.description).toContain('Nas primeiras 120 h');
+    expect(resolveOutreachErrorCopy('NUMBER_TOO_NEW', {}, { now: NOW }).description).toContain('72 h');
+  });
+
   it('explains number restrictions by reason', () => {
     const banned = resolveOutreachErrorCopy('NUMBER_RESTRICTED', { reason: 'BANNED' }, { now: NOW });
     expect(banned.title).toMatch(/banido/i);

@@ -7,9 +7,11 @@ import emitInboxTelemetry from '../utils/telemetry.js';
 const MAX_RETRY_ATTEMPTS = 3;
 const RETRYABLE_STATUS = new Set([502, 503, 504]);
 const RETRYABLE_CODES = new Set(['BROKER_ERROR', 'BROKER_TIMEOUT', 'RATE_LIMITED']);
+// Recusas definitivas de mídia (API ou broker): repetir o mesmo pedido dá o mesmo resultado; quem atende anexa de novo.
+const NON_RETRYABLE_CODES = new Set(['MEDIA_URL_NOT_ALLOWED', 'MEDIA_TOO_LARGE', 'MEDIA_FETCH_FAILED']);
 // Bloqueios da Proteção do WhatsApp (OUTSIDE_CONTACT_HOURS, OUTREACH_PACING…) nunca são repetidos:
 // a API recusou de propósito e repetir só piora a reputação do número.
-const isPolicyBlock = (code) => isOutreachErrorCode(code);
+const isNeverRetried = (code) => isOutreachErrorCode(code) || NON_RETRYABLE_CODES.has(code);
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -157,7 +159,7 @@ const buildPayload = ({
 const isRetryableResult = (result) => {
   const code = typeof result?.error?.code === 'string' ? result.error.code.trim().toUpperCase() : null;
   const status = typeof result?.error?.status === 'number' ? result.error.status : null;
-  if (isPolicyBlock(code)) {
+  if (isNeverRetried(code)) {
     return { retryable: false, code, status, requestId: result?.error?.requestId ?? null };
   }
   if ((status && RETRYABLE_STATUS.has(status)) || (code && RETRYABLE_CODES.has(code))) {
@@ -182,7 +184,7 @@ const extractRequestId = (error) => {
 const shouldRetryError = (error) => {
   const status = typeof error?.status === 'number' ? error.status : null;
   const code = extractErrorCode(error);
-  if (isPolicyBlock(code)) {
+  if (isNeverRetried(code)) {
     return false;
   }
   if (status && RETRYABLE_STATUS.has(status)) {

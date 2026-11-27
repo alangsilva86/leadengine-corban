@@ -11,7 +11,7 @@ import {
   validateInss,
 } from '../consent.js';
 import { checkFirstMessage, fillPendingPlaceholders } from '../firstMessageCompliance.js';
-import { deriveNumberHealth, formatRate } from '../numberHealth.js';
+import { deriveNumberHealth, formatRate, resolveNewNumberWindow } from '../numberHealth.js';
 import {
   DEFAULT_FIRST_MESSAGE_TEMPLATE,
   formToSettings,
@@ -218,5 +218,44 @@ describe('number health', () => {
     ).toMatchObject({ label: 'Só respostas', usage: null });
     expect(deriveNumberHealth({ ...base, outreachEnabled: false, hardStop: { reason: 'BANNED', until: null } }).tone).toBe('danger');
     expect(formatRate(null)).toBeNull();
+  });
+
+  describe('número novo', () => {
+    const at = (hoursFromNow) => new Date(NOW.getTime() + hoursFromNow * 3_600_000).toISOString();
+
+    it('usa as horas e a data informadas pela API', () => {
+      const health = deriveNumberHealth(
+        { ...base, firstConnectedAt: at(-1), newNumberHours: 120, newNumberUntil: new Date(2026, 10, 27, 15, 30).toISOString() },
+        { now: NOW.getTime() },
+      );
+      expect(health).toMatchObject({
+        tone: 'info',
+        label: 'Número novo',
+        description: 'Nas primeiras 120 h o número só responde a quem escrever.',
+        until: 'Primeiros contatos liberados: sex 15:30',
+      });
+      // Prazo já vencido segundo a API: não é mais número novo, mesmo conectado há pouco.
+      expect(
+        deriveNumberHealth({ ...base, firstConnectedAt: at(-1), newNumberHours: 120, newNumberUntil: at(-0.5) }, { now: NOW.getTime() }).label,
+      ).toBe('Saudável');
+    });
+
+    it('com a data da primeira conexão desconhecida (newNumberUntil: null), explica sem prometer data', () => {
+      const health = deriveNumberHealth({ ...base, firstConnectedAt: null, newNumberHours: 48, newNumberUntil: null }, { now: NOW.getTime() });
+      expect(health.label).toBe('Número novo');
+      expect(health.until).toBeNull();
+      expect(health.description).toMatch(/ainda não sabemos quando o número conectou/i);
+      expect(health.description).toContain('48 h');
+      expect(resolveNewNumberWindow({ newNumberHours: 48, newNumberUntil: null })).toEqual({ hours: 48, until: null, unknownStart: true });
+    });
+
+    it('API antiga (sem os campos): 72 h a partir de firstConnectedAt', () => {
+      const fresh = deriveNumberHealth({ ...base, firstConnectedAt: at(-1) }, { now: NOW.getTime() });
+      expect(fresh).toMatchObject({ label: 'Número novo', description: 'Nas primeiras 72 h o número só responde a quem escrever.' });
+      expect(fresh.until).toBe('Primeiros contatos liberados: sáb 09:00');
+      expect(deriveNumberHealth({ ...base, firstConnectedAt: at(-73) }, { now: NOW.getTime() }).label).toBe('Saudável');
+      // Sem data nenhuma (API antiga): não marca como novo.
+      expect(deriveNumberHealth({ ...base, firstConnectedAt: null }, { now: NOW.getTime() }).label).toBe('Saudável');
+    });
   });
 });
