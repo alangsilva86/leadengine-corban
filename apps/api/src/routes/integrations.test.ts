@@ -207,7 +207,9 @@ const startTestServer = async ({
   app.use(errorHandler);
 
   return new Promise<{ server: Server; url: string }>((resolve) => {
-    const server = app.listen(0, () => {
+    // Escuta explicitamente em 127.0.0.1 (mesmo host da URL): com listen(0) em "::" a conexão em 127.0.0.1 pode
+    // cair em outro servidor que usa a mesma porta no IPv4 (falha intermitente).
+    const server = app.listen(0, '127.0.0.1', () => {
       const { port } = server.address() as AddressInfo;
       resolve({ server, url: `http://127.0.0.1:${port}` });
     });

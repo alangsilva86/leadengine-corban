@@ -48,7 +48,7 @@ const startTestServer = async () => {
   app.use(errorHandler);
 
   return new Promise<{ server: Server; url: string }>((resolve) => {
-    const server = app.listen(0, () => {
+    const server = app.listen(0, '127.0.0.1', () => {
       const { port } = server.address() as AddressInfo;
       resolve({ server, url: `http://127.0.0.1:${port}` });
     });

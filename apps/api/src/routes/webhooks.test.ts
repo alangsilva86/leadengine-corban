@@ -1,3 +1,4 @@
+import http from 'node:http';
 import express from 'express';
 import request from 'supertest';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -216,8 +217,18 @@ const createApp = () => {
 
   app.use(express.json());
   app.use('/api/integrations', integrationWebhooksRouter);
-  return app;
+  // Servidor explícito em 127.0.0.1: com listen(0) implícito o supertest pode escutar em "::" e conectar em
+  // 127.0.0.1, caindo no servidor de outro worker quando a suíte roda em paralelo (falha intermitente).
+  const server = http.createServer(app).listen(0, '127.0.0.1');
+  openServers.push(server);
+  return server;
 };
+
+const openServers: http.Server[] = [];
+
+afterEach(async () => {
+  await Promise.all(openServers.splice(0).map((server) => new Promise((resolve) => server.close(resolve))));
+});
 
 const mockFn = (fn: unknown) => fn as ReturnType<typeof vi.fn>;
 

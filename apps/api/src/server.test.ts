@@ -29,7 +29,7 @@ vi.mock('./middleware/error-handler', () => ({
 import { app } from './server';
 const startServer = () =>
   new Promise<{ server: Server; url: string }>((resolve) => {
-    const server = app.listen(0, () => {
+    const server = app.listen(0, '127.0.0.1', () => {
       const { port } = server.address() as AddressInfo;
       resolve({ server, url: `http://127.0.0.1:${port}` });
     });
