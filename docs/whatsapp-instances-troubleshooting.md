@@ -1,8 +1,8 @@
-# WhatsApp instance troubleshooting & broker routes
+# WhatsApp instance troubleshooting
 
 This note summarises what we see in the platform logs when operators try to
-list or create WhatsApp instances and provides the HTTP paths that the API and
-the external Baileys broker expect.
+list or create WhatsApp instances. The broker routes the API calls (served by
+`apps/whatsapp-broker`) are documented in `docs/whatsapp-broker-contracts.md`.
 
 ## API error surface
 
@@ -15,55 +15,12 @@ the external Baileys broker expect.
   `whatsapp_instances` row; any Prisma/storage failure is caught and translated
   into structured errors (503 with code `WHATSAPP_STORAGE_UNAVAILABLE`, 409 for
   duplicates, 400 for malformed payloads).
-- If the broker itself is missing configuration (`BROKER_BASE_URL`,
-  `BROKER_API_KEY`) the route short-circuits with
+- If the broker itself is missing configuration (`WHATSAPP_BROKER_URL`,
+  `WHATSAPP_BROKER_API_KEY`) the route short-circuits with
   `WHATSAPP_NOT_CONFIGURED`, so a raw 500 normally indicates an unhandled error
   earlier in the stack or a missing migration/logged Prisma failure. Check the
-  Render service logs around the `WhatsApp instance creation failed due to
-  storage error` message for the exact Prisma code.
-
-## Broker helper routes
-
-The Baileys proxy currently exposed at
-`https://baileys-acessuswpp.onrender.com/instances` accepts simple JSON payloads
-for manual validation:
-
-```http
-GET /instances               # Lists available sessions (status + counters)
-POST /instances              # Creates a new session (id + name)
-```
-
-Typical responses observed during debugging:
-
-```json
-[
-  {
-    "id": "41acessusvox",
-    "name": "41acessusvox",
-    "connected": true,
-    "user": {
-      "id": "554123912160:18@s.whatsapp.net",
-      "name": "Acessus Serviços Financeiros"
-    }
-  }
-]
-```
-
-```json
-{
-  "id": "teste",
-  "name": "teste",
-  "dir": "sessions/teste",
-  "metadata": {
-    "createdAt": "2025-10-06T23:56:21.787Z"
-  }
-}
-```
-
-Remember to pass the `x-api-key` header that matches `WHATSAPP_BROKER_API_KEY`
-when invoking the broker directly. The LeadEngine API reuses the same secret via
-`WhatsAppBrokerClient`, so mismatched keys or broker endpoints lead to the
-configuration error mentioned above.
+  API logs around the failed creation request for the exact Prisma code, and
+  the broker logs (`docker compose logs whatsapp-broker`) for session/QR errors.
 
 ## Fallbacks e mensagens de QR Code
 

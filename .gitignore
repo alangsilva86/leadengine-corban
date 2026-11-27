@@ -10,11 +10,10 @@ build/
 .nuxt/
 .vite/
 
-# Environment variables
-.env.local
-.env.development.local
-.env.test.local
-.env.production.local
+# Environment variables (qualquer .env, em qualquer pasta; só os modelos .env.example são versionados)
+.env
+.env.*
+!.env.example
 
 # Logs
 logs/
@@ -121,6 +120,14 @@ Desktop.ini
 # Sessions
 sessions/*
 !sessions/.gitkeep
+
+# Broker WhatsApp: registro de instâncias e credenciais do WhatsApp (BROKER_DATA_DIR) e env local
+apps/whatsapp-broker/data/
+apps/whatsapp-broker/.env
+# Backups gerados pelos comandos do DEPLOY_GUIDE.md (banco e sessões do broker contêm dados/credenciais)
+backup_*.sql
+whatsapp_broker_data_*.tar.gz
+uploads_backup_*.tar.gz
 
 # Uploads
 uploads/*

@@ -36,7 +36,8 @@ O **Ticketz LeadEngine** reúne o fluxo de tickets do ecossistema Ticketz, a orq
 leadengine-corban/
 ├── apps/
 │   ├── api/                  # API Express + Socket.IO + Prisma
-│   └── web/                  # Frontend React 19 + Vite + Tailwind tokens
+│   ├── web/                  # Frontend React 19 + Vite + Tailwind tokens
+│   └── whatsapp-broker/      # Broker WhatsApp (Baileys, pareamento por QR code), porta 4100
 ├── packages/
 │   ├── contracts/            # OpenAPI + tipos TypeScript gerados
 │   ├── core/                 # Regras de negócio (tickets, leads, erros comuns)
@@ -51,7 +52,7 @@ leadengine-corban/
 ```
 
 Cada pasta tem owner claro:
-- **apps/** entrega experiências (API e frontend).
+- **apps/** entrega experiências (API, frontend e broker WhatsApp).
 - **packages/** guarda blocos reutilizáveis – são buildados antes de qualquer app.
 - **packages/storage/prisma/** versiona o modelo de dados PostgreSQL usado pela API.
 - **docs/** registra decisões, tokens de design e receitas de operação.
@@ -110,6 +111,8 @@ VITE_API_URL=http://localhost:4000 VITE_WS_URL=ws://localhost:4000 pnpm run buil
 
 Inicie a API com `pnpm start:api` e o frontend em outro terminal com `pnpm --filter web preview --host 127.0.0.1 --port 5173 --strictPort`. Confirme `http://localhost:4000/ready` e acesse `http://localhost:5173/login` com a organização `demo-tenant`, o usuário de seed `admin@ticketz.com` e a senha local `admin123`. Use o mesmo hostname para API e frontend para validar a renovação de sessão via cookie.
 
+Para conectar um número de WhatsApp por QR code, rode o broker em um terceiro terminal com `pnpm --filter @leadengine/whatsapp-broker dev` (porta `4100`, `GET /health` público). Em `apps/api/.env.local` use `WHATSAPP_BROKER_URL=http://localhost:4100` e a mesma chave em `WHATSAPP_BROKER_API_KEY` (API) e `BROKER_API_KEY` (broker); o modelo está em `apps/api/.env.example`. Variáveis e detalhes do broker: [`apps/whatsapp-broker/README.md`](apps/whatsapp-broker/README.md).
+
 O teste `tests/playwright/corban-pilot.spec.ts` usa uma base descartável com o seed. Configure `CORBAN_ACCEPTANCE_ENABLED=1` e forneça em `CORBAN_ACCEPTANCE_WEBHOOK_KEY` e `CORBAN_ACCEPTANCE_WEBHOOK_SECRET` os mesmos valores configurados na API. O job `corban-pilot` em `.github/workflows/ci.yml` documenta a configuração completa do teste.
 
 O ambiente local valida a entrada assinada de WhatsApp e o CRM. O envio com número oficial, a formalização bancária e a telefonia dependem de ambientes de homologação próprios.
@@ -147,7 +150,7 @@ Este comando builda workspaces, gera links entre `apps/*` e `packages/*` e garan
   - Configure os limites de falha do circuito outbound via `WHATSAPP_OUTBOUND_CIRCUIT_MAX_FAILURES`, `WHATSAPP_OUTBOUND_CIRCUIT_WINDOW_MS` e `WHATSAPP_OUTBOUND_CIRCUIT_COOLDOWN_MS` para personalizar tolerância e cooldown de envio.
   - O onboarding guiado utiliza `ONBOARDING_INVITE_EMAIL_FROM`, `ONBOARDING_INVITE_SMS_SENDER` e `ONBOARDING_PORTAL_BASE_URL` para validar tokens e montar os links enviados ao operador inicial.
   - O modo HTTP é fixo: a variável legada `WHATSAPP_MODE` foi removida e a API aborta a inicialização caso ela esteja definida.
-  - Use `docs/environments/ticketzapi-production.env` como referência de produção.
+  - Use `apps/api/.env.example` como modelo (inclui o bloco do broker WhatsApp, `WHATSAPP_BROKER_URL=http://localhost:4100`).
 - **Frontend**: crie `apps/web/.env.local` com `VITE_API_URL=http://localhost:4000`, `VITE_WS_URL=ws://localhost:4000` e os ajustes de autenticação `VITE_AUTH_PROVIDER`, `VITE_DEFAULT_TENANT_HINT`, `VITE_AUTH_PREFILL_EMAIL` e `VITE_AUTH_PREFILL_PASSWORD` (opcionais para pré-preencher o formulário de login).
 
 ### 5. Banco de dados & Prisma
@@ -167,31 +170,35 @@ pnpm dev
 # Terminal 2 – Frontend
 cd apps/web
 pnpm dev
+
+# Terminal 3 – Broker WhatsApp (QR code)
+pnpm --filter @leadengine/whatsapp-broker dev
 ```
-A API sobe em `http://localhost:4000` e expõe Socket.IO no mesmo host; o frontend responde em `http://localhost:5173` com proxy para a API.
+A API sobe em `http://localhost:4000` e expõe Socket.IO no mesmo host; o frontend responde em `http://localhost:5173` com proxy para a API; o broker responde em `http://localhost:4100` (detalhes em [`apps/whatsapp-broker/README.md`](apps/whatsapp-broker/README.md)).
 
 Para rodar tudo em paralelo:
 ```bash
 pnpm run dev
 ```
-Esse script usa `pnpm -r --parallel dev` para iniciar API e web simultaneamente.
+Esse script usa `pnpm -r --parallel dev` para iniciar API e web simultaneamente. O broker fica de fora (exige chaves): rode `pnpm broker:dev` em outro terminal.
 
 ### 7. Ambiente com Docker Compose
 ```bash
 docker compose up --build
 ```
-Sobe Postgres, Redis, API e Web com variáveis lidas de `.env` na raiz. Para adicionar Nginx e ajustes de produção, execute `docker compose --profile production up --build`.
+Sobe Postgres, Redis, as migrações (serviço `migrate`, antes da API), API, broker WhatsApp e Web com variáveis lidas de `.env` na raiz. Para produção use `docker compose -f docker-compose.prod.yml up -d --build` (detalhes em `DEPLOY_GUIDE.md`).
 
 ### 8. Build & testes antes do deploy
 ```bash
 pnpm run build:libs   # contracts → shared → core → storage
 pnpm run build:api    # tsup + Prisma generate automático
 pnpm run build:web    # scripts/run-build.mjs + Vite
-pnpm run test         # Vitest e2e da API
+pnpm run build:broker # tsup do broker WhatsApp
+pnpm run test         # Vitest: API (sem banco), web e broker
 pnpm run lint         # ESLint com regras customizadas
 pnpm run typecheck    # Checagem estrita de tipos
 ```
-O comando `pnpm run build` encadeia libs → API → Web. Use `pnpm run test:whatsapp` para validar o broker com smoke tests (`scripts/whatsapp-smoke-test.ts`).
+O comando `pnpm run build` gera o cliente Prisma e encadeia libs → API → Web → broker. Use `pnpm run test:whatsapp` para validar o broker com smoke tests (`scripts/whatsapp-smoke-test.ts`).
 
 ---
 
@@ -277,16 +284,16 @@ Todos os pacotes possuem `tsup.config.ts` e `tsconfig.build.json`, seguindo o me
 
 ```bash
 # Listar alocações da instância corrente
-curl -X GET "https://ticketzapi-production.up.railway.app/api/lead-engine/allocations?instanceId=$INSTANCE_ID" \
+curl -X GET "$API_URL/api/lead-engine/allocations?instanceId=$INSTANCE_ID" \
   -H "Authorization: Bearer $ACCESS_TOKEN"
 
 # Exportar CSV respeitando o filtro de instância
-curl -X GET "https://ticketzapi-production.up.railway.app/api/lead-engine/allocations/export?instanceId=$INSTANCE_ID" \
+curl -X GET "$API_URL/api/lead-engine/allocations/export?instanceId=$INSTANCE_ID" \
   -H "Authorization: Bearer $ACCESS_TOKEN" \
   -o allocations-$INSTANCE_ID.csv
 ```
 
-- Substitua `$ACCESS_TOKEN` pelo JWT do operador autenticado e `$INSTANCE_ID` pelo identificador provisionado na criação da instância WhatsApp. O backend valida sempre `x-api-key`/`x-signature-sha256` antes de processar o filtro, portanto mantenha as credenciais alinhadas com o broker configurado.
+- Defina `$API_URL` com a URL da API (ex.: `http://localhost:4000`), substitua `$ACCESS_TOKEN` pelo JWT do operador autenticado e `$INSTANCE_ID` pelo identificador provisionado na criação da instância WhatsApp. O backend valida sempre `x-api-key`/`x-signature-sha256` antes de processar o filtro, portanto mantenha as credenciais alinhadas com o broker configurado.
 
 ### Campanhas e pipeline comercial
 - `/api/lead-engine/campaigns` – campanhas (filtros por `status`, produto/estratégia e tags).
@@ -320,8 +327,6 @@ Todos os contratos formais vivem em `packages/contracts/openapi.yaml` e são con
   - `doctor.mjs` – checagem de ambiente.
   - `health-check.sh` – valida endpoints health.
   - `replay-baileys-log.ts` – reproduz eventos do broker em um webhook HTTP para troubleshooting.
-  - `build-api-render.sh` / `build-web-render.sh` – builds prontos para hospedar na Render.
-  - `deploy.sh` – pipeline automatizada (build + migrações + restart).
   - `whatsapp-smoke-test.ts` – valida inbound/webhook no transporte HTTP, escutando Socket.IO e REST.
 - **Circuit breaker & modo de transporte**: `/healthz` retorna o status do transporte WhatsApp via bloco `whatsapp.runtime` (modo, transport, status, disabled) (`apps/api/src/health.ts`), enquanto as rotas de integrações devolvem `503 WHATSAPP_NOT_CONFIGURED` quando a configuração HTTP está incompleta (`apps/api/src/routes/integrations.ts`). O script `whatsapp-smoke-test.ts` cobre o pipeline HTTP fim a fim.
 
@@ -329,13 +334,14 @@ Todos os contratos formais vivem em `packages/contracts/openapi.yaml` e são con
 
 ## Capítulo 9 – Docker, deploy e ambientes
 
-- `docker-compose.yml` sobe Postgres 15, Redis 7, API e Web com as variáveis necessárias para o broker HTTP.
-- `docker-compose.prod.yml` adiciona Nginx e ajustes de build multi-stage.
-- `apps/api/Dockerfile` e `apps/web/Dockerfile` usam multi-stage (builder → runner) com pnpm cache.
-- Para Railway/Render: consultar `docs/docker.md`, `docs/whatsapp-broker-contracts.md` e `docs/whatsapp-railway-curl-recipes.md` para validar rotas e webhooks.
+- `docker-compose.yml` sobe Postgres 15, Redis 7, migrações (`migrate`), API, broker WhatsApp (`whatsapp-broker`, porta 4100 só em `127.0.0.1`, volume `whatsapp_broker_data`) e Web.
+- `docker-compose.prod.yml` usa os alvos `runtime`/`migrate` das imagens, healthchecks, limites de memória, exige os segredos (`${VAR:?}`) e não publica a porta do broker; Postgres e Redis ficam só em `127.0.0.1`.
+- `apps/api/Dockerfile`, `apps/web/Dockerfile` e `apps/whatsapp-broker/Dockerfile` usam multi-stage (build → runtime) com cache do store do pnpm.
+- Deploy no Railway (API via `nixpacks.toml`, broker via Dockerfile com volume em `/data`), ordem de deploy e rollback: `DEPLOY_GUIDE.md`.
+- Em qualquer plataforma (Compose, PaaS ou VM): consultar `docs/docker.md`, `apps/whatsapp-broker/README.md` e `docs/whatsapp-broker-contracts.md` para configurar o broker e validar rotas e webhooks.
 - O transporte WhatsApp opera exclusivamente em modo HTTP; `/healthz` expõe o status atual para auditoria.
 - Rollback/feature flag: `WHATSAPP_MODE` foi removido; qualquer definição interrompe o boot. Um rollback para sidecar exige reverter a release para uma tag anterior que ainda aceitava o modo legado.
-- O transporte HTTP é fixo; utilize `/healthz` para confirmar a disponibilidade do broker remoto durante o deploy.
+- O transporte HTTP é fixo; utilize `/healthz` da API e `GET /health` do broker para confirmar a disponibilidade durante o deploy.
 
 ---
 
@@ -355,7 +361,7 @@ Todos os contratos formais vivem em `packages/contracts/openapi.yaml` e são con
 - **ADRs**: `docs/adr` registra decisões arquiteturais; use `0000-template.md` para novas propostas.
 - **Design System**: `docs/design-system/foundations.md` e `docs/design-system/tokens.md` descrevem tokens, cores e guidelines de acessibilidade.
 - **Qualidade**: `docs/qa/cors-troubleshooting.md` e `docs/data-retention.md` cobrem suporte e compliance.
-- **WhatsApp**: `docs/whatsapp-broker-contracts.md`, `docs/whatsapp-instances-troubleshooting.md` e `docs/whatsapp-railway-curl-recipes.md` funcionam como playbook.
+- **WhatsApp**: `apps/whatsapp-broker/README.md`, `docs/whatsapp-broker-contracts.md` e `docs/whatsapp-instances-troubleshooting.md` funcionam como playbook.
 - **Arquitetura híbrida**: `hybrid-architecture.md` apresenta a visão estratégica que originou este monorepo.
 
 ---

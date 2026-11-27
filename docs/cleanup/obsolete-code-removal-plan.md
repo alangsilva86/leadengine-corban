@@ -58,13 +58,9 @@
   1. Check whether these functions are supposed to be triggered by background workers (possibly outside repo).  
   2. If not, consolidate the module by retaining only the message normalizer used by HTTP ingestion.
 
-### 8. Render-only deployment (arquivo removido)
-- O antigo manifesto `apps/baileys-acessuswpp/render.yaml` foi aposentado junto com o conector Baileys.
-- **Plano**: garantir que qualquer automação ou documentação externa referencie o novo fluxo 100% HTTP hospedado separadamente.
-
-### 9. Documentation sweep
-- Legacy WhatsApp broker docs (`docs/whatsapp-broker-refactor.md`, `docs/whatsapp-broker-contracts.md`) may no longer describe the active implementation.  
-- **Plan**: cross-check with the current WhatsApp HTTP integration (`apps/api/src/routes/integrations.ts`) and either archive outdated docs or update them to align with present flows.
+### 8. Documentation sweep
+- ✅ The legacy broker refactor notes were removed and `docs/whatsapp-broker-contracts.md` was rewritten for the in-repo broker (`apps/whatsapp-broker`).
+- **Plan**: keep cross-checking the remaining WhatsApp docs against the HTTP integration (`apps/api/src/routes/integrations.ts`, `apps/api/src/features/whatsapp-transport/http-transport.ts`) and archive or update anything that drifts.
 
 ## Verification Checklist Before Deletion
 1. Run `pnpm lint`, `pnpm typecheck`, and the API e2e suite after each removal batch.

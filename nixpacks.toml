@@ -1,4 +1,4 @@
-# Build da API no Railway (nixpacks). Detalhes e histórico em DEPLOY_GUIDE.md ("Railway / nixpacks").
+# Build da API no Railway (nixpacks). Detalhes e histórico em DEPLOY_GUIDE.md ("Railway (API via nixpacks)").
 #
 # O package.json raiz exige node >=22.12 <23 e pnpm 9.12.3 com engine-strict=true; versões
 # diferentes abortam o `pnpm install` com ERR_PNPM_UNSUPPORTED_ENGINE.

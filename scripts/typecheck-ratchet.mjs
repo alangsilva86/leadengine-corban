@@ -29,6 +29,7 @@ const PROJECTS = [
   'packages/contracts',
   'apps/api',
   'apps/web',
+  'apps/whatsapp-broker',
 ];
 
 const update = process.argv.includes('--update');

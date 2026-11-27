@@ -1,5 +1,3 @@
-version: '3.8'
-
 services:
   # ============================================================================
   # Banco de dados PostgreSQL
@@ -13,8 +11,9 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:-ticketz}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-ticketz123}
       POSTGRES_INITDB_ARGS: "--encoding=UTF8 --locale=pt_BR.UTF-8"
+    # Só no loopback do host: o banco não deve ficar acessível pela internet.
     ports:
-      - "${POSTGRES_PORT:-5432}:5432"
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
       - ./scripts/init-db.sql:/docker-entrypoint-initdb.d/init-db.sql:ro
@@ -41,8 +40,9 @@ services:
     container_name: ticketz-redis-prod
     restart: unless-stopped
     command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru
+    # Só no loopback do host (Redis sem senha).
     ports:
-      - "${REDIS_PORT:-6379}:6379"
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
     volumes:
       - redis_data:/data
     networks:
@@ -61,6 +61,26 @@ services:
           memory: 128M
 
   # ============================================================================
+  # Migrações (one-off): `prisma migrate deploy` antes da API subir
+  # Alvo `migrate` do apps/api/Dockerfile; a API só inicia se este serviço terminar com sucesso.
+  # ============================================================================
+  migrate:
+    build:
+      context: .
+      dockerfile: apps/api/Dockerfile
+      target: migrate
+    container_name: ticketz-migrate-prod
+    restart: "no"
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-ticketz}:${POSTGRES_PASSWORD:-ticketz123}@postgres:5432/${POSTGRES_DB:-ticketz}
+      DATABASE_DIRECT_URL: postgresql://${POSTGRES_USER:-ticketz}:${POSTGRES_PASSWORD:-ticketz123}@postgres:5432/${POSTGRES_DB:-ticketz}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - ticketz-network
+
+  # ============================================================================
   # API Backend
   # ============================================================================
   api:
@@ -74,6 +94,8 @@ services:
       NODE_ENV: production
       PORT: 4000
       DATABASE_URL: postgresql://${POSTGRES_USER:-ticketz}:${POSTGRES_PASSWORD:-ticketz123}@postgres:5432/${POSTGRES_DB:-ticketz}
+      # O schema Prisma declara directUrl = env("DATABASE_DIRECT_URL"); sem PgBouncer é a mesma URL.
+      DATABASE_DIRECT_URL: postgresql://${POSTGRES_USER:-ticketz}:${POSTGRES_PASSWORD:-ticketz123}@postgres:5432/${POSTGRES_DB:-ticketz}
       REDIS_URL: redis://redis:6379
       JWT_SECRET: ${JWT_SECRET}
       FRONTEND_URL: ${FRONTEND_URL:-http://localhost}
@@ -81,9 +103,13 @@ services:
       LEAD_ENGINE_BASE_URL: ${LEAD_ENGINE_BASE_URL}
       LEAD_ENGINE_CREDIT_BASE_URL: ${LEAD_ENGINE_CREDIT_BASE_URL}
       LEAD_ENGINE_BASIC_TOKEN: ${LEAD_ENGINE_BASIC_TOKEN}
-      WHATSAPP_BROKER_URL: ${WHATSAPP_BROKER_URL}
-      WHATSAPP_BROKER_API_KEY: ${WHATSAPP_BROKER_API_KEY}
+      # Broker WhatsApp interno (serviço whatsapp-broker abaixo); sobrescreva para usar outro broker.
+      WHATSAPP_BROKER_URL: ${WHATSAPP_BROKER_URL:-http://whatsapp-broker:4100}
+      WHATSAPP_BROKER_API_KEY: ${WHATSAPP_BROKER_API_KEY:?WHATSAPP_BROKER_API_KEY must be set}
+      WHATSAPP_BROKER_WEBHOOK_URL: ${WHATSAPP_BROKER_WEBHOOK_URL:-http://api:4000/api/integrations/whatsapp/webhook}
       WHATSAPP_WEBHOOK_API_KEY: ${WHATSAPP_WEBHOOK_API_KEY:-}
+      # Em produção a API rejeita (401) webhook sem assinatura HMAC: o segredo é obrigatório (o broker usa o mesmo valor).
+      WHATSAPP_WEBHOOK_HMAC_SECRET: ${WHATSAPP_WEBHOOK_HMAC_SECRET:?WHATSAPP_WEBHOOK_HMAC_SECRET must be set}
       WHATSAPP_BROKER_TIMEOUT_MS: ${WHATSAPP_BROKER_TIMEOUT_MS:-15000}
       WHATSAPP_VERIFY_TOKEN: ${WHATSAPP_VERIFY_TOKEN}
       USE_REAL_DATA: ${USE_REAL_DATA:-true}
@@ -98,10 +124,15 @@ services:
       - ./logs:/app/logs
       - ./uploads:/app/uploads
     depends_on:
+      migrate:
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
+      # Só "started": a API sobe (e responde /ready) mesmo com o broker fora do ar.
+      whatsapp-broker:
+        condition: service_started
     networks:
       - ticketz-network
     healthcheck:
@@ -124,6 +155,48 @@ services:
     stop_grace_period: 45s
 
   # ============================================================================
+  # Broker WhatsApp (Baileys, pareamento por QR code) — apps/whatsapp-broker
+  # Sem porta publicada: só a API o acessa, pela rede interna.
+  # As chaves precisam ser iguais às da API: BROKER_API_KEY = WHATSAPP_BROKER_API_KEY,
+  # BROKER_WEBHOOK_API_KEY = WHATSAPP_WEBHOOK_API_KEY e BROKER_WEBHOOK_HMAC_SECRET = WHATSAPP_WEBHOOK_HMAC_SECRET.
+  # ============================================================================
+  whatsapp-broker:
+    build:
+      context: .
+      dockerfile: apps/whatsapp-broker/Dockerfile
+    container_name: ticketz-whatsapp-broker-prod
+    restart: unless-stopped
+    environment:
+      NODE_ENV: production
+      PORT: 4100
+      HOST: 0.0.0.0
+      BROKER_DATA_DIR: /data
+      BROKER_API_KEY: ${WHATSAPP_BROKER_API_KEY:?WHATSAPP_BROKER_API_KEY must be set}
+      BROKER_WEBHOOK_URL: http://api:4000/api/integrations/whatsapp/webhook
+      BROKER_WEBHOOK_API_KEY: ${WHATSAPP_WEBHOOK_API_KEY:-${WHATSAPP_BROKER_API_KEY}}
+      BROKER_WEBHOOK_HMAC_SECRET: ${WHATSAPP_WEBHOOK_HMAC_SECRET:?WHATSAPP_WEBHOOK_HMAC_SECRET must be set}
+      BROKER_LOG_LEVEL: ${BROKER_LOG_LEVEL:-info}
+    expose:
+      - "4100"
+    volumes:
+      - whatsapp_broker_data:/data
+    networks:
+      - ticketz-network
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://localhost:4100/health').then((res) => process.exit(res.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+        reservations:
+          memory: 256M
+    stop_grace_period: 20s
+
+  # ============================================================================
   # Frontend Web
   # ============================================================================
   web:
@@ -133,8 +206,9 @@ services:
       target: runtime
       # VITE_* entram no bundle durante o build (não têm efeito como env de runtime).
       args:
-        VITE_API_URL: ${VITE_API_URL:-https://ticketzapi-production.up.railway.app}
-        VITE_WS_URL: ${VITE_WS_URL:-wss://ticketzapi-production.up.railway.app}
+        # Vazio = mesma origem: o nginx da imagem web encaminha /api/ e /socket.io/ para API_UPSTREAM.
+        VITE_API_URL: ${VITE_API_URL:-}
+        VITE_WS_URL: ${VITE_WS_URL:-}
         VITE_AUTH_PROVIDER: ${VITE_AUTH_PROVIDER:-invite}
         VITE_DEFAULT_TENANT_HINT: ${VITE_DEFAULT_TENANT_HINT:-}
         VITE_AUTH_PREFILL_EMAIL: ${VITE_AUTH_PREFILL_EMAIL:-}
@@ -170,6 +244,8 @@ volumes:
   postgres_data:
     driver: local
   redis_data:
+    driver: local
+  whatsapp_broker_data:
     driver: local
 
 # ============================================================================

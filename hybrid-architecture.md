@@ -10,7 +10,8 @@ O LeadEngine consolida tickets, leads e a integração WhatsApp em um monorepo T
 leadengine-corban/
 ├── apps/
 │   ├── api/                  # Express + Socket.IO + Prisma
-│   └── web/                  # React 19 + Vite + design system shadcn
+│   ├── web/                  # React 19 + Vite + design system shadcn
+│   └── whatsapp-broker/      # Baileys + pareamento por QR code; webhooks assinados (HMAC) para a API
 ├── packages/
 │   ├── contracts/            # OpenAPI, zod e tipos gerados
 │   ├── core/                 # Domínio puro (tickets, leads, erros)

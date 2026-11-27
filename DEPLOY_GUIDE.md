@@ -40,17 +40,17 @@ cd leadengine-corban
 
 ### 1. Configurar Variáveis de Ambiente
 
-```bash
-# Copiar arquivo de exemplo
-cp .env.production.example .env
+Crie um arquivo `.env` na raiz (fora do git: já está no `.gitignore` e no `.dockerignore`). O `docker-compose.prod.yml` lê dele as variáveis; os nomes e o significado de cada uma estão em `apps/api/.env.example`, `apps/whatsapp-broker/.env.example` e `docs/docker.md`.
 
-# Editar configurações
+```bash
 nano .env
 ```
 
+O Compose de produção **não sobe** sem `JWT_SECRET`, `POLL_METADATA_ENCRYPTION_KEY`, `ONBOARDING_INVITE_EMAIL_FROM`, `ONBOARDING_PORTAL_BASE_URL`, `WHATSAPP_BROKER_API_KEY` e `WHATSAPP_WEBHOOK_HMAC_SECRET` (interpolação `${VAR:?}`). Gere os segredos com `openssl rand -hex 32`.
+
 **⚠️ IMPORTANTE**: Altere os seguintes valores obrigatoriamente:
 
-- `DATABASE_URL`: string completa de conexão PostgreSQL usada pela API (Compose já exporta, mas pipelines como Render exigem o valor explícito).
+- `DATABASE_URL`: string completa de conexão PostgreSQL usada pela API (Compose já exporta, mas pipelines de PaaS exigem o valor explícito).
 - `POSTGRES_PASSWORD`: Use uma senha forte para o banco interno (caso utilize Compose).
 - `JWT_SECRET`: Gere com `openssl rand -base64 64` — sem ele a emissão de tokens falhará.
 - `FRONTEND_URL`: Seu domínio real.
@@ -58,12 +58,16 @@ nano .env
 - `VITE_API_URL`: URL da API (ex: https://api.seudominio.com) consumida pelo frontend.
 - `VITE_AUTH_PROVIDER`, `VITE_DEFAULT_TENANT_HINT`, `VITE_AUTH_PREFILL_EMAIL`, `VITE_AUTH_PREFILL_PASSWORD`: controlam o formulário de login e o link "Iniciar onboarding guiado" quando o provider é `invite`.
 - `ONBOARDING_INVITE_EMAIL_FROM`, `ONBOARDING_INVITE_SMS_SENDER` e `ONBOARDING_PORTAL_BASE_URL`: habilitam o envio de convites e o link público `/onboarding`.
-- Remova qualquer variável `WHATSAPP_MODE` legada; o transporte HTTP é o único modo disponível e a aplicação aborta o boot se detectar a variável. Configure `WHATSAPP_BROKER_URL`, `WHATSAPP_BROKER_API_KEY`, `WHATSAPP_WEBHOOK_API_KEY` e (se aplicável) `WHATSAPP_WEBHOOK_HMAC_SECRET`.
+- `WHATSAPP_BROKER_API_KEY` e `WHATSAPP_WEBHOOK_HMAC_SECRET`: chave da API ↔ broker e segredo HMAC dos webhooks. Com `NODE_ENV=production` a API rejeita (401 `INVALID_SIGNATURE`) todo webhook sem assinatura válida, então o segredo é obrigatório. `WHATSAPP_WEBHOOK_API_KEY` é opcional (vazio = usa `WHATSAPP_BROKER_API_KEY`).
+- Remova qualquer variável `WHATSAPP_MODE` legada; o transporte HTTP é o único modo disponível e a aplicação aborta o boot se detectar a variável.
 
-### 1.1. Nota sobre o sidecar legado
+### 1.1. Broker WhatsApp e persistência das sessões
 
-O runtime sidecar Baileys foi removido desta base. Não é mais necessário preparar volumes ou diretórios dedicados a sessões — qualquer configuração existente com `WHATSAPP_MODE=sidecar` agora falha na inicialização até que a variável seja removida do ambiente.
-- Integração WhatsApp: configure `WHATSAPP_BROKER_URL`, `WHATSAPP_BROKER_API_KEY`, `WHATSAPP_WEBHOOK_API_KEY` (se aplicável) e mantenha `WHATSAPP_MODE` ausente; qualquer definição interrompe a aplicação.
+O antigo sidecar Baileys dentro da API foi removido (qualquer `WHATSAPP_MODE=sidecar` interrompe o boot). O WhatsApp agora passa pelo broker próprio em `apps/whatsapp-broker` (Baileys, pareamento por QR code), que roda como **serviço separado**:
+
+- As credenciais de cada número ficam em `BROKER_DATA_DIR` (`/data` na imagem). Esse diretório **precisa de volume persistente**: sem ele, todo restart ou redeploy do broker desconecta os números e exige ler o QR de novo. Apagar o volume equivale a deslogar todos os números.
+- Rode **uma única réplica** do broker: duas instâncias com as mesmas credenciais derrubam uma à outra (`440`, conexão substituída).
+- As chaves precisam ser iguais nos dois lados: `BROKER_API_KEY` = `WHATSAPP_BROKER_API_KEY`, `BROKER_WEBHOOK_API_KEY` = `WHATSAPP_WEBHOOK_API_KEY` (vazio nos dois = chave do broker) e `BROKER_WEBHOOK_HMAC_SECRET` = `WHATSAPP_WEBHOOK_HMAC_SECRET`. Detalhes em `apps/whatsapp-broker/README.md`.
 
 ### 2. Configurar Domínio (Opcional)
 
@@ -77,146 +81,56 @@ A    www         IP_DO_SERVIDOR
 
 ## 🚀 Deploy
 
-### ✅ Validação obrigatória dos pacotes
+### ✅ Validação antes do deploy
 
-Antes de iniciar qualquer estratégia de deploy, valide a geração dos artefatos do pacote core para evitar falhas de tipagem em produção:
+Rode na raiz, com as mesmas versões do CI (Node do `.nvmrc`, pnpm 9.12.3 do `packageManager`):
 
 ```bash
 corepack enable
-corepack prepare pnpm@9.12.3 --activate
-pnpm -w install --frozen-lockfile
-pnpm --filter @ticketz/core --filter @ticketz/storage run build:clean
-pnpm --filter @ticketz/core --filter @ticketz/storage run typecheck
+pnpm install --frozen-lockfile
+pnpm run build              # prisma:generate → libs → API → web → broker
+pnpm run typecheck:ratchet  # nenhum arquivo pode ganhar erros de TypeScript
+pnpm test                   # API (sem banco), web e broker
 ```
 
-Os dois últimos comandos garantem que os pacotes de domínio (`@ticketz/core`) e persistência (`@ticketz/storage`) gerem artefatos consistentes **antes** de qualquer build da API. A geração limpa vem primeiro para produzir as declarações e, em seguida, o `typecheck` valida os tipos (`TS6307`, `TS2307`, etc.) já com o contexto completo, evitando surpresas em produção.
-O primeiro comando executa o bundle e recompila apenas as declarações TypeScript necessárias para o pacote, garantindo que os módulos `common`, `tickets` e `leads` estejam listados corretamente. Na sequência, o `typecheck` roda o `tsc --noEmit` e confirma que os tipos usados pelos serviços (`common/types.ts`, `tickets/types.ts`, `tickets/services.ts` e `leads/types.ts`) não geram o erro `TS6307` durante o pipeline.
-pnpm --filter @ticketz/core --filter @ticketz/storage --filter @ticketz/integrations run build:clean
-pnpm --filter @ticketz/core --filter @ticketz/storage --filter @ticketz/integrations run typecheck
-```
+O job `build`/`test` de `.github/workflows/ci.yml` executa os mesmos passos; não faça deploy de um commit com CI vermelho.
 
-Os dois últimos comandos garantem que os pacotes de domínio (`@ticketz/core`), persistência (`@ticketz/storage`) e integrações (`@ticketz/integrations`) gerem artefatos consistentes **antes** de qualquer build da API. A geração limpa vem primeiro para produzir as declarações e, em seguida, o `typecheck` valida os tipos (`TS6307`, `TS2307`, etc.) já com o contexto completo, evitando surpresas em produção.
+### 1. Deploy com Docker Compose
 
 ```bash
-pnpm --filter @ticketz/core build
-pnpm --filter @ticketz/core typecheck
-```
-
-O primeiro comando executa o bundle e recompila apenas as declarações TypeScript necessárias para o pacote, garantindo que os contratos de domínio ativos permaneçam sincronizados. Na sequência, o `typecheck` roda o `tsc --noEmit` e confirma que os tipos usados pelos serviços (`common/types.ts` e demais contratos consumidos pelo core) não geram o erro `TS6307` durante o pipeline.
-
-### 1. Deploy Automatizado
-
-Use o script de deploy incluído:
-
-```bash
-# Dar permissão de execução
-chmod +x scripts/deploy.sh
-
-# Executar deploy
-./scripts/deploy.sh
-```
-
-### 2. Deploy Manual
-
-Se preferir fazer manualmente:
-
-```bash
-# Build das imagens
+# Build das imagens (API, migrate, broker e web)
 docker compose -f docker-compose.prod.yml build
 
-# Iniciar banco de dados
-docker compose -f docker-compose.prod.yml up -d postgres redis
-
-# Aguardar banco ficar pronto
-sleep 30
-
-# Executar migrações (imagem one-off do alvo `migrate`, na rede do Compose)
-docker build -f apps/api/Dockerfile --target migrate -t ticketz-api-migrate .
-docker run --rm --network "$(basename "$PWD")_ticketz-network" \
-  -e DATABASE_URL="postgresql://USUARIO:SENHA@postgres:5432/BANCO" \
-  -e DATABASE_DIRECT_URL="postgresql://USUARIO:SENHA@postgres:5432/BANCO" \
-  ticketz-api-migrate
-
-# Iniciar todos os serviços
+# Sobe tudo na ordem certa: postgres/redis saudáveis → migrate (prisma migrate deploy) → API → web
 docker compose -f docker-compose.prod.yml up -d
+
+# Conferir que a migração terminou com código 0
+docker compose -f docker-compose.prod.yml ps -a migrate
+docker compose -f docker-compose.prod.yml logs migrate
 ```
 
-#### Imagens Docker (API e Web)
+O serviço `migrate` (alvo `migrate` do `apps/api/Dockerfile`) roda `pnpm run db:migrate:deploy` e termina; a API só inicia quando ele sai com sucesso (`service_completed_successfully`). Se a migração falhar, o `up` termina com erro e a API nova não é iniciada; corrija e rode de novo. Para aplicar só as migrações: `docker compose -f docker-compose.prod.yml run --rm migrate`.
 
-As duas imagens são construídas a partir da **raiz** do monorepo (o `.dockerignore` da raiz mantém `node_modules`, `dist`, `.env*` e cópias `* 2` do iCloud fora do contexto):
+Postgres e Redis ficam publicados apenas em `127.0.0.1` do host, e o broker não publica porta (só a API o acessa pela rede interna).
+
+#### Imagens Docker
+
+As imagens são construídas a partir da **raiz** do monorepo (o `.dockerignore` da raiz mantém `node_modules`, `dist`, `.env*`, o estado local do broker (`apps/whatsapp-broker/data`) e cópias `* 2` do iCloud fora do contexto):
 
 | Imagem | Comando | Runtime |
 | --- | --- | --- |
 | API | `docker build -f apps/api/Dockerfile -t ticketz-api .` | `node:22.22.2-bookworm-slim`, usuário `node`, `node dist/server.mjs` na porta `4000`, healthcheck em `/ready` |
 | Migrações | `docker build -f apps/api/Dockerfile --target migrate -t ticketz-api-migrate .` | workspace completo; executa `pnpm run db:migrate:deploy` |
 | Web | `docker build -f apps/web/Dockerfile -t ticketz-web --build-arg VITE_API_URL=... .` | `nginx-unprivileged` (uid 101) na porta **8080**, `/health` |
+| Broker WhatsApp | `docker build -f apps/whatsapp-broker/Dockerfile -t leadengine-whatsapp-broker .` | `node:22.22.2-bookworm-slim`, usuário `node`, `node dist/index.mjs` na porta `4100`, `/health`, estado em `/data` (volume) |
 
 - pnpm 9.12.3 vem do `packageManager` via Corepack e a instalação usa `pnpm install --frozen-lockfile`.
 - A imagem da API contém só as dependências de produção (`pnpm deploy --prod`), o cliente Prisma gerado e o bundle. Diretórios graváveis: `/app/logs`, `/app/uploads` e `/app/data` (`POLL_METADATA_STORE_PATH=/app/data/poll-metadata.json`). Com bind mounts em Linux, dê permissão de escrita ao uid `1000`.
 - As variáveis `VITE_*` do frontend são **build args** (entram no bundle); defini-las no runtime não tem efeito. Sem `VITE_API_URL` o app usa a mesma origem e o nginx encaminha `/api/` e `/socket.io/` para `API_UPSTREAM` (padrão `http://api:4000`, resolvido via DNS do Docker em `NGINX_RESOLVER=127.0.0.11`).
 - A porta do container web passou de 80 para 8080 (nginx sem root); os arquivos Compose já publicam `5173:8080` (dev) e `${WEB_PORT:-80}:8080` (prod).
+- **Broker WhatsApp**: os dois arquivos Compose sobem o serviço `whatsapp-broker` (`apps/whatsapp-broker/Dockerfile`, contexto na raiz, porta `4100`, healthcheck em `/health`) com as sessões no volume `whatsapp_broker_data` (`/data`). Em produção ele não publica porta: só a API o acessa pela rede interna (`WHATSAPP_BROKER_URL=http://whatsapp-broker:4100`). Defina `WHATSAPP_BROKER_API_KEY`, `WHATSAPP_WEBHOOK_HMAC_SECRET` e, se quiser uma chave separada para os webhooks, `WHATSAPP_WEBHOOK_API_KEY`; o Compose repassa os mesmos valores ao broker (`BROKER_*`). Detalhes em `apps/whatsapp-broker/README.md`.
 
-### 3. Deploy no Render.com
-
-O ambiente da Render deve ser dividido em **dois serviços**: a API (serviço Node) e o frontend (serviço Static Site). Essa separação garante builds mais rápidos, isolamento de falhas e políticas de escalonamento independentes.
-
-#### Serviço Node (API)
-
-| Campo | Valor |
-| --- | --- |
-| Build Command | `bash scripts/build-api-render.sh` |
-| Start Command | `NODE_ENV=production NODE_OPTIONS="--max-old-space-size=320" node apps/api/dist/server.mjs` |
-| Node version | Defina `NODE_VERSION=22.22.2` (ou deixe o Render ler o `.node-version`/`.nvmrc`; o `package.json` exige `>=22.12 <23`) |
-
-- **Cache**: habilite o diretório `./.pnpm-store` no menu de _Build Cache_ da Render. Os scripts já exportam `PNPM_STORE_PATH=.pnpm-store`, portanto a restauração será automática entre deploys.
-- **Migrações**: utilize um _background worker_ ou _job manual_ com `pnpm run db:migrate:deploy` antes de promover novas releases. O script aplica `prisma migrate deploy` com limite de conexões (1 por padrão) e repetirá automaticamente em caso de saturação temporária do Postgres.
-- **Health check**: configure `Path = /healthz`, `Timeout = 30s` e `Interval = 60s` para evitar reinícios agressivos.
-
-Variáveis de ambiente (além das já mencionadas na seção de configuração geral):
-
-- `DATABASE_URL`
-- `NODE_ENV=production`
-- `PRISMA_CLIENT_ENGINE_TYPE=binary` (opcional, acelera cold start)
-- `PRISMA_MIGRATE_MAX_ATTEMPTS` (opcional, padrão `5`) e `PRISMA_MIGRATE_RETRY_DELAY_MS` (opcional, padrão `5000`) para ajustar as tentativas automáticas do script de migração
-- `PRISMA_MIGRATE_ENGINE_MAX_DATABASE_CONNECTIONS` (opcional, padrão `1`) para limitar o número de conexões simultâneas usadas pelo engine do Prisma durante o deploy das migrações
-- `PORT` (opcional; o Render define automaticamente, mas mantenha-a visível para debugging)
-- `LOG_LEVEL` (opcional, padrão `info`)
-- `JWT_SECRET`, `POSTGRES_PASSWORD`, `REDIS_URL`, etc.
-
-> ℹ️ O script `build-api-render.sh` executa `pnpm run doctor` e o `build` da API, garantindo que todos os pacotes compartilhados sejam verificados antes do bundle final (`tsup`).
-
-#### Serviço Static (Frontend)
-
-| Campo | Valor |
-| --- | --- |
-| Build Command | `bash scripts/build-web-render.sh` |
-| Publish Directory | `apps/web/dist` |
-
-- **Rewrites**: adicione `/* -> /index.html` caso utilize o modo SPA (padrão).
-- **Cache**: habilite também o diretório `./.pnpm-store` para reaproveitar o cache entre builds do frontend.
-- **Variáveis**: defina `VITE_API_URL`, `VITE_WS_URL`, `VITE_AUTH_PROVIDER`, `VITE_DEFAULT_TENANT_HINT`, `VITE_AUTH_PREFILL_EMAIL` e `VITE_AUTH_PREFILL_PASSWORD` (opcional). Use `VITE_AUTH_PROVIDER=invite` para exibir o link do portal público.
-
-> ⚠️ Se o **WhatsApp Broker** também estiver hospedado no Render, inclua/reveja as rotas permitidas para aceitar `POST /instances/:id/pair` (ou o fallback `POST /instances/:id/request-pairing-code`). A API passa a utilizar esses endpoints para iniciar o pareamento e solicitar novos QR Codes; certifique-se de que o serviço do broker esteja atualizado para respondê-los.
-
-#### Variáveis de ambiente obrigatórias no Render
-
-Além das variáveis já definidas na seção de configuração (como `DATABASE_URL`, `JWT_SECRET`, `VITE_API_URL`, etc.), configure explicitamente no Render:
-
-- **Serviço da API**
-  - `JWT_SECRET`, `POSTGRES_PASSWORD`, `DATABASE_URL` (ou parâmetros individuais), `REDIS_URL` (quando aplicável).
-  - `ONBOARDING_INVITE_EMAIL_FROM`, `ONBOARDING_INVITE_SMS_SENDER`, `ONBOARDING_PORTAL_BASE_URL` apontando para a URL pública do frontend (`https://app.seudominio.com/onboarding`).
-  - Garanta que exista um operador demo com e-mail/senha conhecidos rodando `pnpm --filter @ticketz/api db:seed` após provisionar o banco ou criando o usuário manualmente.
-- **Serviço Web (frontend)**
-  - `VITE_API_URL`: URL pública da API (ex.: `https://api.seudominio.com`).
-  - `VITE_WS_URL`: host usado pelo Socket.IO público.
-  - `VITE_AUTH_PROVIDER`: `internal` (padrão) ou `invite` para expor o CTA "Iniciar onboarding guiado".
-  - `VITE_DEFAULT_TENANT_HINT`: tenant sugerido no formulário de login.
-  - `VITE_AUTH_PREFILL_EMAIL` e `VITE_AUTH_PREFILL_PASSWORD`: pré-preenchimento opcional para ambientes de QA.
-  - (Opcional) `VITE_API_AUTH_TOKEN`: token JWT estático usado apenas como fallback caso nenhuma sessão seja gerada no navegador.
-
-> 🔐 Caso prefira não armazenar a senha do operador em variáveis do Render, gere manualmente um JWT válido com o comando `pnpm --filter @ticketz/api exec ts-node scripts/generate-jwt.ts --email operador@exemplo.com` e preencha o valor em `VITE_API_AUTH_TOKEN`. Sem o token ou o usuário seedado, o modal de autenticação não conseguirá criar a sessão demo.
-
-### 4. Railway (API via nixpacks)
+### 2. Railway (API via nixpacks)
 
 O serviço da API no Railway é construído pelo `nixpacks.toml` da raiz:
 
@@ -231,11 +145,44 @@ Por que o arquivo mudou (nov/2026):
 
 - O `package.json` raiz exige `node >=22.12 <23` e `pnpm 9.12.3` com `engine-strict=true`. A configuração anterior (`nixPkgs = ['nodejs-20_x', 'pnpm']`) entregava, no nixpacks 1.41, Node **20.18.1** e o pnpm do nixpkgs (**9.15.x**); as duas versões faziam o `pnpm install` abortar com `ERR_PNPM_UNSUPPORTED_ENGINE`. O pnpm exato vem do Corepack, como o provider Node do nixpacks já faz por padrão quando existe `packageManager`.
 - **Node 22 (nov/2026)**: o Node 20 saiu de suporte (EOL em abr/2026) e o AWS SDK v3 exige Node 22 a partir de jan/2027. O archive `01fbdeef22b76df85ea168fbfe1bfd9e63681b30` (nixpkgs-unstable, 23/abr/2026) tem `nodejs_22 = 22.22.2`, a mesma versão do `.nvmrc` e das imagens Docker. Como foi verificado: o `pkgs/development/web/nodejs/v22.nix` desse commit declara `version = "22.22.2"` com `sha256 = b6bedd3a…3132`, igual ao `node-v22.22.2.tar.xz` do `SHASUMS256.txt` oficial do nodejs.org; o commit é ancestral de `nixpkgs-unstable`; e as saídas `x86_64-linux` (`/nix/store/6x6v11xjf0psckgqmyhfyhw9bdma0rn6-nodejs-22.22.2`) e `aarch64-linux` estão no `cache.nixos.org` (narinfo 200), então o Railway baixa o binário em vez de compilar. O archive padrão do nixpacks 1.41 para Node 22 (`e6f23dc0…`) traz 22.14.0.
-- Para atualizar o patch do Node: mude `.nvmrc`, `.node-version`, `ARG NODE_VERSION` dos dois Dockerfiles e escolha um commit do nixpkgs com a mesma versão (ex.: `curl "https://search.devbox.sh/v1/resolve?name=nodejs&version=<versão>"` devolve um commit com binário em cache; confira o `v22.nix` do commit).
+- Para atualizar o patch do Node: mude `.nvmrc`, `.node-version`, `ARG NODE_VERSION` dos três Dockerfiles (`apps/api`, `apps/web`, `apps/whatsapp-broker`) e escolha um commit do nixpkgs com a mesma versão (ex.: `curl "https://search.devbox.sh/v1/resolve?name=nodejs&version=<versão>"` devolve um commit com binário em cache; confira o `v22.nix` do commit).
 - `openssl` voltou à lista: o provider o adiciona automaticamente para projetos com Prisma, mas uma lista `nixPkgs` própria o remove.
 - Saíram os `echo`/`grep` de depuração e o `cat CACHE_BUSTER`; o `ls` do bundle virou desnecessário (o build falha se o `tsup` falhar).
 - **Não** é preciso rodar `build:libs` antes do build da API: o `tsup` empacota `@ticketz/{core,shared,storage,contracts,wa-contracts}` a partir do código-fonte (pelos `paths` do `apps/api/tsconfig.json`) e `@leadengine/wa-status` é compilado no `postinstall`. Validado com um clone limpo: build com os comandos acima, `node apps/api/dist/server.mjs` respondendo `/ready` 200 e login (consulta ao Postgres via Prisma) 200.
 - Migrações continuam fora do build: rode `pnpm run db:migrate:deploy` (pre-deploy command ou job manual) antes de promover a release.
+
+### 3. Railway: broker WhatsApp (Dockerfile + volume)
+
+O broker é um serviço próprio no mesmo projeto do Railway, construído pelo `apps/whatsapp-broker/Dockerfile` (o `nixpacks.toml` da raiz é só da API):
+
+1. **Novo serviço** a partir do mesmo repositório/branch. *Root Directory* = raiz do repositório (o Dockerfile copia o lockfile e o workspace da raiz) e variável `RAILWAY_DOCKERFILE_PATH=apps/whatsapp-broker/Dockerfile`.
+2. **Volume** montado em `/data` no serviço do broker, **antes** do primeiro QR. Sem volume, cada deploy/restart desconecta os números.
+3. **Variáveis do broker**:
+   - `BROKER_API_KEY` (igual a `WHATSAPP_BROKER_API_KEY` da API) e `BROKER_WEBHOOK_HMAC_SECRET` (igual a `WHATSAPP_WEBHOOK_HMAC_SECRET`); `BROKER_WEBHOOK_API_KEY` só se a API usar `WHATSAPP_WEBHOOK_API_KEY` diferente. Prefira *reference variables* (`${{api.WHATSAPP_BROKER_API_KEY}}`) para não duplicar segredos.
+   - `BROKER_DATA_DIR=/data` (já é o padrão da imagem), `PORT=4100`, `HOST=::` (a rede privada do Railway usa IPv6; `::` aceita IPv4 e IPv6).
+   - `RAILWAY_RUN_UID=0`: o Railway monta volumes como `root` e a imagem roda como `node`; sem isso o broker não consegue gravar em `/data`.
+   - `NODE_ENV=production`.
+4. **Rede**: não gere domínio público para o broker. A API o acessa pela rede privada: `WHATSAPP_BROKER_URL=http://<serviço-do-broker>.railway.internal:4100`.
+5. **Healthcheck**: *Healthcheck Path* = `/health` (o Railway ignora o `HEALTHCHECK` do Dockerfile). **Réplicas = 1** (serviço com volume não escala e duas sessões com as mesmas credenciais se derrubam).
+6. **Variáveis da API**: `WHATSAPP_BROKER_URL` (acima), `WHATSAPP_BROKER_API_KEY`, `WHATSAPP_WEBHOOK_HMAC_SECRET`, `WHATSAPP_WEBHOOK_API_KEY` (opcional) e `WHATSAPP_BROKER_WEBHOOK_URL` = URL que o broker usa para entregar eventos na API — a interna (`http://<serviço-da-api>.railway.internal:<PORT da API>/api/integrations/whatsapp/webhook`, com a API escutando em `::`) ou a pública (`https://<domínio-da-api>/api/integrations/whatsapp/webhook`). A API envia essa URL ao broker na criação de cada instância.
+
+> Cache mounts e `VOLUME` no Dockerfile: o builder do Railway exige que o `id` de cada `RUN --mount=type=cache` comece com `s/<service id>-` e não aceita a instrução `VOLUME` (o volume é configurado no painel). Confira o build do broker no primeiro deploy; se falhar por isso, ajuste o Dockerfile antes de seguir.
+
+### 4. Ordem de deploy de uma release (Railway)
+
+1. **CI verde** no commit (build, ratchet de tipos e testes de API, web e broker).
+2. **Backup do banco** (snapshot do Postgres no Railway ou `pg_dump`).
+3. **Migração** com as URLs de produção: `pnpm run db:migrate:deploy` (exige `DATABASE_URL` e `DATABASE_DIRECT_URL`), ou como *Pre-deploy Command* do serviço da API. As migrações desta base são aditivas (ex.: `20270301000100_outreach_guardrails` só cria tipos, tabelas e duas colunas com default em `contacts`), então a versão anterior da API continua funcionando com o schema novo — aplicar antes do código é seguro.
+4. **Broker**: deploy e `/health` verde (primeira vez: passos da seção 3).
+5. **API**: atualizar as variáveis `WHATSAPP_*` e fazer o deploy; conferir `/ready` e `/healthz` (bloco `whatsapp.runtime`).
+6. **Web**: deploy (variáveis `VITE_*` exigem novo build).
+7. **Validação**: conectar um número por QR em **/channels**, mandar e receber uma mensagem e fazer *redeploy* do broker: a instância deve voltar `connected` **sem** pedir QR (prova de que o volume está montado).
+
+### 5. Rollback
+
+- **API / web**: *Redeploy* do deployment anterior no Railway (ou `git revert` + deploy). Não é preciso desfazer a migração: o schema novo é compatível com o código anterior.
+- **Broker**: *Redeploy* do deployment anterior; o volume é mantido e os números continuam pareados. **Nunca** apague o volume para "resetar" (desconecta todos os números). Para desligar o WhatsApp na API sem mexer no broker, remova `WHATSAPP_BROKER_URL`/`WHATSAPP_BROKER_API_KEY`: as rotas passam a responder `503 WHATSAPP_NOT_CONFIGURED`.
+- **Banco** (último recurso, depois do rollback do código): o `migration.sql` de cada migração traz o SQL de reversão comentado no final; execute-o manualmente e apague a linha correspondente em `_prisma_migrations`. Os dados gravados nas tabelas novas são perdidos.
 
 ### 👤 Provisionar operadores via onboarding
 
@@ -264,12 +211,15 @@ curl http://localhost:4000/healthz
 
 # Testar Frontend
 curl http://localhost/health
+
+# Testar o broker WhatsApp (sem porta publicada: pela rede interna)
+docker compose -f docker-compose.prod.yml exec whatsapp-broker \
+  node -e "fetch('http://127.0.0.1:4100/health').then(r=>r.text()).then(console.log)"
 ```
 
 ### 3. Validar Integração WhatsApp
 
-Após configurar o broker HTTP (URL, API key e variáveis relacionadas) e finalizar o deploy, valide os fluxos principais:
-Após configurar o broker HTTP (variáveis `WHATSAPP_BROKER_*` e webhook) e finalizar o deploy, valide os fluxos principais:
+Após configurar o broker (variáveis `WHATSAPP_BROKER_*` e webhook) e finalizar o deploy, valide os fluxos principais:
 
 ```bash
 curl -H "x-tenant-id: <TENANT_ID>" http://localhost:4000/api/integrations/whatsapp/instances
@@ -282,14 +232,19 @@ Os retornos devem refletir os dados reais do broker, sem recorrer ao QR de fallb
 Para validar o pipeline completo (webhook → Socket.IO → persistência) execute o smoke test automatizado:
 
 ```bash
-API_URL="https://ticketzapi-production.up.railway.app" \
+API_URL="http://localhost:4000" \
 WHATSAPP_WEBHOOK_API_KEY="<API_KEY>" \
+WHATSAPP_WEBHOOK_HMAC_SECRET="<SEGREDO_HMAC>" \
+WHATSAPP_WEBHOOK_ENFORCE_SIGNATURE=true \
+ACCESS_TOKEN="<JWT_DO_OPERADOR>" \
 TENANT_ID="demo-tenant" \
 INSTANCE_ID="alan" \
 pnpm test:whatsapp
 ```
 
-O script `scripts/whatsapp-smoke-test.ts` envia um evento inbound sintético, aguarda `messages.new` e confirma a mensagem via REST. Caso necessário, utilize `pnpm exec tsx scripts/replay-baileys-log.ts` para reproduzir logs reais do connector Baileys diretamente no webhook HTTP.
+Contra uma API em produção a assinatura é obrigatória: sem `WHATSAPP_WEBHOOK_HMAC_SECRET` + `WHATSAPP_WEBHOOK_ENFORCE_SIGNATURE=true` o script envia o webhook sem assinatura e recebe 401.
+
+O script `scripts/whatsapp-smoke-test.ts` envia um evento inbound sintético, aguarda `messages.new` e confirma a mensagem via REST. Caso necessário, utilize `pnpm exec tsx scripts/replay-baileys-log.ts` para reproduzir logs reais do broker WhatsApp diretamente no webhook HTTP.
 
 ## 🔒 SSL/HTTPS (Recomendado)
 
@@ -361,6 +316,7 @@ docker compose -f docker-compose.prod.yml logs -f
 
 # Ver logs específicos
 docker compose -f docker-compose.prod.yml logs api
+docker compose -f docker-compose.prod.yml logs whatsapp-broker
 docker compose -f docker-compose.prod.yml logs web
 docker compose -f docker-compose.prod.yml logs postgres
 ```
@@ -383,24 +339,26 @@ free -h
 ### 1. Atualizar Código
 
 ```bash
-# Fazer backup
-./scripts/deploy.sh --skip-backup
-
-# Puxar atualizações
+# Fazer backup (seção abaixo) e puxar atualizações
 git pull origin main
 
-# Rebuild e redeploy
-./scripts/deploy.sh
+# Rebuild e redeploy: o serviço `migrate` aplica as migrações novas antes de a API reiniciar
+docker compose -f docker-compose.prod.yml build
+docker compose -f docker-compose.prod.yml up -d
 ```
 
 ### 2. Backup Manual
 
 ```bash
 # Backup do banco
-docker compose -f docker-compose.prod.yml exec postgres pg_dump -U ticketz_user -d ticketz_prod > backup_$(date +%Y%m%d_%H%M%S).sql
+docker compose -f docker-compose.prod.yml exec -T postgres sh -c 'pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB"' > backup_$(date +%Y%m%d_%H%M%S).sql
 
 # Backup dos uploads
 tar -czf uploads_backup_$(date +%Y%m%d_%H%M%S).tar.gz uploads/
+
+# Backup das sessões do broker WhatsApp (volume whatsapp_broker_data). Contém credenciais: guarde cifrado.
+docker run --rm -v "$(basename "$PWD")_whatsapp_broker_data:/data:ro" -v "$PWD:/backup" alpine \
+  tar -czf /backup/whatsapp_broker_data_$(date +%Y%m%d_%H%M%S).tar.gz -C /data .
 ```
 
 ## 🆘 Troubleshooting
@@ -422,7 +380,7 @@ docker compose -f docker-compose.prod.yml config
 docker compose -f docker-compose.prod.yml ps postgres
 
 # Testar conexão
-docker compose -f docker-compose.prod.yml exec postgres psql -U ticketz_user -d ticketz_prod -c "SELECT 1;"
+docker compose -f docker-compose.prod.yml exec postgres sh -c 'psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c "SELECT 1;"'
 ```
 
 **API não responde:**

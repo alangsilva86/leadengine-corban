@@ -1,30 +1,17 @@
 # Feature toggles em produção
 
-Este diretório centraliza variáveis de ambiente utilizadas pelos serviços de deploy. A flag `FEATURE_DEBUG_WHATSAPP` controla a
-exposição das rotas `/api/debug/wa` na API e do menu "Debug WhatsApp" na aplicação web.
+Os modelos de variáveis ficam em `apps/api/.env.example` e `apps/whatsapp-broker/.env.example`. A flag `FEATURE_DEBUG_WHATSAPP` controla a
+exposição das rotas `/api/debug/wa` na API. Na aplicação web, a aba de diagnóstico do WhatsApp depende de
+`VITE_ENABLE_DIAGNOSTICS=true` (`apps/web/src/lib/features.js`), que é variável de build do Vite.
 
-## Como habilitar sem rebuild (Railway)
+## Como habilitar sem rebuild
 
-1. Acesse o serviço correspondente (API ou Web) no painel do Railway.
-2. Abra a aba **Variables** e localize `FEATURE_DEBUG_WHATSAPP`.
+1. Abra a configuração de variáveis de ambiente do serviço da API na plataforma de hospedagem (ou o `.env` usado pelo Docker Compose).
+2. Localize `FEATURE_DEBUG_WHATSAPP`.
 3. Ajuste o valor para `true` para habilitar ou `false` para ocultar as ferramentas de debug.
-4. Clique em **Save** e, se necessário, force um restart suave do serviço (não é preciso rebuild; o container lê a variável no
-   boot).
+4. Salve e reinicie o serviço (não é preciso rebuild; a API lê a variável no boot).
 
-> 💡 A aplicação web lê as variáveis expostas via `window.process.env`, portanto basta reiniciar o serviço estático para que o
-> novo valor seja disponibilizado aos navegadores após um refresh.
-
-## Railway CLI
-
-Caso prefira utilizar a CLI do Railway:
-
-```bash
-railway variables set FEATURE_DEBUG_WHATSAPP=true --service ticketzapi-production
-railway variables set FEATURE_DEBUG_WHATSAPP=true --service leadengine-corban-web
-```
-
-Substitua `true` por `false` para desativar. Nenhum rebuild é disparado; apenas um restart rápido do container é recomendado para
-propagar o novo valor.
+> 💡 `VITE_ENABLE_DIAGNOSTICS` entra no bundle durante o build do frontend: alterá-la exige um novo build da imagem/serviço web.
 
 ## Fluxo automatizado de convites
 

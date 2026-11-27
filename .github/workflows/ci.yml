@@ -54,6 +54,11 @@ jobs:
         run: pnpm run test:api
       - name: Testes do web
         run: pnpm run test:web
+      # Typecheck inclui os testes (tsconfig.test.json); o Baileys é simulado, nenhum teste conecta ao WhatsApp.
+      - name: Tipos e testes do broker WhatsApp
+        run: |
+          pnpm --filter @leadengine/whatsapp-broker run typecheck
+          pnpm run test:broker
   corban-pilot:
     runs-on: ubuntu-24.04
     services:

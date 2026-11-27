@@ -148,15 +148,23 @@ check_resources() {
 check_external_apis() {
     log_info "Verificando conectividade com APIs externas..."
     
+    # URLs vêm do ambiente (mesmas variáveis da API); sem valor, a verificação é pulada.
+    local lead_engine_url="${LEAD_ENGINE_BROKER_BASE_URL:-${LEAD_ENGINE_BASE_URL:-}}"
+    local lead_engine_credit_url="${LEAD_ENGINE_CREDIT_BASE_URL:-}"
+
     # Lead Engine
-    if curl -f -s --max-time $TIMEOUT "https://lead-engine-production.up.railway.app" > /dev/null; then
+    if [ -z "$lead_engine_url" ]; then
+        log_info "LEAD_ENGINE_BASE_URL não definida; verificação do Lead Engine pulada"
+    elif curl -f -s --max-time $TIMEOUT "$lead_engine_url" > /dev/null; then
         log_success "Lead Engine está acessível"
     else
         log_warning "Lead Engine não está acessível"
     fi
-    
+
     # Lead Engine Credit
-    if curl -f -s --max-time $TIMEOUT "https://lead-engine-credit-production.up.railway.app" > /dev/null; then
+    if [ -z "$lead_engine_credit_url" ]; then
+        log_info "LEAD_ENGINE_CREDIT_BASE_URL não definida; verificação do Lead Engine Credit pulada"
+    elif curl -f -s --max-time $TIMEOUT "$lead_engine_credit_url" > /dev/null; then
         log_success "Lead Engine Credit está acessível"
     else
         log_warning "Lead Engine Credit não está acessível"

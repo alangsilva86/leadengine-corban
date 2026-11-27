@@ -33,6 +33,13 @@
 **/*.log
 **/sessions
 **/uploads
+# Estado do broker WhatsApp (credenciais das sessões): nunca entra em imagem
+apps/whatsapp-broker/data
+**/data/instances
+# Backups do DEPLOY_GUIDE.md (banco e sessões do broker): o alvo `migrate` copia o workspace inteiro
+**/backup_*.sql
+**/*_backup_*.tar.gz
+**/whatsapp_broker_data_*.tar.gz
 
 # Cópias de conflito do iCloud Drive ("arquivo 2.ts", "pasta 2/")
 **/* [0-9]

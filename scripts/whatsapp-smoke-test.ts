@@ -7,12 +7,15 @@
  *  - INSTANCE_ID
  * Optional:
  *  - WHATSAPP_WEBHOOK_API_KEY (obrigatório no modo http)
+ *  - WHATSAPP_WEBHOOK_HMAC_SECRET + WHATSAPP_WEBHOOK_ENFORCE_SIGNATURE=true (obrigatórios contra uma API com
+ *    NODE_ENV=production, que rejeita webhooks sem assinatura; mesmo segredo configurado na API)
+ *  - ACCESS_TOKEN (JWT de um operador; consulta tickets via REST e habilita o teste de envio)
  *  - TEST_PHONE (defaults to +5511999999999)
  *  - TEST_NAME (defaults to "QA Bot")
  *  - MESSAGE_TEXT (custom text for the inbound payload)
  *
  * Usage:
- *   API_URL="https://ticketzapi-production.up.railway.app" \
+ *   API_URL="http://localhost:4000" \
  *   WHATSAPP_WEBHOOK_API_KEY="..." \
  *   TENANT_ID="demo-tenant" \
  *   INSTANCE_ID="alan" \
