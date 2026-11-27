@@ -1,146 +1,84 @@
-# WhatsApp Broker Contracts & Delivery Plan
+# Contrato API ↔ broker WhatsApp
 
-## Runtime transport interface
+O broker WhatsApp é o pacote interno `apps/whatsapp-broker` (`@leadengine/whatsapp-broker`): Baileys com pareamento por QR code, porta `4100`, sessões em disco (`BROKER_DATA_DIR`, volume `/data` no Docker). A API e o broker só conversam por HTTP:
 
-- `apps/api/src/config/whatsapp-config.ts` concentra variáveis do broker e garante transporte exclusivamente HTTP (não há modo configurável).
-- `/healthz` publica o status do transporte WhatsApp via `apps/api/src/health.ts`, exibindo apenas dados do broker (circuit breaker, endpoints e timeouts) ao invés de um bloco de modo fixo.
-- O circuito de configuração em `apps/api/src/routes/integrations.ts` retorna `503 WHATSAPP_NOT_CONFIGURED` quando credenciais obrigatórias estão ausentes, evitando tráfego inválido.
-- `WHATSAPP_MODE` foi removido e ignorado; remova de ambientes legados para evitar ruído operacional.
-- O circuito de configuração em `apps/api/src/routes/integrations.ts` retorna `503 WHATSAPP_NOT_CONFIGURED` quando a configuração HTTP está incompleta ou inválida, evitando tráfego indevido.
-- Não há alternância entre modos: a aplicação opera exclusivamente com o broker HTTP e exige apenas a revisão das credenciais/URLs em caso de incidente.
+- **API → broker**: chamadas REST com `X-API-Key`, configuradas por `WHATSAPP_BROKER_URL` + `WHATSAPP_BROKER_API_KEY`.
+- **broker → API**: eventos no webhook `POST /api/integrations/whatsapp/webhook`.
 
-## Inbound Contract
+Como rodar o broker e suas variáveis `BROKER_*`: [`apps/whatsapp-broker/README.md`](../apps/whatsapp-broker/README.md). O código da API é a fonte da verdade; este documento resume o que ele espera, com os arquivos de referência.
 
-O pipeline inbound foi consolidado: todo evento chega por `/api/integrations/whatsapp/webhook`, é normalizado e persiste imediatamente (`apps/api/src/features/whatsapp-inbound/routes/webhook-controller.ts`), emitindo `messages.new` em tempo real.
+## Configuração na API
 
-- Event envelope validated via `BrokerInboundEventSchema` (ingest) e `BrokerWebhookInboundSchema` (webhook).
-- Authentication: every call must send `Authorization: Bearer <token>` (legacy `X-Authorization` still accepted) **and** include the tenant (`X-Tenant-Id` header or a `tenantId` claim inside the bearer token). The broker secret still travels via `X-API-Key` when configured.
-- Required fields: `id`, `type='MESSAGE_INBOUND'`, `instanceId`, and payload with `contact`, `message`, `metadata`.
-- Timestamp handling: accepts ISO string or epoch (seconds/ms) and normalises to ISO before ingestion; cursor optional.
-- Contact attributes downstream: `phone`, `name`, `document`, `registrations`, `avatarUrl`, `pushName` (all nullable); additional keys preserved via metadata if broker expands payload.
-- When `name` is absent we fallback to `pushName` before persisting/updating the contact record, ensuring UI cards display the expected WhatsApp display name.
-- Message object stays free-form but must be a JSON object; raw Baileys payload forwarded intact for normaliser/tests.
+- `apps/api/src/config/whatsapp-config.ts` lê as variáveis. O WhatsApp só fica habilitado com `WHATSAPP_BROKER_URL` e `WHATSAPP_BROKER_API_KEY`; sem elas as rotas de `apps/api/src/routes/integrations/` respondem `503 WHATSAPP_NOT_CONFIGURED`.
+- `WHATSAPP_BROKER_WEBHOOK_URL` (padrão `http://localhost:4000/api/integrations/whatsapp/webhook`; no Compose, `http://api:4000/...`) é enviada ao broker na criação de cada instância.
+- O webhook é validado com `WHATSAPP_WEBHOOK_API_KEY` (padrão: `WHATSAPP_BROKER_API_KEY`) e `WHATSAPP_WEBHOOK_HMAC_SECRET`. No broker os valores equivalentes são `BROKER_API_KEY`, `BROKER_WEBHOOK_API_KEY` e `BROKER_WEBHOOK_HMAC_SECRET` e precisam ser iguais. Com `NODE_ENV=production` (padrão da imagem Docker do broker) o broker não sobe sem `BROKER_WEBHOOK_HMAC_SECRET`, porque a API rejeitaria todos os webhooks (401).
+- O transporte é sempre HTTP: `WHATSAPP_MODE` foi removida e a API aborta o boot se ela existir (`apps/api/src/config/whatsapp.ts`). `/healthz` expõe o estado do transporte (`apps/api/src/health.ts`).
 
-### Sample
+## API → broker
 
-```json
-{
-  "id": "wamid-123",
-  "type": "MESSAGE_INBOUND",
-  "instanceId": "instance-42",
-  "timestamp": "2024-05-02T13:05:00.000Z",
-  "payload": {
-    "instanceId": "instance-42",
-    "timestamp": "2024-05-02T13:05:00.000Z",
-    "contact": {
-      "phone": "+5511999999999",
-      "name": "Maria",
-      "registrations": ["ABC123"]
-    },
-    "message": {
-      "conversation": "Oi!",
-      "imageMessage": {
-        "mimetype": "image/jpeg"
-      }
-    },
-    "metadata": {
-      "broker": "baileys",
-      "timestamp": 1714655100
-    }
-  }
-}
-```
+Cabeçalhos: `X-API-Key` (chave crua, sem `Bearer`), `Accept: application/json`, `X-Tenant-Id` + `?tenantId=` na listagem e na criação, `Idempotency-Key` nos envios. Timeout padrão de 15 s (`WHATSAPP_BROKER_TIMEOUT_MS`). Respostas 2xx devem ser JSON ou vazias (204); erros no formato `{ "error": { "code", "message" } }`.
 
-## Session store & ingestão direta
+| Rota no broker | Uso | Referência na API |
+| --- | --- | --- |
+| `GET /health` | checagem antes de listar instâncias | `services/whatsapp-broker-client.ts` (`checkHealth`) |
+| `GET /instances?tenantId=` | lista e status das instâncias do tenant | `listInstances` |
+| `POST /instances?tenantId=` com `{ name, id, instanceId, webhookUrl, verifyToken }` | cria a instância | `createInstance` |
+| `GET /instances/:id/qr.png`, `GET /instances/:id/status` | QR code e status | `getQrCode`, `getStatus` |
+| `POST /instances/:id/logout`, `POST /instances/:id/session/wipe` | desconecta / apaga a sessão | `disconnectInstance` |
+| `DELETE /instances/:id` | remove a instância | `deleteInstance` |
+| `POST /instances/:id/send-text` | envios `text`, `template`, `location`, `contact` | `features/whatsapp-transport/http-transport.ts` (`sendViaDirectRoutes`) |
+| `POST /instances/:id/send-media` | envios `image`, `video`, `document`, `audio` | idem |
+| `POST /instances/:id/media/download` | download de mídia inbound quando o CDN do WhatsApp falha (`directPath` do CDN ou URL `https://*.whatsapp.net`; outro destino → `400 INVALID_MEDIA_REQUEST`; `413 MEDIA_TOO_LARGE` acima de 100 MB; `504 MEDIA_DOWNLOAD_TIMEOUT` após 60 s; `502 MEDIA_DOWNLOAD_FAILED`) | `features/whatsapp-inbound/services/media-downloader.ts` |
 
-- O webhook persiste eventos imediatamente através de `ingestInboundWhatsAppMessage`, sem fila intermediária dentro da API.
-- Reprocessamentos devem reutilizar o payload recebido originalmente, disparando novamente o serviço de ingestão para reconstruir tickets/mensagens quando necessário.
-- O armazenamento de sessões Baileys foi removido junto com o modo sidecar; apenas o broker HTTP permanece ativo.
-- O runtime sidecar foi aposentado; não há mais dependência de volumes persistentes específicos para sessões Baileys dentro da API.
-- A API também não depende mais do pacote `@whiskeysockets/baileys`: a decifragem de mídia (`mediaKey`/`directPath`) e de votos de enquete (`encPayload`/`encIv` + `messageSecret`) é feita por `apps/api/src/lib/whatsapp-crypto` (ver o README do módulo). Os payloads do broker continuam no formato Baileys.
+Corpo dos envios: `{ sessionId, instanceId, to, type, previewUrl?, externalId?, metadata?, template?, location?, contact?, contacts? }` mais `text`/`message` (texto) ou `caption`/`message` e o objeto aninhado `media: { url, mimetype?, fileName? }` (mídia). Não existe `mediaUrl` plano no corpo enviado ao broker.
 
-### Baileys raw fallback
+Erros de envio do broker: `409 SESSION_NOT_CONNECTED`, `422 INVALID_TO`, `400 INVALID_PAYLOAD`, `502 RECIPIENT_LOOKUP_FAILED` e `502 SEND_FAILED` (o Baileys recusou/lançou erro no `sendMessage`; antes virava `500 INTERNAL_ERROR`). O broker não barra envios por restrição da conta: só expõe os sinais abaixo; quem decide é a API.
 
-When `WHATSAPP_RAW_FALLBACK_ENABLED=true`, the webhook accepts raw Baileys `WHATSAPP_MESSAGES_UPSERT` events and converts each incoming message to the standard `MESSAGE_INBOUND` envelope before enqueueing. Key rules:
+### Instância (resposta de `GET /instances`, `/status`, `/qr.png`, create)
 
-- Messages flagged as `key.fromMe`, `protocolMessage`, `historySyncNotification` or `messageStubType` are ignored and counted under `whatsapp_webhook_events_total{result="ignored",reason="raw_inbound_ignored"}`.
-- When the broker omits `payload.messages` or sends an empty array, the normaliser inspects `payload.raw.messages` (when present) to extract entries while preserving identifiers/timestamps from the envelope.
-- Contact data is derived from the event: `remoteJid` → sanitized phone, `pushName`/`notifyName` → display name, `key.participant` kept in `metadata.contact.participantJid` for group conversations. Groups are flagged with `metadata.contact.isGroup = true`.
-- Message typing covers `text`, `image`, `video`, `audio`, `document`, `buttons_response`, `list_response`, `poll` and `poll_choice`. Media payloads retain `mimetype`, `fileLength`, `fileName`, `caption`.
-- Quotes populate `message.quotedMessageId`/`quotedText` when `contextInfo` is present.
-- Metadata always includes:
-  - `metadata.source = 'raw_normalized'`
-  - `metadata.broker = { type: 'baileys', direction: 'inbound', normalized: true, messageType, owner?, source? }`
-  - `metadata.rawKey = { remoteJid, participant, jid, participantJid }` for debugging without storing the full payload.
-- Normalized events increment `whatsapp_webhook_events_total{result="accepted",reason="raw_inbound_normalized"}` e fluem direto pelo pipeline de ingestão, mantendo o fallback transparente para serviços downstream.
-- When brokers only provide the original Baileys envelope under `payload.raw`, the normaliser reuses `owner`, `source` and `timestamp` from that block and reads `payload.raw.messages` so that every message is still normalised with full context.
+Objeto **plano** — `findSessionPayloads` (`services/whatsapp-broker-client.ts`) trata qualquer objeto aninhado com `id`/`status`/`metadata` como outra instância, então nenhum campo é objeto. Além de `id`, `instanceId`, `name`, `tenantId`, `status`, `connected`, `phoneNumber`, `jid`, `qr`, `qrExpiresAt`, `createdAt`, `lastActivity`, `lastDisconnect` e `lastError`, o broker expõe os sinais da conta:
 
-## Outbound Contract
+| Campo | Tipo | Significado |
+| --- | --- | --- |
+| `restrictionActive` | boolean | Restrição de novos contatos do WhatsApp ("reachout timelock"; o 463 nos acks é o sintoma). |
+| `restrictionEndsAt` | ISO \| null | Fim da restrição. Sem expiração informada pelo servidor: agora + 60 s (como o WhatsApp Web); a API soma a margem dela. |
+| `restrictionType` | string \| null | `enforcementType` do WhatsApp (`DEFAULT`, `BIZ_QUALITY`, `BIZ_COMMERCE_VIOLATION_*`…). |
+| `newChatCapStatus` | `NONE` \| `FIRST_WARNING` \| `SECOND_WARNING` \| `CAPPED` \| null | Cota de conversas novas (`null` = nunca informada). |
+| `newChatQuotaTotal`, `newChatQuotaUsed` | number \| null | Cota e uso no ciclo. |
+| `newChatCycleEndsAt` | ISO \| null | Fim do ciclo da cota. |
+| `banReasonCode` | number \| null | `code` do nó `<failure>` no login (402: 101–106). |
+| `banEndsAt` | ISO \| null | Fim do banimento temporário (402: agora + `expire` segundos). |
+| `firstConnectedAt` | ISO \| null | Primeira conexão com as credenciais atuais; persistido no broker junto com a impressão digital das credenciais. Zerado em logout/wipe, recomeça quando as credenciais no `open` são outras (novo vínculo, reset interrompido) e é descartado no boot se não houver credenciais pareadas. A API aceita o valor como verdade: ele nunca sobrevive a um novo vínculo. |
 
-- Requests validated with `BrokerOutboundMessageSchema` inside `whatsappBrokerClient.sendMessage`.
-- Minimal required fields: `sessionId`/`instanceId`, `to`, `content`; `type` defaults to `text`.
-- Delivery always happens through `POST /instances/:id/send-text` with the normalised payload `{ sessionId, instanceId, to, type, message, text?, previewUrl?, externalId?, template?, location?, mediaUrl?, mimeType?, fileName?, metadata? }`. Even with the `send-text` suffix the endpoint accepts any supported `type` as long as the complementary fields are present.
-- O payload agora segue um contrato discriminado:
-  - `text` exige `payload.text` não vazio.
-  - Tipos de mídia (`image`, `video`, `document`, `audio`) requerem `mediaUrl` válido; `caption`, `mimeType` e `fileName` permanecem opcionais.
-  - `location` precisa de `location.latitude`/`location.longitude` (±90/±180) com `name`, `address` e `url` opcionais.
-  - `contact` aceita `fullName`, `organization`, e-mails e telefones (com `waId` opcional), mas valida que ao menos `vcard`, `phones`, `emails` ou `fullName` estejam presentes.
-  - `template` exige `template.namespace`, `template.name` e `template.language.code`, além de componentes estruturados (header/body/footer/button) com parâmetros `text`, `currency`, `date_time` (timestamp ou fallback) e mídia (`image`, `document`, `video`).
-  - `poll` utiliza `poll.question` + `poll.options` (mínimo dois itens) e continua sendo disparado via rota dedicada `POST /api/integrations/whatsapp/instances/:id/polls`.
-- Headers propagated automatically: `X-API-Key` from `WHATSAPP_BROKER_API_KEY` and `Idempotency-Key` from `metadata.idempotencyKey` (or the explicit function argument). There is no fallback to `/broker/**` routes nor environment toggles for legacy delivery modes.
-- Complementary operations use the official broker surface: `POST /instances` for creation, `GET /instances/:id/status` for connectivity, `POST /instances/:id/exists` to validate recipients, `GET /instances/:id/groups` for group listing and `GET /instances/:id/metrics` for usage dashboards.
-- Responses normalised via `BrokerOutboundResponseSchema`; `externalId` fallback maintained for idempotency.
+`lastError` ganhou `TEMPORARILY_BANNED` (402), `LOCKED` (403, antes `FORBIDDEN`) e `BANNED` (406): o broker não reconecta sozinho. No 402 nem o status/QR sobem a sessão antes de `banEndsAt`; no 403/406, no máximo uma tentativa sob demanda a cada 10 min. Detalhes em [`apps/whatsapp-broker/README.md`](../apps/whatsapp-broker/README.md).
 
-### Error responses
+Fora do contrato atual:
 
-- `409 INSTANCE_DISCONNECTED`: returned by `/integrations/whatsapp/instances/:instanceId/messages` when the target instance is offline. The payload contains `status` and `connected` flags so clients can prompt operators to reconnect before retrying.
+- `poll`: passa pelo schema, mas o transporte recusa com `DIRECT_ROUTE_UNAVAILABLE` (status 415) e a API não tem rota de enquetes.
+- `createPoll` (`/send-poll`), `checkRecipient` (`/exists`), `getGroups` (`/groups`), `getMetrics` (`/metrics`) e `connectInstance` (`/pair`) existem no cliente/transporte, mas nenhuma rota da API os chama.
 
-### Allowed Types (prepped for future broker support)
+## Broker → API (webhook)
 
-- `text`
-- `image`
-- `video`
-- `document`
-- `audio`
-- `location`
-- `contact`
-- `template`
-- `poll` (envio realizado via `transport.createPoll` com o mesmo payload `poll.question/options` validado pelos contratos)
+Rota: `POST /api/integrations/whatsapp/webhook` (alias `POST /api/webhooks/whatsapp`; `GET /api/webhooks/whatsapp` responde ao desafio de verificação), em `apps/api/src/routes/webhooks.ts`. Corpo de até 1 MB (`apps/api/src/app/security.ts`) e rate limit de 60 requisições a cada 10 s por IP.
 
-## Timeline Reconciliacao (Semana 2)
+Autenticação (`features/whatsapp-inbound/routes/webhook-controller.ts`):
 
-1. **Persist timeline snapshot:** use `ticket.metadata.timeline` (filled by storage layer when messages are created) to recompute conversation stats without scanning history.
-2. **Broker parity:** store broker timestamps (`metadata.brokerMessageTimestamp` && `normalizedTimestamp`) and reconcile with ticket timeline during queue replays to avoid duplicates.
-3. **Backfill job:** schedule worker to iterate recent tickets and rebuild `timeline` metadata using stored message timestamps for legacy data.
-4. **Socket payload:** extend `ticket.updated`/`ticket.message` events to embed `timeline` deltas so web inbox can update `firstInboundAt/lastInboundAt` without full refetch.
+- **Chave**: `WHATSAPP_WEBHOOK_API_KEY` em `x-webhook-token`, `x-api-key`, `authorization` ou `x-authorization` (prefixo `Bearer` opcional), comparada em tempo constante. Sem chave configurada na API, a resposta é `503`.
+- **Assinatura**: HMAC-SHA256 em hexadecimal do corpo bruto com `WHATSAPP_WEBHOOK_HMAC_SECRET`, em `x-webhook-signature` (prefixo `sha256=` opcional; também aceita `x-webhook-signature-sha256`, `x-signature` e `x-signature-sha256`). É obrigatória com `NODE_ENV=production` ou `WHATSAPP_WEBHOOK_ENFORCE_SIGNATURE=true`.
+- **Tenant**: vem do mapeamento instância → tenant no banco (`features/whatsapp-inbound/services/resolve-webhook-context.ts`). O `instanceId` do evento é obrigatório; `x-tenant-id` e `tenantId` são só dicas e, se divergirem do dono da instância, o evento é rejeitado.
 
-## Socket & Metricas Impacto
+Eventos (campo `event`; o corpo pode ser um objeto ou um array de eventos):
 
-- **Socket:**
-  - `ticket.message` -> include `metadata.broker` (ids + timestamps) and `metadata.media/location/contacts` for client reconciliation.
-  - `whatsapp.queue.missing` already emitted when default queue absent; keep as guardrail for Ops dashboards.
-  - New planned event: `whatsapp.timeline.reconciled` (tenant scope) after nightly reconciliation to notify analytics service.
-- **Metrics:**
-  - `whatsapp_webhook_events_total` now tagged by `result` (`accepted/ignored/rejected`) and `reason`; add `payload_type` when outbound events arrive.
-  - Future Week 2 counters: processing latency (webhook → ingest) using received timestamp vs `Date.now()`.
+- `WHATSAPP_MESSAGES_UPSERT`: caminho canônico e sempre ativo. Formato `{ event, instanceId, tenantId?, payload: { type, messages: [WAMessage, ...] } }`, normalizado por `features/whatsapp-inbound/services/baileys-raw-normalizer.ts`. A variável `WHATSAPP_RAW_FALLBACK_ENABLED` é lida em `apps/api/src/config/feature-flags.ts`, mas nada a consulta.
+- `WHATSAPP_MESSAGES_UPDATE`: acks das mensagens enviadas em `payload.raw.updates[]` (`{ key, update: { status } }`), processados em `routes/webhook/process-messages-update.ts`. Envie o status como texto (`PENDING`, `SENT`, `DELIVERED`, `READ`, `FAILED`): o mapa numérico de `services/baileys-status-normalizer.ts` (1→SENT, 2→DELIVERED, 3→READ) não coincide com o enum `WAMessageStatus` do Baileys. Ack de **erro 463** (NACK do servidor: conta restrita para novos contatos, ou contato sem `tctoken`) vem como `update: { status: "FAILED", messageTimestamp, error: "463", errorText: "Your account has been restricted" }`; o broker nunca reenvia essa mensagem e, logo depois do ack, manda um `WHATSAPP_INSTANCE_STATE` com a restrição consultada no WhatsApp.
+- `WHATSAPP_INSTANCE_STATE`: `{ event, instanceId, tenantId, payload: { restrictionActive, restrictionEndsAt, restrictionType, newChatCapStatus, newChatQuotaTotal, newChatQuotaUsed, newChatCycleEndsAt, banReasonCode, banEndsAt, firstConnectedAt, lastError, status, connected, phoneNumber, timestamp } }` — os mesmos campos planos da instância (tabela acima), `timestamp` em ms. `phoneNumber` (dígitos; `null` sem vínculo) deixa a API detectar troca de número pelo webhook, sem esperar o `GET /instances`. Enviado quando algum desses campos muda, deduplicado (conteúdo igual não é reenviado), na mesma fila por instância e com a mesma assinatura e retry dos outros eventos. A API guarda o estado em `whatsapp_instances.metadata.outreach` e registra `RESTRICTION_DETECTED` / `RESTRICTION_CLEARED` / `CAP_WARNING`; uma API sem esse tratamento cai em "outros tipos são ignorados" (2xx, sem retry). Se um evento se perder, os mesmos campos estão em `GET /instances`.
+- `POLL_CHOICE` (`routes/webhook/process-poll-choice-event.ts`) e o envelope normalizado `MESSAGE_INBOUND`/`MESSAGE_OUTBOUND` (`routes/webhook/normalize-contract-event.ts`) continuam aceitos. Outros tipos são ignorados.
 
-## Upload API Sketch (Semana 2 Kick-off)
+Ingestão: cada mensagem normalizada vira um job durável na tabela `inboundWebhookJob` (`enqueueInboundWebhookJob` em `features/whatsapp-inbound/services/inbound-queue.ts`). O worker `startInboundWebhookWorker`, iniciado em `apps/api/src/server.ts`, processa os jobs com `ingestInboundWhatsAppMessage` (contato, ticket, mensagem e eventos Socket.IO). A resposta do webhook não espera esse processamento.
 
-- **Route:** `POST /api/whatsapp/uploads`
-  - Auth: tenant scoped token (same guard as ticket routes).
-  - Body: multipart form (`file`, `type`, optional `caption`, `ticketId`, `contactId`).
-  - Response: `{ uploadId, resourceUrl, expiresAt, mediaType, size }`.
-- **Storage Provider:** abstraction in `apps/api/src/services/storage-provider.ts` with S3 (prod) + disk (dev) implementations; reuse configuration pattern from existing document uploads.
-- **Broker Dispatch:** upon successful upload, broker message payload includes `media.url` pointing to signed URL + metadata (mimetype/size). Contract already covered by `BrokerOutboundMessageSchema.media`.
-- **Lifecycle:**
-  1. Client uploads file -> API stores, returns signed URL & temp metadata.
-  2. Frontend triggers `sendMessage` with `type` inferred (`image`, `document`, etc.) referencing upload.
-  3. Worker cleans up expired uploads (CRON 24h) if broker dispatch fails.
-- **Security:** enforce size limits per mimetype, virus scan hook (placeholder) before generating signed URL, audit log entry referencing `uploadId` and tenant.
+Respostas do webhook: `204` em caso de sucesso; `200 {"ok":true,"received":0,"persisted":0}` para lote vazio; `400 INVALID_WEBHOOK_JSON`; `401` para chave ou assinatura inválida; `403` se alguma instância do lote não for reconhecida (os demais eventos do lote já foram processados); `429` no rate limit; `503` quando o webhook não está configurado ou o enfileiramento falha (neste caso com `Retry-After: 5`). O broker repete em erro de rede, `408`, `429` e `5xx` (backoff exponencial 1 s → 60 s, respeitando `Retry-After`, até 10 tentativas ≈ 4 min, com a fila da instância parada para manter a ordem) e não repete os demais `4xx`. No encerramento, os eventos não entregues são gravados em disco e reenviados no boot seguinte, antes dos novos: a entrega é "pelo menos uma vez" — a API precisa tolerar o mesmo evento duas vezes (mensagens e acks são deduplicados pelo id do WhatsApp).
 
-## Next Steps Checklist
+## Outros pontos
 
-- [ ] Implement outbound broker support for non-text types using the new contract.
-- [ ] Wire reconciliation worker to consume `ticket.metadata.timeline` and broadcast socket updates.
-- [ ] Expose Prometheus gauges for pipeline latency and dedupe hit rate.
-- [ ] Finalise storage provider interface and create migration plan for existing media endpoints.
+- `POST /api/integrations/whatsapp/instances/:instanceId/messages` devolve `409 INSTANCE_DISCONNECTED` (com `status` e `connected` em `error.details`) quando a instância está offline (`apps/api/src/routes/integrations/whatsapp.messages.ts`).
+- A API não depende do pacote Baileys: a decifragem de mídia (`mediaKey`/`directPath`) e de votos de enquete é feita em `apps/api/src/lib/whatsapp-crypto` (ver o README do módulo). Os payloads do broker continuam no formato Baileys.
