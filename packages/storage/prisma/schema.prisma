@@ -55,6 +55,8 @@ model Tenant {
   integrationFeedbackEvents IntegrationFeedbackEvent[]
   creditRateTables          CreditRateTable[]
   creditSimulations         CreditSimulation[]
+  metaAssets                MetaAsset[]
+  metaLeadForms             MetaLeadForm[]
 
   @@map("tenants")
 }
@@ -238,6 +240,7 @@ model Contact {
   consents            ContactConsent[]
   vinculos            ContactVinculo[]
   creditSimulations   CreditSimulation[]
+  socialIdentities    ContactSocialIdentity[]
 
   @@unique([tenantId, primaryPhone])
   @@unique([tenantId, primaryEmail])
@@ -1352,6 +1355,8 @@ enum ChannelType {
   VOICE
   CHAT
   SOCIAL
+  MESSENGER
+  INSTAGRAM
 }
 
 enum MessageDirection {
@@ -1426,4 +1431,226 @@ enum LeadActivityType {
   ASSIGNED
   CONVERTED
   LOST
+}
+
+// ============================================================================
+// Meta: Messenger, Instagram Direct e Lead Ads (docs/meta-channels.md)
+// ============================================================================
+
+enum MetaAssetKind {
+  FACEBOOK_PAGE
+  INSTAGRAM_ACCOUNT
+}
+
+/// ACTIVE: funcionando. NEEDS_ATTENTION: funciona em parte (ex.: Instagram sem acesso às mensagens, Leads Access
+/// bloqueado). DISCONNECTED: token inválido, permissão revogada ou função na Página perdida — precisa reconectar.
+enum MetaConnectionStatus {
+  ACTIVE
+  NEEDS_ATTENTION
+  DISCONNECTED
+}
+
+enum MetaLeadIntakeStatus {
+  PENDING
+  PROCESSED
+  FAILED
+}
+
+/// Página do Facebook ou conta profissional do Instagram conectada a UM tenant. `externalId` é único na plataforma
+/// inteira: uma Página nunca recebe mensagens em duas contas (não existe "tomar" a Página de outro tenant).
+/// O token (de Página, derivado do login do cliente) fica selado com secret-box (AAD `meta-asset:<kind>:<externalId>`).
+model MetaAsset {
+  id               String               @id @default(cuid())
+  tenantId         String
+  kind             MetaAssetKind
+  /// page_id (FACEBOOK_PAGE) ou id da conta profissional do Instagram (INSTAGRAM_ACCOUNT).
+  externalId       String
+  /// Página dona do ativo (para o Instagram, a Página vinculada). Para a Página, igual a externalId.
+  pageId           String
+  name             String
+  username         String?
+  pictureUrl       String?
+  tokenCiphertext  String
+  /// Token do login de leads (configuração separada). NULL = usa `tokenCiphertext`. Fica à parte para que liberar
+  /// leads não troque o token de mensagens por um sem `pages_messaging` (e vice-versa). AAD `meta-asset:<kind>:<id>:leads`.
+  leadsTokenCiphertext String?
+  /// Usuário da Meta (id do app) que fez o último login: alvo do deauthorize e da exclusão de dados.
+  metaUserId       String?
+  grantedScopes    String[]             @default([])
+  /// Messenger (Página) ou Instagram Direct (conta do Instagram) ligado.
+  messagingEnabled Boolean              @default(false)
+  /// Lead Ads ligado (só Página).
+  leadsEnabled     Boolean              @default(false)
+  /// Fila das conversas novas deste ativo. NULL = fila padrão do tenant.
+  queueId          String?
+  status           MetaConnectionStatus @default(ACTIVE)
+  /// Código estável do problema (ver services/integrations/meta/errors.ts). NULL quando ACTIVE.
+  statusCode       String?
+  statusDetail     String?
+  statusChangedAt  DateTime?
+  lastCheckedAt    DateTime?
+  lastEventAt      DateTime?
+  connectedById    String?
+  createdAt        DateTime             @default(now())
+  updatedAt        DateTime             @updatedAt
+
+  tenant    Tenant         @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  leadForms MetaLeadForm[]
+
+  @@unique([kind, externalId])
+  @@index([tenantId, kind])
+  @@index([pageId])
+  @@index([metaUserId])
+  @@map("meta_assets")
+}
+
+/// Resultado de um login na Meta ainda não confirmado pelo usuário (tela "Escolha as contas"). Vive 30 minutos.
+model MetaAuthorization {
+  id               String    @id @default(cuid())
+  tenantId         String
+  userId           String
+  /// messaging | leads — qual configuração do Facebook Login for Business foi usada.
+  purpose          String
+  /// Token do usuário/sistema selado (AAD `meta-authorization:<id>`).
+  tokenCiphertext  String
+  grantedScopes    String[]  @default([])
+  clientBusinessId String?
+  /// id do usuário da Meta (escopo do app) que fez o login.
+  metaUserId       String?
+  expiresAt        DateTime
+  consumedAt       DateTime?
+  createdAt        DateTime  @default(now())
+
+  @@index([tenantId, createdAt])
+  @@map("meta_authorizations")
+}
+
+/// Caixa de entrada durável do webhook da Meta: o POST grava e responde 200; o worker processa com lease e retry.
+model MetaWebhookEvent {
+  id            String    @id @default(cuid())
+  /// sha256 de (object, field, assetId, identificador do evento: mid, leadgen_id, watermark…). Dedupe dos reenvios.
+  eventKey      String    @unique
+  /// page | instagram
+  object        String
+  /// messaging | standby | leadgen | …
+  field         String
+  /// entry.id: page_id ou id da conta do Instagram.
+  assetId       String
+  tenantId      String?
+  payload       Json?
+  occurredAt    DateTime
+  attempts      Int       @default(0)
+  nextAttemptAt DateTime  @default(now())
+  leaseUntil    DateTime?
+  completedAt   DateTime?
+  failedAt      DateTime?
+  lastError     String?
+  createdAt     DateTime  @default(now())
+
+  @@index([nextAttemptAt])
+  @@index([assetId, occurredAt])
+  @@map("meta_webhook_events")
+}
+
+/// Identidade do contato num canal da Meta: PSID (Messenger, por Página) ou IGSID (Instagram, por conta).
+model ContactSocialIdentity {
+  id               String      @id @default(cuid())
+  tenantId         String
+  contactId        String
+  /// MESSENGER | INSTAGRAM
+  channel          ChannelType
+  /// externalId do MetaAsset que recebeu a conversa.
+  assetExternalId  String
+  scopedId         String
+  username         String?
+  displayName      String?
+  profilePicUrl    String?
+  /// Última mensagem do cliente: base da janela de 24h (ou 7 dias quando a conversa veio de anúncio).
+  lastInboundAt    DateTime?
+  /// Origem de anúncio (referral) da conversa atual: ad_id, título, foto, fonte. NULL = orgânica.
+  referral         Json?
+  referralAt       DateTime?
+  createdAt        DateTime    @default(now())
+  updatedAt        DateTime    @updatedAt
+
+  contact Contact @relation(fields: [contactId], references: [id], onDelete: Cascade)
+
+  @@unique([channel, assetExternalId, scopedId])
+  @@index([tenantId, contactId])
+  @@map("contact_social_identities")
+}
+
+/// Formulário de Lead Ads de uma Página conectada, com o mapeamento de campos e o roteamento escolhidos no LeadEngine.
+model MetaLeadForm {
+  id            String    @id @default(cuid())
+  tenantId      String
+  assetId       String
+  pageId        String
+  formId        String    @unique
+  name          String
+  /// ACTIVE | ARCHIVED | DELETED | DRAFT (como a Meta informa)
+  status        String
+  locale        String?
+  /// Perguntas do formulário: [{ key, label, type, options? }]
+  questions     Json      @default("[]")
+  enabled       Boolean   @default(false)
+  /// { [questionKey]: { target: CrmFieldTarget, origin: 'auto' | 'suggested' | 'manual' } }
+  fieldMapping  Json      @default("{}")
+  queueId       String?
+  /// ROUND_ROBIN | FIXED | UNASSIGNED
+  ownerStrategy String    @default("ROUND_ROBIN")
+  ownerId       String?
+  tags          String[]  @default([])
+  /// Grava o envio do formulário como consentimento (LGPD art. 7º, I) para o telefone informado.
+  recordConsent Boolean   @default(true)
+  leadsCount    Int       @default(0)
+  lastLeadAt    DateTime?
+  backfilledAt  DateTime?
+  lastSyncedAt  DateTime?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  tenant Tenant    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  asset  MetaAsset @relation(fields: [assetId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, pageId])
+  @@map("meta_lead_forms")
+}
+
+/// Um lead recebido da Meta (webhook, importação, reconciliação ou teste). `leadgenId` é a chave de idempotência e o
+/// "Meta Lead ID" usado para devolver conversões. Nunca é apagado por duplicidade: o contato existente é enriquecido.
+model MetaLeadIntake {
+  id             String               @id @default(cuid())
+  tenantId       String
+  leadgenId      String               @unique
+  formId         String
+  pageId         String
+  adId           String?
+  adName         String?
+  adsetId        String?
+  campaignId     String?
+  campaignName   String?
+  /// fb | ig
+  platform       String?
+  isOrganic      Boolean?
+  isTest         Boolean              @default(false)
+  /// webhook | backfill | reconcile | test
+  source         String
+  submittedAt    DateTime
+  /// field_data e custom_disclaimer_responses como a Meta devolveu.
+  answers        Json?
+  status         MetaLeadIntakeStatus @default(PENDING)
+  errorCode      String?
+  errorDetail    String?
+  contactId      String?
+  leadId         String?
+  matchedExisting Boolean             @default(false)
+  attempts       Int                  @default(0)
+  processedAt    DateTime?
+  createdAt      DateTime             @default(now())
+  updatedAt      DateTime             @updatedAt
+
+  @@index([tenantId, formId, submittedAt])
+  @@index([tenantId, status, createdAt])
+  @@map("meta_lead_intakes")
 }
