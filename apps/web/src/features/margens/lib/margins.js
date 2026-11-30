@@ -34,6 +34,18 @@ const PRODUCT_INDEX = new Map(MARGIN_PRODUCTS.map((product, index) => [product.i
 
 export const getMarginProductLabel = (product) => PRODUCT_INDEX.get(String(product ?? '').toUpperCase())?.label ?? 'Outro produto';
 
+export const isFatorcardBenefitMargin = (vinculo, margin) => {
+  if (vinculo?.source !== MARGENS_SOURCE) return false;
+  const convenioId = vinculo.convenio?.id;
+  if (convenioId !== 'maringa-prefeitura' && convenioId !== 'goiania-prefeitura') return false;
+  if (margin?.product === 'BENEFIT_WITHDRAWAL') return true;
+  const org = String(vinculo.orgSeen ?? '').normalize('NFD').replace(/\p{Diacritic}/gu, '')
+    .toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+  return convenioId === 'maringa-prefeitura' && org === 'pref maringa pr'
+    && margin?.product === 'CREDIT_CARD' && margin.sourceOrigin === 'https://www.www1.consignet.com.br'
+    && !vinculo.margins?.some((entry) => entry.product === 'BENEFIT_WITHDRAWAL');
+};
+
 /**
  * Estado da margem quando não há valor livre para trabalhar.
  * `tone` segue os tons do design system (`lib/tones.ts`).

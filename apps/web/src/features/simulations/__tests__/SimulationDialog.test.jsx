@@ -81,6 +81,7 @@ const mockApi = () => {
   apiMock.apiGet.mockImplementation(async (path) => {
     if (path.endsWith('/vinculos')) return { success: true, data: server.vinculos };
     if (path.startsWith('/api/credit-simulations/rate-tables')) return { success: true, data: { items: server.rateTables } };
+    if (path.endsWith('/fatorcard-options')) return { success: true, data: server.fatorcard };
     if (path.includes('/simulations')) return { success: true, data: { items: server.history } };
     throw new Error(`GET inesperado: ${path}`);
   });
@@ -126,6 +127,44 @@ describe('simulação no cartão de margem', () => {
     expect(await screen.findByText('Cartão consignado ainda não tem simulação')).toBeInTheDocument();
     expect(screen.getByText(/limite do cartão e o valor do saque dependem da regra de cada banco/)).toBeInTheDocument();
     expect(apiMock.apiPost).not.toHaveBeenCalled();
+  });
+
+  it('simula o saque com margem bloqueada, avisa e salva a versão e o estado apresentados', async () => {
+    const user = userEvent.setup({ delay: null });
+    const observedAt = daysAgo(3);
+    const margin = { availability: 'BLOCKED', availableCents: 20_000, observedAt, stale: false };
+    const option = {
+      id: 'go-72-normal', table: 'Normal', monthlyRateBps: 550, termMonths: 72,
+      coefficient: 0.06, firstDueDate: '2027-01-15', minimumReleasedCents: 50_000,
+    };
+    server.vinculos = vinculos({
+      vinculo: {
+        source: 'margens',
+        convenio: { id: 'goiania-prefeitura', name: 'Prefeitura de Goiânia' },
+        margins: [buildMargin({ product: 'BENEFIT_WITHDRAWAL', ...margin })],
+      },
+    });
+    server.fatorcard = { catalogVersion: 40, simulationDate: '2026-11-30', margin, options: [option] };
+    apiMock.apiPost.mockResolvedValue({
+      success: true,
+      data: savedSimulation({ product: 'BENEFIT_WITHDRAWAL', margin, releasedCents: 333_333, fatorcard: option }),
+    });
+    renderCard();
+
+    await user.click(await screen.findByRole('button', { name: 'Simular Cartão benefício (saque)' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Simular Cartão Benefício — Saque' });
+    expect(within(dialog).getByText('Margem bloqueada no portal.')).toBeInTheDocument();
+    expect(await within(dialog).findByText('R$ 3.333,33')).toBeInTheDocument();
+    await user.click(within(dialog).getByRole('button', { name: 'Salvar simulação' }));
+    expect(await within(dialog).findByText('Simulação salva.')).toBeInTheDocument();
+    expect(apiMock.apiPost).toHaveBeenCalledWith('/api/contacts/contact-1/vinculos/vinc-1/simulations', {
+      product: 'BENEFIT_WITHDRAWAL',
+      installmentCents: 20_000,
+      termMonths: 72,
+      fatorcard: {
+        optionId: option.id, catalogVersion: 40, simulationDate: '2026-11-30', marginAvailability: 'BLOCKED',
+      },
+    });
   });
 
   it('sem margem disponível, vínculo suprimido ou óbito: não oferece simulação', async () => {

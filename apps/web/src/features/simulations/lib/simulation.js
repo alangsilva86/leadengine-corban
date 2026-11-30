@@ -17,7 +17,7 @@ import { formatCentsBRL, parseBRLToCents } from '@/features/margens/lib/money.js
 
 export const DEFAULT_TERM_MONTHS = 84;
 
-/** Produtos de cartão: a mecânica é outra (limite e saque), por isso não entram na simulação desta versão. */
+/** Produtos de cartão que precisam de uma regra de saque disponível para o vínculo. */
 const CARD_PRODUCTS = new Set(['CREDIT_CARD', 'BENEFIT', 'BENEFIT_PURCHASE', 'BENEFIT_WITHDRAWAL']);
 
 /** `null` quando o produto é simulado; senão o porquê, em texto para a tela. */
@@ -28,11 +28,11 @@ export const describeUnsupportedProduct = (product) => {
     ? {
         title: `${label} ainda não tem simulação`,
         description:
-          'O limite do cartão e o valor do saque dependem da regra de cada banco, não só da margem. Nesta versão só o empréstimo consignado é simulado; para o cartão, consulte a tabela do banco.',
+          'O limite do cartão e o valor do saque dependem da regra de cada banco. Este produto precisa de uma tabela de saque compatível com o vínculo.',
       }
     : {
         title: `${label} ainda não tem simulação`,
-        description: 'Nesta versão só o empréstimo consignado é simulado.',
+        description: 'Este produto ainda não tem uma tabela de simulação.',
       };
 };
 
@@ -162,10 +162,22 @@ export const describeRateTable = (table) =>
 
 /** "R$ 350,00 × 84 meses · 1,80% a.m." */
 export const describeSimulationTerms = (simulation) =>
-  `${formatCentsBRL(simulation.installmentCents)} × ${simulation.termMonths} ${simulation.termMonths === 1 ? 'mês' : 'meses'} · ${formatRateLabel(simulation.monthlyRateBps)}`;
+  `${formatCentsBRL(simulation.installmentCents)} × ${simulation.termMonths} ${simulation.termMonths === 1 ? 'mês' : 'meses'} · ${
+    simulation.fatorcard ? formatFatorcardRate(simulation.fatorcard.monthlyRateBps) : formatRateLabel(simulation.monthlyRateBps)
+  }`;
 
 export const describeSimulationOrigin = (simulation) =>
-  [formatDayTime(simulation.createdAt), simulation.createdBy?.name ?? null, simulation.bank ?? simulation.rateTable?.name ?? null].filter(Boolean).join(' · ');
+  [
+    formatDayTime(simulation.createdAt),
+    simulation.createdBy?.name,
+    simulation.fatorcard ? `Fatorcard · ${simulation.fatorcard.table}` : simulation.bank ?? simulation.rateTable?.name,
+  ].filter(Boolean).join(' · ');
+
+const fatorcardRateFormatter = new Intl.NumberFormat('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 8 });
+
+export const formatFatorcardRate = (bps) => `${fatorcardRateFormatter.format(bps / 100)}% a.m.`;
+
+export const FATORCARD_BENEFIT_DISCLAIMER = 'Estimativa de saque sujeita à conferência da margem e às condições de contratação da Fatorcard.';
 
 /**
  * Resumo da simulação para o campo de mensagem da conversa. É um RASCUNHO: o atendente revisa e envia.
@@ -173,6 +185,16 @@ export const describeSimulationOrigin = (simulation) =>
  */
 export const buildSimulationMessage = (simulation) => {
   const months = simulation.termMonths === 1 ? '1 parcela' : `${simulation.termMonths} parcelas`;
+  if (simulation.fatorcard) {
+    return [
+      'Simulação de Cartão Benefício — Saque Fatorcard',
+      `• Saque líquido estimado: ${formatCentsBRL(simulation.releasedCents)}`,
+      `• ${months} de ${formatCentsBRL(simulation.installmentCents)}`,
+      `• Tabela ${simulation.fatorcard.table} · ${formatFatorcardRate(simulation.fatorcard.monthlyRateBps)}`,
+      simulation.margin?.availability === 'BLOCKED' ? 'Margem bloqueada no portal. A contratação depende da liberação da margem.' : null,
+      FATORCARD_BENEFIT_DISCLAIMER,
+    ].filter(Boolean).join('\n');
+  }
   const bank = typeof simulation.bank === 'string' && simulation.bank.trim() ? ` (${simulation.bank.trim()})` : '';
   return [
     'Simulação de empréstimo consignado:',
@@ -199,7 +221,7 @@ export const describeSimulationError = (error) => {
     case 'MARGIN_UNAVAILABLE':
       return 'Não há mais margem disponível para este produto neste vínculo. Atualize a página para ver a leitura atual.';
     case 'PRODUCT_NOT_SUPPORTED':
-      return 'Nesta versão só o empréstimo consignado é simulado.';
+      return 'Este produto ainda não tem uma tabela de simulação.';
     case 'CONTACT_DECEASED':
       return 'Óbito informado para este contato: não é possível simular.';
     case 'VINCULO_SUPPRESSED':

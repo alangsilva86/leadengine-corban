@@ -20,6 +20,8 @@ const rollback = rawSql
   .filter((line) => line.startsWith('-- '))
   .map((line) => line.slice(3))
   .join('\n');
+const FATORCARD_MIGRATION = '20270311000100_fatorcard_benefit_simulations';
+const fatorcardSql = readFileSync(path.join(prismaDir, `migrations/${FATORCARD_MIGRATION}/migration.sql`), 'utf8');
 const schema = readFileSync(path.join(prismaDir, 'schema.prisma'), 'utf8');
 
 const tableSql = (table: string): string => {
@@ -69,10 +71,17 @@ describe(`migração ${MIGRATION}`, () => {
     expect(sql).not.toMatch(/CONCURRENTLY/);
   });
 
-  it('cada tabela tem exatamente as colunas do model Prisma, com a mesma obrigatoriedade e os mesmos tipos', () => {
+  it('a sequência de migrações tem as colunas do model Prisma, com a mesma obrigatoriedade e os mesmos tipos', () => {
     for (const [table, model] of Object.entries(MODELS)) {
       expect(schema).toContain(`@@map("${table}")`);
       const columns = sqlColumns(table);
+      if (table === 'credit_simulations') {
+        for (const [, name, definition] of fatorcardSql.matchAll(/ADD COLUMN "(\w+)" ([^,;\n]+)/g)) {
+          columns.set(name!, definition!);
+        }
+        expect(fatorcardSql).toContain('ALTER COLUMN "totalInterestCents" DROP NOT NULL');
+        columns.set('totalInterestCents', columns.get('totalInterestCents')!.replace(' NOT NULL', ''));
+      }
       const fields = prismaFields(model);
       expect(fields.size).toBeGreaterThanOrEqual(12);
       expect([...columns.keys()].sort()).toEqual([...fields.keys()].sort());
@@ -82,6 +91,7 @@ describe(`migração ${MIGRATION}`, () => {
         if (field.type === 'Int') expect(definition).toMatch(/^INTEGER/);
         if (field.type === 'Boolean') expect(definition).toMatch(/^BOOLEAN/);
         if (field.type === 'String') expect(definition).toMatch(/^TEXT/);
+        if (field.type === 'Json') expect(definition).toMatch(/^JSONB/);
         if (field.type === 'DateTime') expect(definition).toMatch(/^(TIMESTAMP\(3\)|TIMESTAMPTZ\(3\))/);
       }
     }
@@ -216,5 +226,18 @@ describe(`migração ${MIGRATION}`, () => {
       expect(rollback).toContain(statement);
     }
     expect(rollback.indexOf('DROP TABLE "credit_simulations";')).toBeLessThan(rollback.indexOf('DROP TABLE "credit_rate_tables";'));
+  });
+});
+
+
+describe(`migração ${FATORCARD_MIGRATION}`, () => {
+  it('adiciona o catálogo e o estado da margem mantendo os registros Price', () => {
+    expect(FATORCARD_MIGRATION > MIGRATION).toBe(true);
+    expect(fatorcardSql.trim()).toMatch(/^BEGIN;[\s\S]*COMMIT;$/);
+    expect(fatorcardSql).toContain("ADD COLUMN \"marginAvailability\" TEXT NOT NULL DEFAULT 'AVAILABLE'");
+    expect(fatorcardSql).toContain('"totalInterestCents" = "totalPaidCents" - "releasedCents"');
+    expect(fatorcardSql).toContain('"totalInterestCents" IS NULL');
+    expect(fatorcardSql).toContain("\"marginAvailability\" IN ('AVAILABLE', 'BLOCKED')");
+    expect(fatorcardSql).not.toMatch(/DROP TRIGGER|DROP TABLE|UPDATE "credit_simulations"/);
   });
 });

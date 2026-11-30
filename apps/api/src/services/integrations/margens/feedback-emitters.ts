@@ -390,6 +390,7 @@ export const emitSimulationCreated = async (
       monthlyRateBps: number;
       releasedCents: number;
       bank?: string | null;
+      marginAvailability?: CreditSimulationSummary['marginAvailability'];
     };
     occurredAt: Date;
   }
@@ -405,6 +406,7 @@ export const emitSimulationCreated = async (
     termMonths: simulation.termMonths,
     monthlyRateBps: simulation.monthlyRateBps,
     releasedCents: simulation.releasedCents,
+    ...(simulation.marginAvailability ? { marginAvailability: simulation.marginAvailability } : {}),
     ...(bank ? { bank: bank.slice(0, 120) } : {}),
   };
   return emitContactFeedbackInTransaction(tx, {

@@ -26,6 +26,14 @@ const itemsOf = (data) => (Array.isArray(data) ? data : Array.isArray(data?.item
 export const createSimulation = async ({ contactId, vinculoId, ...body }) =>
   unwrap(await apiPost(`/api/contacts/${encode(contactId)}/vinculos/${encode(vinculoId)}/simulations`, body));
 
+export const getFatorcardOptions = async ({ contactId, vinculoId }) =>
+  unwrap(await apiGet(`/api/contacts/${encode(contactId)}/vinculos/${encode(vinculoId)}/simulations/fatorcard-options`));
+
+export const getFatorcardPotential = async ({ termMonths, table }) => {
+  const query = new URLSearchParams({ termMonths: String(termMonths), table });
+  return unwrap(await apiGet(`/api/credit-simulations/fatorcard/potential?${query}`));
+};
+
 export const listSimulations = async ({ contactId, vinculoId = null }) =>
   itemsOf(unwrap(await apiGet(`/api/contacts/${encode(contactId)}/simulations${vinculoId ? `?vinculoId=${encode(vinculoId)}` : ''}`)));
 

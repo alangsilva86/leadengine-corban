@@ -2,10 +2,11 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 
 import { contactVinculosKey } from '@/features/margens/hooks/useContactVinculos.js';
 
-import { createSimulation, listRateTables, listSimulations } from '../api.js';
+import { createSimulation, getFatorcardOptions, getFatorcardPotential, listRateTables, listSimulations } from '../api.js';
 
 export const rateTablesKey = ['credit-simulations', 'rate-tables'];
 export const simulationsKey = (contactId, vinculoId = null) => ['contacts', 'simulations', contactId ?? null, vinculoId ?? null];
+const fatorcardOptionsKey = (contactId, vinculoId) => ['contacts', 'fatorcard-options', contactId, vinculoId];
 
 const noRetryOnClientError = (failureCount, error) => {
   const status = error?.status;
@@ -16,6 +17,22 @@ const noRetryOnClientError = (failureCount, error) => {
 /** Tabelas de taxa do tenant (o atendente recebe só as ativas). */
 export const useRateTables = ({ enabled = true } = {}) =>
   useQuery({ queryKey: rateTablesKey, queryFn: listRateTables, enabled, staleTime: 60_000, retry: noRetryOnClientError });
+
+export const useFatorcardOptions = (contactId, vinculoId, enabled) =>
+  useQuery({
+    queryKey: fatorcardOptionsKey(contactId, vinculoId),
+    queryFn: () => getFatorcardOptions({ contactId, vinculoId }),
+    enabled: Boolean(enabled && contactId && vinculoId),
+    retry: noRetryOnClientError,
+  });
+
+export const useFatorcardPotential = (termMonths, table, enabled) =>
+  useQuery({
+    queryKey: ['credit-simulations', 'fatorcard-potential', termMonths, table],
+    queryFn: () => getFatorcardPotential({ termMonths, table }),
+    enabled,
+    retry: noRetryOnClientError,
+  });
 
 /** Histórico das simulações de um vínculo do contato. */
 export const useVinculoSimulations = (contactId, vinculoId, { enabled = true } = {}) =>
@@ -44,13 +61,16 @@ export const useCreateSimulation = (contactId) => {
       }
       void queryClient.invalidateQueries({ queryKey: ['contacts', 'simulations', contactId ?? null] });
     },
-    onError: (error) => {
+    onError: (error, { vinculoId, fatorcard }) => {
       const code = error?.payload?.error?.code;
       if (code === 'INSTALLMENT_ABOVE_MARGIN' || code === 'MARGIN_UNAVAILABLE' || code === 'VINCULO_SUPPRESSED' || code === 'CONTACT_DECEASED') {
         void queryClient.invalidateQueries({ queryKey: contactVinculosKey(contactId) });
       }
       if (typeof code === 'string' && (code.startsWith('RATE_TABLE_') || code === 'TERM_OUTSIDE_RATE_TABLE')) {
         void queryClient.invalidateQueries({ queryKey: rateTablesKey });
+      }
+      if (fatorcard && (error?.status === 409 || code === 'MARGIN_UNAVAILABLE' || code === 'INSTALLMENT_ABOVE_MARGIN')) {
+        void queryClient.invalidateQueries({ queryKey: fatorcardOptionsKey(contactId, vinculoId) });
       }
     },
   });

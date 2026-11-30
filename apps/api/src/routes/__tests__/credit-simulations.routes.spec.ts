@@ -83,12 +83,12 @@ const seed = () => {
     { id: C2, tenantId: 't2', fullName: 'Pessoa Sintética Dois', deceasedAt: null, isBlocked: false }
   );
   db.vinculos.push(
-    { id: 'v1', tenantId: 't1', contactId: C1, source: 'margens', externalId: 'vin_001', suppressedAt: null, suppressionReason: null },
-    { id: 'v2', tenantId: 't2', contactId: C2, source: 'margens', externalId: 'vin_900', suppressedAt: null, suppressionReason: null }
+    { id: 'v1', tenantId: 't1', contactId: C1, source: 'margens', externalId: 'vin_001', orgSeen: 'PREF. MARINGA-PR', suppressedAt: null, suppressionReason: null },
+    { id: 'v2', tenantId: 't2', contactId: C2, source: 'margens', externalId: 'vin_900', orgSeen: 'Órgão dois', suppressedAt: null, suppressionReason: null }
   );
   db.margins.push(
     { id: 'm1', tenantId: 't1', vinculoId: 'v1', product: 'PAYROLL_LOAN', availableCents: 100_000, availability: 'AVAILABLE', observedAt: daysAgo(3) },
-    { id: 'm2', tenantId: 't1', vinculoId: 'v1', product: 'CREDIT_CARD', availableCents: 25_000, availability: 'AVAILABLE', observedAt: daysAgo(3) },
+    { id: 'm2', tenantId: 't1', vinculoId: 'v1', product: 'CREDIT_CARD', availableCents: 25_000, availability: 'AVAILABLE', observedAt: daysAgo(3), sourceOrigin: 'https://www.www1.consignet.com.br' },
     { id: 'm3', tenantId: 't2', vinculoId: 'v2', product: 'PAYROLL_LOAN', availableCents: 80_000, availability: 'AVAILABLE', observedAt: daysAgo(3) }
   );
   db.leads.push({ id: 'lead-1', tenantId: 't1', contactId: C1, stage: 'contato' });
@@ -108,6 +108,7 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  vi.unstubAllGlobals();
   await Promise.all(openServers.splice(0).map((server) => new Promise((resolve) => server.close(resolve))));
 });
 
@@ -436,5 +437,197 @@ describe('tabelas de taxa (/api/credit-simulations/rate-tables)', () => {
     const list = await request(admin).get(`/api/contacts/${C1}/simulations`);
     expect(list.body.data.items).toHaveLength(1);
     expect(list.body.data.items[0]).toMatchObject({ rateTable: { name: 'Tabela Normal' }, bank: 'Banco Exemplo', monthlyRateBps: 180 });
+  });
+});
+
+describe('Cartão Benefício — Saque com catálogo publicado da Fatorcard', () => {
+  const optionsPath = `${SIMULATIONS}/fatorcard-options`;
+  const potentialPath = '/api/credit-simulations/fatorcard/potential';
+  const maringaOption = {
+    id: 'mga-normal-72',
+    agreementId: 'PREF_MARINGA',
+    agreementName: 'Prefeitura de Maringá',
+    table: 'Normal',
+    monthlyRateBps: 430.123456,
+    termMonths: 72,
+    coefficient: 0.04743059613347606,
+    firstDueDate: '2099-01-10',
+    validFrom: '2020-01-01',
+    validTo: '2098-12-31',
+    minimumReleasedCents: 50_000,
+  };
+  const goianiaOption = {
+    ...maringaOption,
+    id: 'gyn-normal-72',
+    agreementId: 'PREF_GOIANIA',
+    agreementName: 'Prefeitura de Goiânia',
+    monthlyRateBps: 550,
+    coefficient: 0.05976763309197055,
+  };
+  const stubCatalog = (changes: Record<string, unknown> = {}) => {
+    const fetch = vi.fn(async (url: URL) => new Response(JSON.stringify({
+      source: 'database',
+      catalogVersion: 40,
+      calculationVersion: 'fatorcard-benefit-v1',
+      simulationDate: url.searchParams.get('date'),
+      options: [maringaOption, goianiaOption],
+      ...changes,
+    })));
+    vi.stubGlobal('fetch', fetch);
+    return fetch;
+  };
+  const selection = (preview: { catalogVersion: number; simulationDate: string }, optionId: string, installmentCents = 25_000) => ({
+    product: 'BENEFIT_WITHDRAWAL',
+    installmentCents,
+    termMonths: 72,
+    fatorcard: {
+      optionId,
+      catalogVersion: preview.catalogVersion,
+      simulationDate: preview.simulationDate,
+    },
+  });
+
+  it('consulta apenas opções de Maringá, usa margem antiga identificada e grava condição imutável', async () => {
+    state.db.vinculos[0]!.convenioId = 'maringa-prefeitura';
+    const fetch = stubCatalog();
+    const server = await buildApp();
+    const preview = await request(server).get(optionsPath);
+    expect(preview.status).toBe(200);
+    expect(preview.body.data).toMatchObject({
+      product: 'BENEFIT_WITHDRAWAL',
+      margin: { availableCents: 25_000, availability: 'AVAILABLE' },
+      options: [maringaOption],
+    });
+    const saved = await request(server).post(SIMULATIONS).send(selection(preview.body.data, maringaOption.id));
+    expect(saved.status).toBe(201);
+    const releasedCents = Math.round(25_000 / maringaOption.coefficient);
+    expect(saved.body.data).toMatchObject({
+      product: 'BENEFIT_WITHDRAWAL',
+      margin: { availableCents: 25_000, availability: 'AVAILABLE' },
+      releasedCents,
+      monthlyRateBps: 430.123456,
+      totalInterestCents: null,
+      totalCostCents: 25_000 * 72 - releasedCents,
+      fatorcard: {
+        optionId: maringaOption.id,
+        table: 'Normal',
+        catalogVersion: 40,
+        calculationVersion: 'fatorcard-benefit-v1',
+        marginProduct: 'CREDIT_CARD',
+        coefficient: maringaOption.coefficient,
+      },
+    });
+    expect(fetch).toHaveBeenCalledTimes(2);
+    const url = fetch.mock.calls[0]![0];
+    expect(url.pathname).toBe('/api/public/benefit-simulation-rates');
+    expect([...url.searchParams.keys()]).toEqual(['date']);
+    expect(state.db.feedbackEvents[0]).toMatchObject({
+      type: 'simulation.created',
+      payload: { vinculoIds: ['vin_001'], simulation: { marginAvailability: 'AVAILABLE', product: 'BENEFIT_WITHDRAWAL', monthlyRateBps: 430 } },
+    });
+  });
+
+  it('preserva margem bloqueada positiva de Goiânia e bloqueia mudança de condição entre consulta e gravação', async () => {
+    state.db.vinculos[0]!.convenioId = 'goiania-prefeitura';
+    state.db.margins.push({
+      id: 'saque', vinculoId: 'v1', tenantId: 't1', product: 'BENEFIT_WITHDRAWAL',
+      availableCents: 31_000, availability: 'BLOCKED', observedAt: daysAgo(35),
+    });
+    stubCatalog();
+    const server = await buildApp();
+    const preview = (await request(server).get(optionsPath)).body.data;
+    expect(preview.margin).toMatchObject({ availableCents: 31_000, availability: 'BLOCKED', stale: true });
+    const input = selection(preview, goianiaOption.id);
+    const changed = await request(server).post(SIMULATIONS).send({
+      ...input, fatorcard: { ...input.fatorcard, marginAvailability: 'AVAILABLE' },
+    });
+    expect(changed.status).toBe(409);
+    expect(changed.body.error.code).toBe('MARGIN_CHANGED');
+    const saved = await request(server).post(SIMULATIONS).send({
+      ...input, fatorcard: { ...input.fatorcard, marginAvailability: 'BLOCKED' },
+    });
+    expect(saved.status).toBe(201);
+    expect(saved.body.data.margin.availability).toBe('BLOCKED');
+    expect(state.db.feedbackEvents[0]).toMatchObject({ payload: { simulation: { marginAvailability: 'BLOCKED' } } });
+  });
+
+  it('recusa tabela de outro convênio, versão antiga, valor abaixo do mínimo e fonte sem publicação', async () => {
+    state.db.vinculos[0]!.convenioId = 'maringa-prefeitura';
+    stubCatalog();
+    const server = await buildApp();
+    const preview = (await request(server).get(optionsPath)).body.data;
+    const wrongAgreement = await request(server).post(SIMULATIONS).send(selection(preview, goianiaOption.id));
+    expect(wrongAgreement.body.error.code).toBe('FATORCARD_OPTION_INVALID');
+    const wrongVersion = await request(server).post(SIMULATIONS).send(selection({ ...preview, catalogVersion: 39 }, maringaOption.id));
+    expect(wrongVersion.status).toBe(409);
+    expect(wrongVersion.body.error.code).toBe('FATORCARD_CATALOG_CHANGED');
+    const tooLow = await request(server).post(SIMULATIONS).send(selection(preview, maringaOption.id, 1));
+    expect(tooLow.body.error.code).toBe('BELOW_MINIMUM');
+    stubCatalog({ source: 'fallback' });
+    const unavailable = await request(server).get(optionsPath);
+    expect(unavailable.status).toBe(503);
+    expect(unavailable.body.error.code).toBe('FATORCARD_CATALOG_UNAVAILABLE');
+    expect(state.db.simulations).toHaveLength(0);
+  });
+
+  it('mantém escopo do tenant e não interpreta cartão genérico como saque de Goiânia', async () => {
+    state.db.vinculos[0]!.convenioId = 'goiania-prefeitura';
+    const fetch = stubCatalog();
+    const wrongTenant = await request(await buildApp({ tenantId: 't2' })).get(optionsPath);
+    expect(wrongTenant.status).toBe(404);
+    const noMargin = await request(await buildApp()).get(optionsPath);
+    expect(noMargin.status).toBe(422);
+    expect(noMargin.body.error.code).toBe('MARGIN_UNAVAILABLE');
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it('reconhece o cartão genérico legado de Maringá apenas para o órgão e portal de origem esperados', async () => {
+    const vinculo = state.db.vinculos[0]!;
+    vinculo.convenioId = 'maringa-prefeitura';
+    vinculo.orgSeen = 'Maringá Prev';
+    const server = await buildApp();
+    expect((await request(server).get(optionsPath)).body.error.code).toBe('MARGIN_UNAVAILABLE');
+    vinculo.orgSeen = 'PREF. MARINGÁ-PR';
+    state.db.margins[1]!.sourceOrigin = 'https://portal.example.test';
+    expect((await request(server).get(optionsPath)).body.error.code).toBe('MARGIN_UNAVAILABLE');
+  });
+
+  it('estima um cenário por lead e mantém os subtotais disponível e bloqueado separados', async () => {
+    stubCatalog();
+    const bond = (id: string, convenioId: string, availability: string, availableCents: number) => ({
+      id, source: 'margens', convenioId, orgSeen: 'Órgão sintético', suppressedAt: null, suppressionReason: null,
+      margins: [{ product: 'BENEFIT_WITHDRAWAL', availability, availableCents, observedAt: daysAgo(40) }],
+    });
+    const readLeads = vi.spyOn(state.prisma.lead, 'findMany').mockResolvedValue([
+      { id: 'l1', contact: { tenantId: 't1', deceasedAt: null, vinculos: [
+        bond('v1', 'maringa-prefeitura', 'AVAILABLE', 25_000),
+        bond('v2', 'goiania-prefeitura', 'BLOCKED', 90_000),
+      ] } },
+      { id: 'l2', contact: { tenantId: 't1', deceasedAt: null, vinculos: [
+        bond('v3', 'goiania-prefeitura', 'BLOCKED', 31_000),
+      ] } },
+      { id: 'l3', contact: { tenantId: 't1', deceasedAt: null, vinculos: [
+        bond('v4', 'maringa-prefeitura', 'AVAILABLE', 42),
+      ] } },
+    ]);
+    const estimated = await request(await buildApp()).get(potentialPath);
+    expect(estimated.status).toBe(200);
+    const availableReleased = Math.round(25_000 / maringaOption.coefficient);
+    expect(estimated.body.data).toMatchObject({
+      totalLeads: 3,
+      simulatedLeads: 2,
+      excludedLeads: 1,
+      staleLeads: 2,
+      releasedCents: availableReleased,
+      exclusions: { BELOW_MINIMUM: 1 },
+      groups: {
+        available: { simulatedLeads: 1, marginCents: 25_000, releasedCents: availableReleased },
+        blocked: { simulatedLeads: 1, marginCents: 31_000, releasedCents: Math.round(31_000 / goianiaOption.coefficient) },
+      },
+    });
+    expect(readLeads).toHaveBeenCalledWith(expect.objectContaining({
+      where: { tenantId: 't1', contact: { tenantId: 't1' } },
+    }));
+    expect(state.db.simulations).toHaveLength(0);
   });
 });

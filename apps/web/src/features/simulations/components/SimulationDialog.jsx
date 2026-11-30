@@ -54,7 +54,7 @@ const Field = ({ id, label, error = null, help = null, children }) => (
 const describedBy = (id, { error, help }) => (error ? `${id}-error` : help ? `${id}-help` : undefined);
 
 /** Margem lida há mais de 30 dias: avisa e oferece o pedido de nova leitura (o mesmo do cartão de margem). */
-const StaleMarginNotice = ({ contactId, vinculo, ageLabel }) => {
+export const StaleMarginNotice = ({ contactId, vinculo, ageLabel }) => {
   const refresh = useMarginRefreshRequest(contactId);
   const request = resolveRefreshRequest(vinculo);
   const requestedAt = formatDayTime(request.requestedAt);
@@ -129,9 +129,9 @@ const ResultPanel = ({ result }) => (
 );
 
 /** Histórico das simulações do vínculo, da mais nova para a mais antiga. */
-const History = ({ query, onUse, useLabel, UseIcon, useDisabled }) => {
+export const SimulationHistory = ({ query, onUse, useLabel, UseIcon, useDisabled, onlyBenefit = false }) => {
   const titleId = useId();
-  const items = query.data ?? [];
+  const items = (query.data ?? []).filter((simulation) => !onlyBenefit || simulation.fatorcard);
   return (
     <section aria-labelledby={titleId} className="space-y-2" data-slot="simulation-history">
       <h3 id={titleId} className="text-sm font-medium text-foreground">
@@ -159,6 +159,7 @@ const History = ({ query, onUse, useLabel, UseIcon, useDisabled }) => {
                 </p>
                 <p className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-muted-foreground">
                   <span className="tabular-nums">{describeSimulationOrigin(simulation)}</span>
+                  {simulation.margin?.availability === 'BLOCKED' ? <Badge variant="warning">Margem bloqueada</Badge> : null}
                   {simulation.margin?.stale ? <Badge variant="warning">Margem desatualizada</Badge> : null}
                 </p>
               </div>
@@ -492,7 +493,7 @@ const SimulationDialog = ({ open, onOpenChange, contactId, vinculo, margin, view
             </DialogFooter>
           </form>
 
-          <History
+          <SimulationHistory
             query={historyQuery}
             useLabel={inConversation ? 'Levar à mensagem' : 'Copiar resumo'}
             UseIcon={inConversation ? MessageSquareText : Copy}

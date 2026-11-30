@@ -16,7 +16,9 @@ nixpkgsArchive = '01fbdeef22b76df85ea168fbfe1bfd9e63681b30'
 [phases.install]
 cmds = [
   'npm install -g corepack@0.24.1 && corepack enable',
-  'pnpm install --frozen-lockfile --prefer-offline'
+  # O Railway fornece NODE_ENV=production durante o build. O postinstall e a
+  # compilação precisam das ferramentas de desenvolvimento (tsup e Prisma).
+  'pnpm install --prod=false --frozen-lockfile --prefer-offline'
 ]
 
 # A API empacota @ticketz/{core,shared,storage,contracts,wa-contracts} a partir do código-fonte

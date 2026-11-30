@@ -1196,8 +1196,8 @@ model CreditRateTable {
   @@map("credit_rate_tables")
 }
 
-/// Simulação de crédito consignado de um vínculo e de um produto (Tabela Price; ver
-/// packages/contracts/src/credit-simulation.ts). IMUTÁVEL depois de criada: nova simulação = novo registro (um
+/// Simulação de crédito de um vínculo. Empréstimos usam Price; saque benefício usa o catálogo Fatorcard.
+/// IMUTÁVEL depois de criada: nova simulação = novo registro (um
 /// gatilho no banco recusa UPDATE; só as FKs opcionais podem ser anuladas quando o lead ou a tabela são apagados).
 /// Dinheiro em centavos inteiros (nunca Float). Guarda a margem e a data da leitura usadas.
 model CreditSimulation {
@@ -1206,15 +1206,20 @@ model CreditSimulation {
   contactId            String
   vinculoId            String
   leadId               String?
-  /// MarginProduct do contrato Margens (nesta versão só PAYROLL_LOAN é simulado).
+  /// MarginProduct do contrato Margens.
   product              String
   installmentCents     Int
   termMonths           Int
   monthlyRateBps       Int
   releasedCents        Int
   totalPaidCents       Int
-  totalInterestCents   Int
-  /// Margem livre do produto e a data da leitura no portal usadas nesta simulação.
+  /// Vazio para saque Fatorcard: a diferença inclui encargos, além de juros.
+  totalInterestCents   Int?
+  /// Identificação e condição do catálogo publicado no momento da simulação.
+  fatorcard            Json?
+  /// Estado da leitura original usada na simulação.
+  marginAvailability   String   @default("AVAILABLE")
+  /// Valor de margem do produto e a data da leitura no portal usados nesta simulação.
   marginAvailableCents Int
   marginObservedAt     DateTime @db.Timestamptz(3)
   /// A margem tinha sido lida há mais de 30 dias quando a simulação foi feita.

@@ -1,4 +1,4 @@
-import type { ContactVinculoMargin, CreditSimulation } from '@prisma/client';
+import type { ContactVinculoMargin, CreditSimulation, Prisma } from '@prisma/client';
 import {
   MARGIN_STALE_AFTER_DAYS,
   isMarginReadingStale,
@@ -10,76 +10,21 @@ import {
 import { prisma } from '../../lib/prisma';
 import { emitSimulationCreated } from '../integrations/margens/feedback-emitters';
 
-/**
- * Simulação de crédito consignado de UM vínculo e UM produto.
- *
- * O cálculo é a função pura de `@ticketz/contracts` (Tabela Price, centavos inteiros). Aqui ficam as regras, que
- * valem no SERVIDOR (a tela só as antecipa):
- *   - só o empréstimo (`PAYROLL_LOAN`) é simulado nesta versão; cartões têm outra mecânica e ficam fora;
- *   - contato com óbito informado ou vínculo suprimido pela origem: não simula;
- *   - precisa haver margem DISPONÍVEL lida para o produto, e a parcela não pode passar da margem livre;
- *   - margem lida há mais de 30 dias: simula, e a simulação fica marcada (`marginStale`);
- *   - com tabela de taxa, a taxa e o banco são os da tabela e o prazo precisa caber nela.
- * A simulação é imutável: nova simulação = novo registro (não existe caminho de atualização). Ao criar, sai
- * `simulation.created` na fila de retorno do Margens, só com o vínculo simulado.
- */
+import {
+  BENEFIT_WITHDRAWAL_PRODUCT,
+  calculateFatorcardReleasedCents,
+  getFatorcardAgreementId,
+  loadFatorcardCatalog,
+  type BenefitMarginAvailability,
+  type FatorcardCatalog,
+  type FatorcardRequest,
+} from './fatorcard-catalog';
+import { CreditSimulationBlockedError } from './simulation-blocks';
 
-export type CreditSimulationBlockCode =
-  | 'PRODUCT_NOT_SUPPORTED'
-  | 'CONTACT_DECEASED'
-  | 'VINCULO_SUPPRESSED'
-  | 'MARGIN_UNAVAILABLE'
-  | 'INSTALLMENT_ABOVE_MARGIN'
-  | 'RATE_REQUIRED'
-  | 'RATE_TABLE_NOT_FOUND'
-  | 'RATE_TABLE_INACTIVE'
-  | 'RATE_TABLE_CHANGED'
-  | 'TERM_OUTSIDE_RATE_TABLE';
-
-const BLOCK_STATUS: Record<CreditSimulationBlockCode, number> = {
-  PRODUCT_NOT_SUPPORTED: 422,
-  CONTACT_DECEASED: 409,
-  VINCULO_SUPPRESSED: 409,
-  MARGIN_UNAVAILABLE: 422,
-  INSTALLMENT_ABOVE_MARGIN: 422,
-  RATE_REQUIRED: 400,
-  RATE_TABLE_NOT_FOUND: 404,
-  RATE_TABLE_INACTIVE: 422,
-  RATE_TABLE_CHANGED: 409,
-  TERM_OUTSIDE_RATE_TABLE: 422,
-};
-
-const BLOCK_MESSAGES: Record<CreditSimulationBlockCode, string> = {
-  PRODUCT_NOT_SUPPORTED:
-    'Nesta versão só o empréstimo consignado é simulado. Cartão consignado e cartão benefício dependem do limite e das regras de saque de cada banco.',
-  CONTACT_DECEASED: 'Óbito informado para este contato: não é possível simular.',
-  VINCULO_SUPPRESSED: 'Este vínculo está marcado como não contatar pela origem: não é possível simular.',
-  MARGIN_UNAVAILABLE: 'Não há margem disponível lida para este produto neste vínculo.',
-  INSTALLMENT_ABOVE_MARGIN: 'A parcela passa da margem livre lida para este produto.',
-  RATE_REQUIRED: 'Escolha uma tabela de taxa ou informe a taxa mensal.',
-  RATE_TABLE_NOT_FOUND: 'Tabela de taxa não encontrada.',
-  RATE_TABLE_INACTIVE: 'Esta tabela de taxa está desativada.',
-  RATE_TABLE_CHANGED: 'A taxa desta tabela mudou. Confira o resultado com a taxa atual e salve de novo.',
-  TERM_OUTSIDE_RATE_TABLE: 'O prazo está fora do intervalo aceito por esta tabela de taxa.',
-};
-
-/** Recusa de regra de negócio: a rota responde `{ success:false, error:{ code, message, details } }` com `status`. */
-export class CreditSimulationBlockedError extends Error {
-  public readonly status: number;
-  constructor(
-    public readonly code: CreditSimulationBlockCode,
-    public readonly details: Record<string, unknown> = {}
-  ) {
-    super(BLOCK_MESSAGES[code]);
-    this.name = 'CreditSimulationBlockedError';
-    this.status = BLOCK_STATUS[code];
-  }
-}
-
-export const isCreditSimulationBlockedError = (error: unknown): error is CreditSimulationBlockedError =>
-  error instanceof CreditSimulationBlockedError;
+export { CreditSimulationBlockedError, isCreditSimulationBlockedError, type CreditSimulationBlockCode } from './simulation-blocks';
 
 type MarginReading = Pick<ContactVinculoMargin, 'product' | 'availableCents' | 'availability' | 'observedAt'>;
+type BenefitMarginReading = MarginReading & Pick<ContactVinculoMargin, 'sourceOrigin'>;
 
 export type SimulationMarginBasis = {
   product: SimulatedMarginProduct;
@@ -88,50 +33,88 @@ export type SimulationMarginBasis = {
   marginStale: boolean;
 };
 
-/**
- * As regras de bloqueio, puras (sem banco): devolvem a margem que a simulação vai usar ou lançam a recusa.
- * Ordem: produto → óbito → vínculo suprimido → margem disponível → parcela dentro da margem.
- */
+type ContactState = { deceasedAt: Date | null };
+type VinculoSuppression = { suppressedAt: Date | null; suppressionReason?: string | null };
+type BenefitVinculo = VinculoSuppression & { source: string; convenioId: string; orgSeen: string; margins: readonly BenefitMarginReading[] };
+
+const assertVinculoCanSimulate = (contact: ContactState, vinculo: VinculoSuppression): void => {
+  if (contact.deceasedAt) throw new CreditSimulationBlockedError('CONTACT_DECEASED');
+  if (vinculo.suppressedAt) {
+    throw new CreditSimulationBlockedError(vinculo.suppressionReason === 'DECEASED' ? 'CONTACT_DECEASED' : 'VINCULO_SUPPRESSED', {
+      reason: vinculo.suppressionReason ?? null,
+    });
+  }
+};
+
+const resolveMargin = (
+  product: string,
+  margin: MarginReading | undefined,
+  installmentCents: number,
+  now: Date,
+  allowBlocked = false,
+) => {
+  const available = margin?.availableCents;
+  const availability = margin?.availability;
+  const eligible = availability === 'AVAILABLE' || (allowBlocked && availability === 'BLOCKED');
+  if (!margin || !eligible || typeof available !== 'number' || !Number.isSafeInteger(available) || available < 1) {
+    throw new CreditSimulationBlockedError('MARGIN_UNAVAILABLE', { product, availability: availability ?? null });
+  }
+  if (installmentCents > available) {
+    throw new CreditSimulationBlockedError(
+      availability === 'BLOCKED' ? 'INSTALLMENT_ABOVE_BLOCKED_MARGIN' : 'INSTALLMENT_ABOVE_MARGIN',
+      { installmentCents, marginAvailableCents: available },
+    );
+  }
+  return {
+    marginAvailableCents: available,
+    marginObservedAt: margin.observedAt,
+    marginStale: isMarginReadingStale(margin.observedAt, now),
+    marginAvailability: availability === 'BLOCKED' ? 'BLOCKED' as const : 'AVAILABLE' as const,
+  };
+};
+
+/** Regras do empréstimo Price mantidas para as simulações existentes. */
 export const resolveSimulationBasis = ({
-  product,
-  installmentCents,
-  contact,
-  vinculo,
-  margins,
-  now,
+  product, installmentCents, contact, vinculo, margins, now,
 }: {
   product: string;
   installmentCents: number;
-  contact: { deceasedAt: Date | null };
-  vinculo: { suppressedAt: Date | null; suppressionReason?: string | null };
+  contact: ContactState;
+  vinculo: VinculoSuppression;
   margins: readonly MarginReading[];
   now: Date;
 }): SimulationMarginBasis => {
   if (!isSimulatedMarginProduct(product)) {
     throw new CreditSimulationBlockedError('PRODUCT_NOT_SUPPORTED', { product });
   }
-  if (contact.deceasedAt) {
-    throw new CreditSimulationBlockedError('CONTACT_DECEASED');
-  }
-  if (vinculo.suppressedAt) {
-    // Óbito informado só no vínculo conta como óbito; os demais motivos, como "não contatar".
-    throw new CreditSimulationBlockedError(vinculo.suppressionReason === 'DECEASED' ? 'CONTACT_DECEASED' : 'VINCULO_SUPPRESSED', {
-      reason: vinculo.suppressionReason ?? null,
-    });
-  }
-  const margin = margins.find((candidate) => candidate.product === product) ?? null;
-  const available = margin?.availableCents ?? null;
-  if (!margin || margin.availability !== 'AVAILABLE' || typeof available !== 'number' || !Number.isInteger(available) || available < 1) {
-    throw new CreditSimulationBlockedError('MARGIN_UNAVAILABLE', { product, availability: margin?.availability ?? null });
-  }
-  if (installmentCents > available) {
-    throw new CreditSimulationBlockedError('INSTALLMENT_ABOVE_MARGIN', { installmentCents, marginAvailableCents: available });
-  }
+  assertVinculoCanSimulate(contact, vinculo);
+  const margin = resolveMargin(product, margins.find((candidate) => candidate.product === product), installmentCents, now);
   return {
     product,
-    marginAvailableCents: available,
-    marginObservedAt: margin.observedAt,
-    marginStale: isMarginReadingStale(margin.observedAt, now),
+    marginAvailableCents: margin.marginAvailableCents,
+    marginObservedAt: margin.marginObservedAt,
+    marginStale: margin.marginStale,
+  };
+};
+
+export const resolveBenefitSimulationBasis = (contact: ContactState, vinculo: BenefitVinculo, now: Date, installmentCents = 0) => {
+  assertVinculoCanSimulate(contact, vinculo);
+  const agreementId = getFatorcardAgreementId(vinculo);
+  if (!agreementId) throw new CreditSimulationBlockedError('NO_BENEFIT_VINCULO');
+
+  // O produto explícito prevalece, inclusive quando a nova leitura é indisponível.
+  // O Consignet rotulava o saque de Maringá como cartão genérico nos registros anteriores.
+  const normalizedOrg = vinculo.orgSeen.normalize('NFD').replace(/\p{Diacritic}/gu, '')
+    .toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+  const maringaConsignet = agreementId === 'PREF_MARINGA' && normalizedOrg === 'pref maringa pr';
+  const reading = vinculo.margins.find(({ product }) => product === BENEFIT_WITHDRAWAL_PRODUCT)
+    ?? (maringaConsignet
+      ? vinculo.margins.find(({ product, sourceOrigin }) => product === 'CREDIT_CARD' && sourceOrigin === 'https://www.www1.consignet.com.br')
+      : undefined);
+  return {
+    agreementId,
+    originalMarginProduct: reading?.product ?? BENEFIT_WITHDRAWAL_PRODUCT,
+    ...resolveMargin(BENEFIT_WITHDRAWAL_PRODUCT, reading, installmentCents, now, true),
   };
 };
 
@@ -148,6 +131,7 @@ export type CreateCreditSimulationInput = {
   rateTableId?: string | null;
   /** Banco informado à mão (só sem tabela; com tabela vale o banco dela). */
   bank?: string | null;
+  fatorcard?: FatorcardRequest;
   author: { id: string; name: string };
   now?: Date;
 };
@@ -159,97 +143,192 @@ const cleanText = (value: string | null | undefined, max: number): string | null
   return trimmed ? trimmed.slice(0, max) : null;
 };
 
+type SimulationContext = Pick<Prisma.TransactionClient, 'contact' | 'contactVinculo'>;
+type SimulationIds = Pick<CreateCreditSimulationInput, 'tenantId' | 'contactId' | 'vinculoId'>;
+
+const loadSimulationContext = async (db: SimulationContext, { tenantId, contactId, vinculoId }: SimulationIds) => {
+  const contact = await db.contact.findFirst({ where: { id: contactId, tenantId }, select: { id: true, deceasedAt: true } });
+  if (!contact) return { status: 'not_found', resource: 'Contact' } as const;
+
+  const vinculo = await db.contactVinculo.findFirst({
+    where: { id: vinculoId, tenantId, contactId: contact.id },
+    include: { margins: { where: { tenantId } } },
+  });
+  if (!vinculo) return { status: 'not_found', resource: 'ContactVinculo' } as const;
+  return { status: 'ok', contact, vinculo } as const;
+};
+
+const serializeMarginBasis = (
+  basis: Pick<SimulationMarginBasis, 'marginAvailableCents' | 'marginObservedAt' | 'marginStale'>,
+  availability?: BenefitMarginAvailability,
+) => ({
+  availableCents: basis.marginAvailableCents,
+  observedAt: basis.marginObservedAt.toISOString(),
+  stale: basis.marginStale,
+  staleAfterDays: MARGIN_STALE_AFTER_DAYS,
+  ...(availability ? { availability } : {}),
+});
+
+export const getFatorcardSimulationOptions = async (ids: SimulationIds, now = new Date()) => {
+  const context = await loadSimulationContext(prisma, ids);
+  if (context.status === 'not_found') return context;
+  const basis = resolveBenefitSimulationBasis(context.contact, context.vinculo, now);
+  const catalog = await loadFatorcardCatalog(now);
+  const options = catalog.options.filter(({ agreementId }) => agreementId === basis.agreementId);
+  if (!options.length) throw new CreditSimulationBlockedError('NO_ACTIVE_TABLE');
+  return {
+    status: 'ok',
+    data: {
+      ...catalog,
+      product: BENEFIT_WITHDRAWAL_PRODUCT,
+      margin: serializeMarginBasis(basis, basis.marginAvailability),
+      options,
+    },
+  } as const;
+};
+
+const resolvePayrollPricing = async (tx: Prisma.TransactionClient, input: CreateCreditSimulationInput) => {
+  const { tenantId, installmentCents, termMonths } = input;
+  let monthlyRateBps = input.monthlyRateBps ?? null;
+  let rateTableId: string | null = null;
+  let rateTableName: string | null = null;
+  let bank = cleanText(input.bank, 120);
+  if (input.rateTableId) {
+    const table = await tx.creditRateTable.findFirst({ where: { id: input.rateTableId, tenantId } });
+    if (!table) throw new CreditSimulationBlockedError('RATE_TABLE_NOT_FOUND', { rateTableId: input.rateTableId });
+    if (!table.isActive) throw new CreditSimulationBlockedError('RATE_TABLE_INACTIVE', { rateTableId: table.id });
+    if (termMonths < table.minTermMonths || termMonths > table.maxTermMonths) {
+      throw new CreditSimulationBlockedError('TERM_OUTSIDE_RATE_TABLE', {
+        termMonths,
+        minTermMonths: table.minTermMonths,
+        maxTermMonths: table.maxTermMonths,
+      });
+    }
+    if (monthlyRateBps !== null && monthlyRateBps !== table.monthlyRateBps) {
+      throw new CreditSimulationBlockedError('RATE_TABLE_CHANGED', { monthlyRateBps: table.monthlyRateBps });
+    }
+    monthlyRateBps = table.monthlyRateBps;
+    rateTableId = table.id;
+    rateTableName = table.name;
+    bank = cleanText(table.bank, 120);
+  }
+  if (monthlyRateBps === null) throw new CreditSimulationBlockedError('RATE_REQUIRED');
+  return {
+    ...simulatePayrollLoan({ installmentCents, termMonths, monthlyRateBps }),
+    rateTableId,
+    rateTableName,
+    bank,
+  };
+};
+
+const resolveFatorcardPricing = (
+  input: CreateCreditSimulationInput,
+  selection: FatorcardRequest,
+  catalog: FatorcardCatalog,
+  basis: ReturnType<typeof resolveBenefitSimulationBasis>,
+) => {
+  if (catalog.catalogVersion !== selection.catalogVersion || catalog.simulationDate !== selection.simulationDate) {
+    throw new CreditSimulationBlockedError('FATORCARD_CATALOG_CHANGED', {
+      catalogVersion: catalog.catalogVersion,
+      simulationDate: catalog.simulationDate,
+    });
+  }
+  const option = catalog.options.find(({ id }) => id === selection.optionId);
+  if (!option || option.agreementId !== basis.agreementId || option.termMonths !== input.termMonths) {
+    throw new CreditSimulationBlockedError('FATORCARD_OPTION_INVALID');
+  }
+  if (selection.marginAvailability && selection.marginAvailability !== basis.marginAvailability) {
+    throw new CreditSimulationBlockedError('MARGIN_CHANGED', { availability: basis.marginAvailability });
+  }
+  const releasedCents = calculateFatorcardReleasedCents(input.installmentCents, option);
+  if (releasedCents < option.minimumReleasedCents) {
+    throw new CreditSimulationBlockedError('BELOW_MINIMUM', { minimumReleasedCents: option.minimumReleasedCents, releasedCents });
+  }
+  const { id: optionId, ...conditions } = option;
+  return {
+    installmentCents: input.installmentCents,
+    termMonths: option.termMonths,
+    // A coluna legada usa pontos-base inteiros. O snapshot mantém a taxa exata do catálogo.
+    monthlyRateBps: Math.round(option.monthlyRateBps),
+    releasedCents,
+    totalPaidCents: input.installmentCents * option.termMonths,
+    totalInterestCents: null,
+    rateTableId: null,
+    rateTableName: option.table,
+    bank: 'Fatorcard',
+    marginAvailability: basis.marginAvailability,
+    fatorcard: {
+      ...conditions,
+      optionId,
+      catalogVersion: catalog.catalogVersion,
+      calculationVersion: catalog.calculationVersion,
+      simulationDate: catalog.simulationDate,
+      marginProduct: basis.originalMarginProduct,
+    },
+  };
+};
+
 export const createCreditSimulation = async (input: CreateCreditSimulationInput): Promise<CreateCreditSimulationResult> => {
-  const { tenantId, contactId, vinculoId, installmentCents, termMonths } = input;
+  const { tenantId, installmentCents, product, fatorcard } = input;
   const now = input.now ?? new Date();
+  const benefit = product === BENEFIT_WITHDRAWAL_PRODUCT;
+  let catalog: FatorcardCatalog | null = null;
+
+  if (benefit && fatorcard) {
+    // Consulta sem transação aberta durante o HTTP, depois de conferir o acesso e a margem.
+    const context = await loadSimulationContext(prisma, input);
+    if (context.status === 'not_found') return context;
+    resolveBenefitSimulationBasis(context.contact, context.vinculo, now, installmentCents);
+    if (input.monthlyRateBps != null || input.rateTableId != null || input.bank != null) {
+      throw new CreditSimulationBlockedError('FATORCARD_OPTION_INVALID');
+    }
+    catalog = await loadFatorcardCatalog(now);
+  } else if (fatorcard) {
+    throw new CreditSimulationBlockedError('FATORCARD_OPTION_INVALID');
+  }
 
   return prisma.$transaction(async (tx) => {
-    const contact = await tx.contact.findFirst({ where: { id: contactId, tenantId }, select: { id: true, deceasedAt: true } });
-    if (!contact) {
-      return { status: 'not_found', resource: 'Contact' };
-    }
-    const vinculo = await tx.contactVinculo.findFirst({
-      where: { id: vinculoId, tenantId, contactId: contact.id },
-      include: { margins: true },
-    });
-    if (!vinculo) {
-      return { status: 'not_found', resource: 'ContactVinculo' };
+    const context = await loadSimulationContext(tx, input);
+    if (context.status === 'not_found') return context;
+    const { contact, vinculo } = context;
+    if (benefit && !fatorcard && getFatorcardAgreementId(vinculo)) {
+      throw new CreditSimulationBlockedError('FATORCARD_SELECTION_REQUIRED');
     }
 
-    const basis = resolveSimulationBasis({
-      product: input.product,
-      installmentCents,
-      contact,
-      vinculo,
-      margins: vinculo.margins,
-      now,
-    });
+    // Recarrega os dados após o catálogo para usar a leitura de margem vigente na gravação.
+    const benefitBasis = catalog ? resolveBenefitSimulationBasis(contact, vinculo, now, installmentCents) : null;
+    const basis = benefitBasis ?? resolveSimulationBasis({ product, installmentCents, contact, vinculo, margins: vinculo.margins, now });
+    const pricing = catalog && fatorcard && benefitBasis
+      ? resolveFatorcardPricing(input, fatorcard, catalog, benefitBasis)
+      : await resolvePayrollPricing(tx, input);
 
-    let monthlyRateBps = input.monthlyRateBps ?? null;
-    let rateTable: { id: string; name: string } | null = null;
-    let bank = cleanText(input.bank, 120);
-    if (input.rateTableId) {
-      const table = await tx.creditRateTable.findFirst({ where: { id: input.rateTableId, tenantId } });
-      if (!table) {
-        throw new CreditSimulationBlockedError('RATE_TABLE_NOT_FOUND', { rateTableId: input.rateTableId });
-      }
-      if (!table.isActive) {
-        throw new CreditSimulationBlockedError('RATE_TABLE_INACTIVE', { rateTableId: table.id });
-      }
-      if (termMonths < table.minTermMonths || termMonths > table.maxTermMonths) {
-        throw new CreditSimulationBlockedError('TERM_OUTSIDE_RATE_TABLE', {
-          termMonths,
-          minTermMonths: table.minTermMonths,
-          maxTermMonths: table.maxTermMonths,
-        });
-      }
-      // O atendente viu um resultado calculado com uma taxa: se a tabela mudou nesse meio-tempo, não grava outro.
-      if (monthlyRateBps !== null && monthlyRateBps !== table.monthlyRateBps) {
-        throw new CreditSimulationBlockedError('RATE_TABLE_CHANGED', { monthlyRateBps: table.monthlyRateBps });
-      }
-      monthlyRateBps = table.monthlyRateBps;
-      rateTable = { id: table.id, name: table.name };
-      bank = cleanText(table.bank, 120);
-    }
-    if (monthlyRateBps === null) {
-      throw new CreditSimulationBlockedError('RATE_REQUIRED');
-    }
-
-    const result = simulatePayrollLoan({ installmentCents, termMonths, monthlyRateBps });
-    // O lead é único por contato no tenant: a simulação fica ligada a ele quando existe.
     const lead = await tx.lead.findFirst({ where: { tenantId, contactId: contact.id }, select: { id: true } });
-
     const simulation = await tx.creditSimulation.create({
       data: {
         tenantId,
         contactId: contact.id,
         vinculoId: vinculo.id,
         leadId: lead?.id ?? null,
-        product: basis.product,
-        installmentCents: result.installmentCents,
-        termMonths: result.termMonths,
-        monthlyRateBps: result.monthlyRateBps,
-        releasedCents: result.releasedCents,
-        totalPaidCents: result.totalPaidCents,
-        totalInterestCents: result.totalInterestCents,
+        product,
+        ...pricing,
         marginAvailableCents: basis.marginAvailableCents,
         marginObservedAt: basis.marginObservedAt,
         marginStale: basis.marginStale,
-        rateTableId: rateTable?.id ?? null,
-        rateTableName: rateTable?.name ?? null,
-        bank,
         createdById: input.author.id,
         createdByName: cleanText(input.author.name, 200) ?? 'Atendente',
         createdAt: now,
       },
     });
 
-    // Por último na transação: retorno para o Margens, só com o vínculo simulado (falha não desfaz a simulação).
     await emitSimulationCreated(tx, {
       tenantId,
       contactId: contact.id,
       vinculo: { source: vinculo.source, externalId: vinculo.externalId },
-      simulation: { ...simulation, product: basis.product },
+      simulation: {
+        ...simulation,
+        product: benefitBasis ? BENEFIT_WITHDRAWAL_PRODUCT : 'PAYROLL_LOAN',
+        ...(benefitBasis ? { marginAvailability: benefitBasis.marginAvailability } : {}),
+      },
       occurredAt: now,
     });
 
@@ -283,6 +362,13 @@ export const listCreditSimulations = async ({
   });
 };
 
+const publishedMonthlyRateBps = (simulation: CreditSimulation): number => {
+  const snapshot = simulation.fatorcard;
+  return snapshot && typeof snapshot === 'object' && !Array.isArray(snapshot) && typeof snapshot.monthlyRateBps === 'number'
+    ? snapshot.monthlyRateBps
+    : simulation.monthlyRateBps;
+};
+
 export const serializeCreditSimulation = (simulation: CreditSimulation) => ({
   id: simulation.id,
   contactId: simulation.contactId,
@@ -291,17 +377,17 @@ export const serializeCreditSimulation = (simulation: CreditSimulation) => ({
   product: simulation.product,
   installmentCents: simulation.installmentCents,
   termMonths: simulation.termMonths,
-  monthlyRateBps: simulation.monthlyRateBps,
+  monthlyRateBps: publishedMonthlyRateBps(simulation),
   releasedCents: simulation.releasedCents,
   totalPaidCents: simulation.totalPaidCents,
   totalInterestCents: simulation.totalInterestCents,
-  /** A margem livre e a leitura usadas. `stale`: lida há mais de `staleAfterDays` dias quando a simulação foi feita. */
-  margin: {
-    availableCents: simulation.marginAvailableCents,
-    observedAt: simulation.marginObservedAt.toISOString(),
-    stale: simulation.marginStale,
-    staleAfterDays: MARGIN_STALE_AFTER_DAYS,
-  },
+  ...(simulation.fatorcard ? {
+    fatorcard: simulation.fatorcard,
+    totalCostCents: simulation.totalPaidCents - simulation.releasedCents,
+  } : {}),
+  margin: serializeMarginBasis(simulation, simulation.fatorcard
+    ? simulation.marginAvailability === 'BLOCKED' ? 'BLOCKED' : 'AVAILABLE'
+    : undefined),
   rateTable: simulation.rateTableName ? { id: simulation.rateTableId, name: simulation.rateTableName } : null,
   bank: simulation.bank,
   createdBy: { id: simulation.createdById, name: simulation.createdByName },

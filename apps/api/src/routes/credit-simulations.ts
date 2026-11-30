@@ -8,6 +8,7 @@ import { requireTenant } from '../middleware/auth';
 import { requireRoles } from '../middleware/policies';
 import {
   createCreditSimulation,
+  getFatorcardSimulationOptions,
   isCreditSimulationBlockedError,
   listCreditSimulations,
   serializeCreditSimulation,
@@ -24,20 +25,29 @@ import {
   updateRateTable,
   type RateTableWriteResult,
 } from '../services/simulations/rate-tables';
+import {
+  BENEFIT_WITHDRAWAL_PRODUCT,
+  FATORCARD_BENEFIT_DISCLAIMER,
+  FATORCARD_BENEFIT_TERMS,
+  fatorcardRequestSchema,
+} from '../services/simulations/fatorcard-catalog';
+import { getFatorcardPotential } from '../services/simulations/fatorcard-potential';
 import { respondWithValidationError } from '../utils/http-validation';
 import { ContactIdParamSchema, parseOrRespond } from './contacts/schemas';
 
 /**
- * Simulação de crédito consignado (empréstimo pela Tabela Price; cálculo em @ticketz/contracts).
+ * Simulação de empréstimo Price e de saque benefício com coeficientes diários da Fatorcard.
  * Autenticação normal de usuário; tudo é filtrado pelo tenant da sessão.
  *
  * Montado em /api/contacts:
- *   POST /:contactId/vinculos/:vinculoId/simulations   cria (201). A parcela não passa da margem livre do produto.
+ *   POST /:contactId/vinculos/:vinculoId/simulations   grava a simulação (201).
+ *   GET  /:contactId/vinculos/:vinculoId/simulations/fatorcard-options  consulta as condições publicadas do vínculo.
  *   GET  /:contactId/simulations[?vinculoId=&limit=]    histórico do contato ou de um vínculo, da mais nova para a
  *                                                      mais antiga
  * A simulação é imutável: não há PUT/PATCH/DELETE.
  *
  * Montado em /api/credit-simulations:
+ *   GET    /fatorcard/potential  estima o potencial de saque benefício da carteira do tenant.
  *   GET    /rate-tables        tabelas de taxa do tenant (ADMIN vê todas; os demais, só as ativas)
  *   POST   /rate-tables        cria                         — só ADMIN
  *   PATCH  /rate-tables/:id    altera (inclusive ativar)    — só ADMIN
@@ -67,6 +77,7 @@ const CreateSimulationSchema = z
     monthlyRateBps: z.number().int().min(minMonthlyRateBps).max(maxMonthlyRateBps).nullable().optional(),
     rateTableId: ResourceId.nullable().optional(),
     bank: z.string().max(120).nullable().optional(),
+    fatorcard: fatorcardRequestSchema.optional(),
   })
   .strict();
 
@@ -93,6 +104,7 @@ contactSimulationsRouter.post(
         monthlyRateBps: body.data.monthlyRateBps ?? null,
         rateTableId: body.data.rateTableId ?? null,
         bank: body.data.bank ?? null,
+        ...(body.data.fatorcard ? { fatorcard: body.data.fatorcard } : {}),
         author: { id: user.id, name: user.name?.trim() || 'Atendente' },
       });
       if (result.status === 'not_found') {
@@ -101,8 +113,30 @@ contactSimulationsRouter.post(
       res.status(201).json({
         success: true,
         data: serializeCreditSimulation(result.simulation),
-        meta: { disclaimer: CREDIT_SIMULATION_DISCLAIMER },
+        meta: { disclaimer: result.simulation.product === BENEFIT_WITHDRAWAL_PRODUCT ? FATORCARD_BENEFIT_DISCLAIMER : CREDIT_SIMULATION_DISCLAIMER },
       });
+    } catch (error) {
+      if (isCreditSimulationBlockedError(error)) {
+        sendError(res, error.status, error.code, error.message, error.details);
+        return;
+      }
+      throw error;
+    }
+  })
+);
+
+contactSimulationsRouter.get(
+  '/:contactId/vinculos/:vinculoId/simulations/fatorcard-options',
+  requireTenant,
+  asyncHandler(async (req: Request, res: Response) => {
+    const params = parseOrRespond(SimulationParamsSchema, req.params, res);
+    if (!params) return;
+    try {
+      const result = await getFatorcardSimulationOptions({ ...params, tenantId: req.user!.tenantId });
+      if (result.status === 'not_found') {
+        throw new NotFoundError(result.resource, result.resource === 'Contact' ? params.contactId : params.vinculoId);
+      }
+      res.json({ success: true, data: result.data, meta: { disclaimer: FATORCARD_BENEFIT_DISCLAIMER } });
     } catch (error) {
       if (isCreditSimulationBlockedError(error)) {
         sendError(res, error.status, error.code, error.message, error.details);
@@ -149,6 +183,36 @@ contactSimulationsRouter.get(
 
 const creditSimulationsRouter: Router = Router();
 creditSimulationsRouter.use(requireTenant);
+
+const FatorcardPotentialQuery = z.object({
+  termMonths: z.string().regex(/^\d{1,3}$/).transform(Number).pipe(z.literal(FATORCARD_BENEFIT_TERMS)).optional(),
+  table: z.string().trim().min(1).max(120).optional(),
+});
+
+creditSimulationsRouter.get(
+  '/fatorcard/potential',
+  asyncHandler(async (req: Request, res: Response) => {
+    const query = FatorcardPotentialQuery.safeParse(req.query);
+    if (!query.success) {
+      respondWithValidationError(res, query.error.issues);
+      return;
+    }
+    try {
+      const data = await getFatorcardPotential({
+        tenantId: req.user!.tenantId,
+        termMonths: query.data.termMonths ?? 72,
+        table: query.data.table ?? 'Normal',
+      });
+      res.json({ success: true, data, meta: { disclaimer: FATORCARD_BENEFIT_DISCLAIMER } });
+    } catch (error) {
+      if (isCreditSimulationBlockedError(error)) {
+        sendError(res, error.status, error.code, error.message, error.details);
+        return;
+      }
+      throw error;
+    }
+  })
+);
 
 const adminOnly = requireRoles('ADMIN');
 const RateTableParamsSchema = z.object({ id: ResourceId });

@@ -137,7 +137,7 @@ O serviço da API no Railway é construído pelo `nixpacks.toml` da raiz:
 | Fase | Comandos |
 | --- | --- |
 | setup | `nodejs_22` + `openssl` do nixpkgs `01fbdeef22b76df85ea168fbfe1bfd9e63681b30` (Node 22.22.2) |
-| install | `npm install -g corepack@0.24.1 && corepack enable` → `pnpm install --frozen-lockfile --prefer-offline` |
+| install | `npm install -g corepack@0.24.1 && corepack enable` → `pnpm install --prod=false --frozen-lockfile --prefer-offline` |
 | build | `pnpm --filter @ticketz/storage run prisma:generate` → `pnpm --filter @ticketz/api run build` |
 | start | `pnpm --filter @ticketz/api run start` (`node dist/server.mjs`) |
 

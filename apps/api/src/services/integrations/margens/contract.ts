@@ -397,6 +397,7 @@ export type CreditSimulationSummary = {
   monthlyRateBps: number;
   releasedCents: number;
   bank?: string;
+  marginAvailability?: 'AVAILABLE' | 'BLOCKED';
 };
 
 export type SimulationCreatedFeedback = FeedbackEnvelope<'simulation.created', { simulation: CreditSimulationSummary }>;

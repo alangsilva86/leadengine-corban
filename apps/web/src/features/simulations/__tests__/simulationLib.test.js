@@ -166,7 +166,7 @@ describe('textos', () => {
       expect(text.title).toContain('ainda não tem simulação');
       expect(text.description).toContain('regra de cada banco');
     }
-    expect(describeUnsupportedProduct('EVENTUAL').description).toBe('Nesta versão só o empréstimo consignado é simulado.');
+    expect(describeUnsupportedProduct('EVENTUAL').description).toBe('Este produto ainda não tem uma tabela de simulação.');
   });
 
   it('recusas da API em texto para o atendente', () => {

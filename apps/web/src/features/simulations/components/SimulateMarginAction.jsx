@@ -3,24 +3,23 @@ import { Calculator, Info } from 'lucide-react';
 
 import { Button } from '@/components/ui/button.jsx';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover.jsx';
+import { isFatorcardBenefitMargin } from '@/features/margens/lib/margins.js';
 
 import { describeUnsupportedProduct } from '../lib/simulation.js';
+import BenefitSimulationDialog from './BenefitSimulationDialog.jsx';
 import SimulationDialog from './SimulationDialog.jsx';
 
-/**
- * Ação "Simular" de uma margem (um produto de um vínculo) no cartão de margem.
- *
- *   empréstimo com margem disponível   botão "Simular", que abre o diálogo
- *   cartões e outros produtos          "Sem simulação", com o porquê (a tela diz, em vez de esconder)
- *   sem margem disponível, vínculo suprimido ou óbito   nada: o cartão já mostra o estado, e a API recusaria
- */
 const SimulateMarginAction = ({ contactId, vinculo, margin, view, restriction = null, onUseInMessage = undefined, messageBlock = null }) => {
   const [open, setOpen] = useState(false);
 
-  if (!contactId || !vinculo?.id || !view?.usable) return null;
+  if (!contactId || !vinculo?.id) return null;
   if (vinculo.suppression?.suppressed || restriction?.kind === 'deceased') return null;
 
-  const unsupported = describeUnsupportedProduct(margin?.product);
+  const benefit = isFatorcardBenefitMargin(vinculo, margin);
+  const positiveBlockedBenefit = benefit && margin.availability === 'BLOCKED' && Number.isSafeInteger(margin.availableCents) && margin.availableCents > 0;
+  if (!view?.usable && !positiveBlockedBenefit) return null;
+
+  const unsupported = !benefit && describeUnsupportedProduct(margin?.product);
   if (unsupported) {
     return (
       <Popover>
@@ -38,6 +37,7 @@ const SimulateMarginAction = ({ contactId, vinculo, margin, view, restriction = 
     );
   }
 
+  const Dialog = benefit ? BenefitSimulationDialog : SimulationDialog;
   return (
     <>
       <Button type="button" variant="outline" size="xs" aria-label={`Simular ${view.productLabel}`} onClick={() => setOpen(true)}>
@@ -45,7 +45,7 @@ const SimulateMarginAction = ({ contactId, vinculo, margin, view, restriction = 
         Simular
       </Button>
       {open ? (
-        <SimulationDialog
+        <Dialog
           open
           onOpenChange={setOpen}
           contactId={contactId}

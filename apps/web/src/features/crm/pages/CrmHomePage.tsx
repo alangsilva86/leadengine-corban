@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo } from 'react';
 import { Briefcase } from 'lucide-react';
 import { Button } from '@/components/ui/button.jsx';
 import { PageHeader } from '@/components/page';
+import FatorcardPotentialDialog from '@/features/simulations/components/FatorcardPotentialDialog.jsx';
 import CrmToolbar from '../components/CrmToolbar';
 import CrmMetricsBelt from '../components/CrmMetricsBelt';
 import CrmViewSwitcher from '../components/CrmViewSwitcher';
@@ -167,12 +168,15 @@ const CrmHomeContent = () => {
           />
         }
         actions={
-          <Button asChild variant="outline">
-            <Link to="/crm/opportunities">
-              <Briefcase aria-hidden="true" />
-              Oportunidades
-            </Link>
-          </Button>
+          <>
+            <FatorcardPotentialDialog />
+            <Button asChild variant="outline">
+              <Link to="/crm/opportunities">
+                <Briefcase aria-hidden="true" />
+                Oportunidades
+              </Link>
+            </Button>
+          </>
         }
         className="gap-3"
       />

@@ -10,6 +10,7 @@ import {
   MARGIN_STALE_AFTER_DAYS,
   describeMargin,
   describeVinculoSuppression,
+  isFatorcardBenefitMargin,
   formatCivilDate,
   formatDay,
   formatDayTime,
@@ -57,7 +58,8 @@ const RestrictionNotice = ({ restriction }) => {
 
 /** Uma margem (produto) do vínculo: valor livre ou estado em destaque, depois total, reservada, competência e idade. */
 const MarginRow = ({ vinculo, margin, now, restriction, renderMarginAction }) => {
-  const view = describeMargin(margin, now);
+  const displayMargin = isFatorcardBenefitMargin(vinculo, margin) ? { ...margin, product: 'BENEFIT_WITHDRAWAL' } : margin;
+  const view = describeMargin(displayMargin, now);
   // Ponto de encaixe da ação por produto (ex.: "Simular"): quem monta o cartão decide o que renderizar aqui.
   const action = renderMarginAction ? renderMarginAction({ vinculo, margin, view, restriction }) : null;
 
