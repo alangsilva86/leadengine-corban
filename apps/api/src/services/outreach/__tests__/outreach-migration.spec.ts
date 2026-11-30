@@ -106,6 +106,6 @@ describe('migração 20270309000100_outreach_settings_changed_event', () => {
     expect(statements).toBe(`ALTER TYPE "OutreachEventType" ADD VALUE IF NOT EXISTS 'SETTINGS_CHANGED';`);
     expect(prismaEnum('OutreachEventType')).toContain('SETTINGS_CHANGED');
     const folders = readdirSync(path.join(prismaDir, 'migrations')).filter((name) => /^\d{14}_/.test(name)).sort();
-    expect(folders.at(-1)).toBe(NAME);
+    expect(folders.indexOf(NAME)).toBeGreaterThan(folders.indexOf('20270308000100_consent_phone_and_contact_expiry'));
   });
 });

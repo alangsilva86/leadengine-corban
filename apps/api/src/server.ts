@@ -6,6 +6,7 @@ import { buildDebugMessagesRouter, registerRouters } from './app/routers';
 import { registerSocketServer } from './app/sockets';
 import { startInboundWebhookWorker } from './features/whatsapp-inbound/services/inbound-queue';
 import { startContactExpiryWorker } from './services/integrations/margens/contact-expiry';
+import { startMetaWorkers } from './services/integrations/meta/workers';
 import { isDatabaseEnabled } from './lib/prisma';
 import { isWhatsappDebugFeatureEnabled } from './config/feature-flags';
 import { getPollEncryptionConfig } from './config/poll-encryption';
@@ -87,6 +88,8 @@ server.listen(PORT, HOST, () => {
   if (isDatabaseEnabled) server.once('close', startInboundWebhookWorker());
   // Vencimento do contato vindo do Margens (telefone/e-mail sem conversa saem depois do prazo informado).
   if (isDatabaseEnabled) server.once('close', startContactExpiryWorker());
+  // Meta: caixa de entrada do webhook, saúde das conexões e reconciliação de leads (só age com META_APP_ID).
+  if (isDatabaseEnabled) server.once('close', startMetaWorkers());
   markApplicationReady('http listener bound', {
     port: PORT,
     nodeEnv: NODE_ENV,

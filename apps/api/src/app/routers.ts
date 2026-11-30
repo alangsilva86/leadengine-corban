@@ -30,6 +30,7 @@ import { contactConsentsRouter } from '../routes/contact-consents';
 import { contactVinculosRouter } from '../routes/contact-vinculos';
 import { contactSimulationsRouter, creditSimulationsRouter } from '../routes/credit-simulations';
 import { margensCredentialsRouter, margensIntegrationRouter } from '../routes/integrations/margens';
+import { metaPublicRouter, metaRouter, metaWebhookRouter } from '../routes/integrations/meta';
 import { whatsappDebugRouter } from '../features/debug/routes/whatsapp-debug';
 import { isWhatsappDebugToolsEnabled } from '../config/feature-flags';
 import { errorHandler } from '../middleware/error-handler';
@@ -263,6 +264,11 @@ export const registerRouters = (app: Application, { logger, nodeEnv, debugMessag
   // assinatura da requisição — o tenant vem da credencial, por isso ficam fora do authMiddleware.
   app.use('/api/integrations/margens/credentials', authMiddleware, margensCredentialsRouter);
   app.use('/api/integrations/margens', margensIntegrationRouter);
+  // Meta (Messenger, Instagram, Lead Ads): webhook e callbacks do login são públicos (assinatura/state assinado);
+  // o resto exige sessão. Ver docs/meta-channels.md.
+  app.use('/api/webhooks/meta', metaWebhookRouter);
+  app.use('/api/integrations/meta', metaPublicRouter);
+  app.use('/api/integrations/meta', authMiddleware, metaRouter);
   app.use('/api/webhooks', webhooksRouter);
   app.use('/api/lead-engine', authMiddleware, requireTenant, leadEngineRouter);
   app.use('/api/ai', authMiddleware, requireTenant, aiRouter);

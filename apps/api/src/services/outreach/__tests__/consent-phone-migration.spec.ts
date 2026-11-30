@@ -23,9 +23,9 @@ const schema = readFileSync(path.join(prismaDir, 'schema.prisma'), 'utf8');
 const modelBody = (model: string): string => schema.match(new RegExp(`model ${model} \\{([\\s\\S]*?)\\n\\}`))?.[1] ?? '';
 
 describe(`migração ${MIGRATION}`, () => {
-  it('vem depois da simulação de crédito (seguida só pelo novo tipo de evento de outreach) e roda numa transação', () => {
+  it('vem depois da simulação de crédito (seguida pelo novo tipo de evento de outreach) e roda numa transação', () => {
     const folders = readdirSync(path.join(prismaDir, 'migrations')).filter((name) => /^\d{14}_/.test(name)).sort();
-    expect(folders.slice(folders.indexOf(MIGRATION) + 1)).toEqual(['20270309000100_outreach_settings_changed_event']);
+    expect(folders[folders.indexOf(MIGRATION) + 1]).toBe('20270309000100_outreach_settings_changed_event');
     expect(folders.indexOf(MIGRATION)).toBeGreaterThan(folders.indexOf('20270307000100_credit_simulations'));
     expect(sql.trim().startsWith('BEGIN;')).toBe(true);
     expect(sql.trim().endsWith('COMMIT;')).toBe(true);

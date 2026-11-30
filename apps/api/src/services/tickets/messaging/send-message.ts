@@ -48,6 +48,7 @@ import {
   recordCircuitSuccess,
 } from '../../../utils/circuit-breaker';
 import { handleDatabaseError, isUniqueViolation } from '../shared/prisma-helpers';
+import { dispatchMetaMessage, prepareMetaSend } from '../../integrations/meta/messaging/send';
 
 type EmitMessageCreatedContext = {
   userId?: string | null;
@@ -157,8 +158,10 @@ export const sendMessage = async (
     throw new NotFoundError('Ticket', input.ticketId);
   }
 
-  const inferredInstanceId = resolveWhatsAppInstanceId(ticket);
-  const requestedInstanceIdRaw = typeof input.instanceId === 'string' ? input.instanceId.trim() : '';
+  // Messenger/Instagram (docs/meta-channels.md): sem instância do WhatsApp — o seletor de número não vale aqui.
+  const isMetaChannel = ticket.channel === 'MESSENGER' || ticket.channel === 'INSTAGRAM';
+  const inferredInstanceId = isMetaChannel ? null : resolveWhatsAppInstanceId(ticket);
+  const requestedInstanceIdRaw = !isMetaChannel && typeof input.instanceId === 'string' ? input.instanceId.trim() : '';
   const requestedInstanceId = requestedInstanceIdRaw.length > 0 ? requestedInstanceIdRaw : null;
 
   let effectiveInstanceId = requestedInstanceId ?? inferredInstanceId;
@@ -206,7 +209,7 @@ export const sendMessage = async (
   const direction = input.direction;
   const providerEcho = direction === 'OUTBOUND' && !userId && Boolean(input.externalId);
   const shouldDispatch = ticket.channel === 'WHATSAPP' && direction === 'OUTBOUND' && !providerEcho;
-  const inferredStatus = shouldDispatch ? 'PENDING' : 'SENT';
+  const inferredStatus = shouldDispatch || (isMetaChannel && direction === 'OUTBOUND' && !providerEcho) ? 'PENDING' : 'SENT';
   const messageMetadata = {
     ...(input.metadata ?? {}),
   } as Record<string, unknown>;
@@ -238,6 +241,12 @@ export const sendMessage = async (
   if (shouldDispatch) {
     assertOutboundMediaUrlAllowed(input.mediaUrl);
   }
+  // Transporte da Meta: janela de resposta, limite de texto e mídia conferidos antes de gravar (409/400 sem linha
+  // FAILED). Ecos do provedor e mensagens recebidas não passam por aqui.
+  const metaSend =
+    isMetaChannel && direction === 'OUTBOUND' && !providerEcho
+      ? await prepareMetaSend({ tenantId, ticket, userId, input })
+      : null;
   // Política de outreach (services/outreach/policy.ts): pré-checagem antes de gravar a mensagem — um envio bloqueado
   // não deixa linha FAILED. Ecos do provedor (fromMe) e mensagens recebidas nunca passam por aqui.
   const outreachPurpose = dependencies.outreachPurpose;
@@ -478,6 +487,16 @@ export const sendMessage = async (
 
     return failed;
   };
+
+  if (metaSend && !wasDuplicate) {
+    message = await dispatchMetaMessage({
+      tenantId,
+      message,
+      context: metaSend,
+      emitUpdate: (updated) => emitMessageUpdate(tenantId, input.ticketId, updated, userId ?? null),
+    });
+    return message;
+  }
 
   if (shouldDispatch) {
     const instanceId = effectiveInstanceId;

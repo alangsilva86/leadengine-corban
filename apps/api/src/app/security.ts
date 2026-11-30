@@ -6,6 +6,8 @@ import rateLimit from 'express-rate-limit';
 import type { IncomingMessage } from 'http';
 
 import { authenticateWhatsAppWebhookRequest, isWhatsAppWebhookPost } from '../features/whatsapp-inbound/routes/webhook-auth';
+import { getMetaConfig } from '../config/meta';
+import { verifyMetaSignature } from '../services/integrations/meta/webhook/events';
 import { isAuthenticatedMargensRequest } from '../middleware/margens-signature';
 import { MARGENS_EVENTS_PATH, MARGENS_FEEDBACK_PATH, MARGENS_PING_PATH } from '../services/integrations/margens/contract';
 import { attachRateLimitHeaders, buildRateLimitConfigFromEnv, createRateLimitOptionsHandler } from '../middleware/rate-limit';
@@ -67,6 +69,14 @@ const webhookRawBodyMiddleware: RequestHandler = (req, _res, next) => {
   next();
 };
 
+const isSignedMetaWebhookPost = (req: express.Request): boolean => {
+  if (req.method !== 'POST' || !req.originalUrl.startsWith('/api/webhooks/meta')) return false;
+  const config = getMetaConfig();
+  const rawBody = (req as unknown as RawBodyIncomingMessage).rawBody;
+  if (!config || !Buffer.isBuffer(rawBody)) return false;
+  return verifyMetaSignature(rawBody, req.get('x-hub-signature-256'), config.appSecret);
+};
+
 export const configureSecurityMiddleware = (
   app: Application,
   { corsOptions, nodeEnv, requestLogger, logger, rateLimitConfig }: ConfigureSecurityMiddlewareDeps,
@@ -85,8 +95,11 @@ export const configureSecurityMiddleware = (
     // Webhook do broker autenticado (chave + HMAC) tem limite próprio, bem maior, na rota
     // (features/whatsapp-inbound/routes/webhook-controller.ts); sem credencial válida continua contando aqui.
     // O mesmo vale para as rotas assinadas do Margens (limite por credencial em middleware/margens-signature.ts).
+    // Webhook da Meta com assinatura válida (lotes de até 1000 eventos, reenvios em rajada) também não conta aqui.
     skip: async (req) =>
-      (isWhatsAppWebhookPost(req) && authenticateWhatsAppWebhookRequest(req).ok) || (await isAuthenticatedMargensRequest(req)),
+      (isWhatsAppWebhookPost(req) && authenticateWhatsAppWebhookRequest(req).ok) ||
+      isSignedMetaWebhookPost(req) ||
+      (await isAuthenticatedMargensRequest(req)),
     handler: (req, res, next, options) => {
       const rateLimitedReq = req as RateLimitedRequest;
       const resetTime = rateLimitedReq.rateLimit?.resetTime;
@@ -132,6 +145,9 @@ export const configureSecurityMiddleware = (
 
   app.use('/api/integrations/whatsapp/webhook', createWebhookRawParser(), webhookRawBodyMiddleware);
   app.use('/api/webhooks/whatsapp', createWebhookRawParser(), webhookRawBodyMiddleware);
+  // Webhook da Meta: X-Hub-Signature-256 é calculado sobre os bytes exatos enviados (unicode escapado), então o
+  // corpo bruto precisa chegar intacto. Lotes de até 1000 eventos: limite maior que o padrão.
+  app.use('/api/webhooks/meta', express.raw({ type: '*/*', limit: '5mb' }), webhookRawBodyMiddleware);
   // Rotas assinadas do Margens: a assinatura cobre os bytes do corpo como enviados, então o corpo bruto precisa ser
   // guardado (req.rawBody) antes do express.json.
   for (const signedPath of [MARGENS_EVENTS_PATH, MARGENS_PING_PATH, MARGENS_FEEDBACK_PATH]) {
