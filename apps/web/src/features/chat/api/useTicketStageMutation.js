@@ -16,9 +16,11 @@ export const useTicketStageMutation = () => {
 
   return useMutation({
     mutationKey: ['chat', 'ticket-stage'],
-    mutationFn: async ({ ticketId, stage }) => {
+    mutationFn: async ({ ticketId, stage, lossReason }) => {
       if (!ticketId) throw new Error('ticketId is required to update the lead stage');
-      const payload = await apiPut(`/api/tickets/${encodeURIComponent(ticketId)}`, { stage });
+      // `lossReason`: código do motivo (ver lossReasons.js), só na mudança para "Perdido".
+      const body = stage === 'perdido' && lossReason ? { stage, lossReason } : { stage };
+      const payload = await apiPut(`/api/tickets/${encodeURIComponent(ticketId)}`, body);
       return payload?.data ?? null;
     },
     onMutate: ({ ticketId, stage }) => {

@@ -1,7 +1,7 @@
 import { memo } from 'react';
 import { Link } from 'react-router-dom';
 import { Draggable } from '@hello-pangea/dnd';
-import { ArrowRightLeft, Clock3, MessageCircle } from 'lucide-react';
+import { ArrowRightLeft, Clock3, FileText, MessageCircle } from 'lucide-react';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip.jsx';
 import { cn } from '@/lib/utils.js';
 import type { LeadSummary } from '../../state/leads';
@@ -10,8 +10,7 @@ import {
   buildInboxHref,
   formatDateTime,
   getIdleTone,
-  getSourceIcon,
-  getSourceLabel,
+  resolveLeadOrigin,
 } from '../../utils/labels';
 import type { LeadStage } from '../../utils/lead-stage';
 import LeadStageMenu from '../lead-stage/LeadStageMenu';
@@ -43,8 +42,9 @@ const iconButtonClass =
 const LeadCard = memo(
   ({ lead, index, dragDisabled = true, compact = false, draggableId, onOpen, onRequestMove }: LeadCardProps) => {
     const value = formatBRL(lead.potentialValue);
-    const sourceLabel = getSourceLabel(lead.source);
-    const SourceIcon = getSourceIcon(lead.source);
+    const origin = resolveLeadOrigin(lead);
+    const sourceLabel = origin?.label ?? null;
+    const SourceIcon = origin?.icon ?? FileText;
     const relative = formatRelativeShort(lead.lastActivityAt);
     const idleTone = compact ? 'default' : getIdleTone(lead.lastActivityAt);
     const ownerFirstName = lead.ownerName?.trim().split(/\s+/)[0] ?? null;

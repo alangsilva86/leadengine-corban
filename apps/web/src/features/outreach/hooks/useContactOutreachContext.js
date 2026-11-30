@@ -4,10 +4,18 @@ import { extractPhoneDigits, normalizePhoneE164, PHONE_MAX_DIGITS, PHONE_MIN_DIG
 import { findContactByPhone } from '@/features/chat/hooks/useManualConversationLauncher.js';
 
 import { checkSuppression, fetchContactConsentState } from '../api.js';
-import { findActiveConsent } from '../lib/consent.js';
+import { findActiveConsent, findActiveLegitimateInterest } from '../lib/consent.js';
 import { useDebouncedValue } from './useDebouncedValue.js';
 
-const EMPTY = { status: 'idle', phoneE164: null, contact: null, existingConsent: null, suppressionEntries: [] };
+const EMPTY = {
+  status: 'idle',
+  phoneE164: null,
+  contact: null,
+  existingConsent: null,
+  // Lead do Margens com registro de legítimo interesse para este telefone, com a configuração da empresa ligada.
+  legitimateInterest: null,
+  suppressionEntries: [],
+};
 
 const toE164 = (value) => normalizePhoneE164(value ?? '', { minDigits: PHONE_MIN_DIGITS, maxDigits: PHONE_MAX_DIGITS });
 
@@ -21,9 +29,12 @@ const isActiveEntry = (entry, now) => {
 /** Pedido de saída (OPT_OUT) e bloqueios de lista (Não Me Perturbe, estadual, manual…) vigentes. */
 export const splitSuppressionEntries = (entries, now = Date.now()) => {
   const active = (Array.isArray(entries) ? entries : []).filter((entry) => isActiveEntry(entry, now));
+  const reasonOf = (entry) => String(entry.reason ?? '').toUpperCase();
   return {
-    optOut: active.find((entry) => String(entry.reason ?? '').toUpperCase() === 'OPT_OUT') ?? null,
-    blocking: active.find((entry) => String(entry.reason ?? '').toUpperCase() !== 'OPT_OUT') ?? null,
+    optOut: active.find((entry) => reasonOf(entry) === 'OPT_OUT') ?? null,
+    // Óbito (DECEASED) é definitivo: quando existe, é ele que explica o bloqueio.
+    blocking:
+      active.find((entry) => reasonOf(entry) === 'DECEASED') ?? active.find((entry) => reasonOf(entry) !== 'OPT_OUT') ?? null,
   };
 };
 
@@ -52,16 +63,22 @@ export const useContactOutreachContext = ({ enabled = true, phone = '' } = {}) =
 
     const contactPromise = findContactByPhone(digits)
       .then(async (contact) => {
-        if (!contact?.id) return { contact: null, existingConsent: null };
+        if (!contact?.id) return { contact: null, existingConsent: null, legitimateInterest: null };
         const consentState = await fetchContactConsentState(contact.id).catch(() => null);
         // A listagem de contatos não traz os campos do INSS; a rota de consentimentos traz.
         const withInss =
           typeof consentState?.isInssBeneficiary === 'boolean'
             ? { ...contact, isInssBeneficiary: consentState.isInssBeneficiary, inssBenefitGrantedAt: consentState.inssBenefitGrantedAt }
             : contact;
-        return { contact: withInss, existingConsent: findActiveConsent(consentState?.items ?? []) };
+        return {
+          contact: withInss,
+          existingConsent: findActiveConsent(consentState?.items ?? []),
+          legitimateInterest: findActiveLegitimateInterest(consentState?.items ?? [], {
+            enabled: consentState?.legitimateInterestEnabled === true,
+          }),
+        };
       })
-      .catch(() => ({ contact: null, existingConsent: null }));
+      .catch(() => ({ contact: null, existingConsent: null, legitimateInterest: null }));
     const suppressionPromise = checkSuppression(phoneE164)
       .then((result) => result.entries)
       .catch(() => []);

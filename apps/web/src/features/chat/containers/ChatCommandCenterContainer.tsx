@@ -16,6 +16,8 @@ import useContactDeepLink from '../hooks/useContactDeepLink.js';
 import { useMediaQuery } from '@/hooks/use-media-query.js';
 import emitInboxTelemetry from '../utils/telemetry.js';
 import useTicketStageMutation from '../api/useTicketStageMutation.js';
+import useUpdateDealFields from '../api/useUpdateDealFields.js';
+import { hasDealData, isDealRouteMissing, toDealRequestBody } from '../utils/deal.js';
 import { getTicketLeadStage } from '../utils/leadStage.js';
 import {
   LEAD_STAGE_DEFINITIONS,
@@ -27,7 +29,7 @@ import { getFriendlyErrorMessage } from '@/lib/errors.js';
 import { getTenantId } from '@/lib/auth.js';
 import { apiGet, apiPost } from '@/lib/api.js';
 import LossReasonDialog from '../components/ConversationArea/LossReasonDialog.jsx';
-import { LOSS_REASONS, LOSS_REASON_HELPERS } from '../components/ConversationArea/lossReasons.js';
+import { LOSS_REASONS, LOSS_REASON_HELPERS, isLossReasonCode } from '../components/ConversationArea/lossReasons.js';
 
 const AI_MODE_VALUES = ['assist', 'auto', 'manual'] as const;
 
@@ -768,17 +770,58 @@ export const ChatCommandCenterContainer = ({ tenantId: tenantIdProp, currentUser
 
   /** Resultado da conversa também fecha o lead: ganho → Ganho, perda → Perdido (quando a regra do funil permite). */
   const syncLeadStageForOutcome = useCallback(
-    async (ticket: { id?: string | null } | null | undefined, target: LeadStage) => {
+    async (ticket: { id?: string | null } | null | undefined, target: LeadStage, lossReason?: string) => {
       if (!ticket?.id) return;
       const current = getTicketLeadStage(ticket);
       if (current === target || !canTransitionLeadStage(current, target)) return;
-      await stageMutation.mutateAsync({ ticketId: ticket.id, stage: target });
+      await stageMutation.mutateAsync({
+        ticketId: ticket.id,
+        stage: target,
+        // Código do motivo (sem_margem, numero_errado, falecido…): acompanha a etapa "Perdido".
+        ...(target === 'perdido' && isLossReasonCode(lossReason) ? { lossReason } : {}),
+      });
     },
     [stageMutation]
   );
 
+  const dealMutation = useUpdateDealFields(selectedLead?.id ? { leadId: selectedLead.id } : undefined);
+
+  /**
+   * Dados do negócio fechado (parcela, valor liberado, prazo, produto, banco) → PATCH /api/leads/:id/deal.
+   * Vai ANTES da mudança para "Ganho", para que o lead já esteja completo quando a etapa mudar.
+   * Devolve um aviso quando os dados não puderam ser gravados mas o resultado pode seguir.
+   */
+  const saveDealForOutcome = useCallback(
+    async (deal: Record<string, unknown> | undefined): Promise<string | null> => {
+      const data = toDealRequestBody(deal);
+      if (!hasDealData(data)) return null;
+      const leadId = selectedLead?.id ?? null;
+      if (!leadId) return 'Esta conversa não tem lead no funil; os dados do negócio não foram gravados.';
+      try {
+        await dealMutation.mutateAsync({ targetLeadId: leadId, data });
+        return null;
+      } catch (error) {
+        if (isDealRouteMissing(error)) {
+          return 'Parcela, valor liberado, prazo, produto e banco não puderam ser gravados neste lead.';
+        }
+        throw error;
+      }
+    },
+    [dealMutation, selectedLead?.id]
+  );
+
   const registerResult = useCallback(
-    async ({ outcome, reason }: { outcome: string; reason?: string }) => {
+    async ({
+      outcome,
+      reason,
+      lossReason,
+      deal,
+    }: {
+      outcome: string;
+      reason?: string;
+      lossReason?: string;
+      deal?: Record<string, unknown>;
+    }) => {
       if (!controller.selectedTicketId) return;
 
       const payload: TicketStatusMutationVariables = {
@@ -789,11 +832,20 @@ export const ChatCommandCenterContainer = ({ tenantId: tenantIdProp, currentUser
       if (typeof reason === 'string') {
         payload.reason = reason.length > 0 ? reason : null;
       }
+      // O código também acompanha o fechamento: vale quando o lead já estava em "Perdido" e a etapa não muda.
+      if (outcome !== 'won' && isLossReasonCode(lossReason)) {
+        payload.lossReason = lossReason;
+      }
 
       try {
-        await syncLeadStageForOutcome(selectedTicket, outcome === 'won' ? 'ganho' : 'perdido');
+        const dealWarning = outcome === 'won' ? await saveDealForOutcome(deal) : null;
+        await syncLeadStageForOutcome(selectedTicket, outcome === 'won' ? 'ganho' : 'perdido', lossReason);
         await controller.statusMutation.mutateAsync(payload);
-        toast.success('Resultado registrado.');
+        if (dealWarning) {
+          toast.warning('Resultado registrado sem os dados do negócio', { description: dealWarning });
+        } else {
+          toast.success('Resultado registrado.');
+        }
       } catch (error: any) {
         toast.error('Não foi possível concluir. Tente novamente.', {
           description: getFriendlyErrorMessage(error, 'Tente de novo em instantes.'),
@@ -801,7 +853,7 @@ export const ChatCommandCenterContainer = ({ tenantId: tenantIdProp, currentUser
         throw error;
       }
     },
-    [controller, selectedTicket, syncLeadStageForOutcome]
+    [controller, saveDealForOutcome, selectedTicket, syncLeadStageForOutcome]
   );
 
 
@@ -820,11 +872,12 @@ export const ChatCommandCenterContainer = ({ tenantId: tenantIdProp, currentUser
       try {
         const listed = (controller.tickets ?? []) as Array<{ id?: string | null }>;
         for (const ticketId of ticketIds) {
-          await syncLeadStageForOutcome(listed.find((entry) => entry?.id === ticketId) ?? { id: ticketId }, 'perdido');
+          await syncLeadStageForOutcome(listed.find((entry) => entry?.id === ticketId) ?? { id: ticketId }, 'perdido', reason);
           await controller.statusMutation.mutateAsync({
             ticketId,
             status: 'CLOSED',
             reason: finalReason,
+            ...(isLossReasonCode(reason) ? { lossReason: reason } : {}),
           });
         }
 

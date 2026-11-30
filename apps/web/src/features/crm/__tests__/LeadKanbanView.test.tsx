@@ -77,6 +77,12 @@ beforeAll(() => {
       disconnect() {}
     } as unknown as typeof ResizeObserver;
   }
+  // O seletor de motivo de perda (Radix Select) usa APIs de ponteiro que o jsdom não tem.
+  const prototype = Element.prototype as unknown as Record<string, unknown>;
+  prototype.hasPointerCapture ??= () => false;
+  prototype.releasePointerCapture ??= () => {};
+  prototype.setPointerCapture ??= () => {};
+  prototype.scrollIntoView ??= () => {};
 });
 
 describe('LeadKanbanView', () => {
@@ -149,6 +155,85 @@ describe('LeadKanbanView', () => {
       'Não foi possível mover Ana Souza para Averbação',
       expect.objectContaining({ description: 'Este lead já foi encerrado por outra pessoa.' })
     );
+  });
+
+  it('mover para Perdido pede o motivo antes: sem confirmar, nada muda e nada é enviado', async () => {
+    const user = userEvent.setup();
+    renderBoard();
+    await screen.findByText('Ana Souza');
+
+    const menu = await openMoveMenu(user, 'Ana Souza');
+    await user.click(within(menu).getByRole('menuitemradio', { name: /Perdido/ }));
+
+    const dialog = await screen.findByRole('dialog', { name: 'Registrar perda' });
+    expect(within(column('qualificacao')).getByText('Ana Souza')).toBeInTheDocument();
+    expect(apiPatchMock).not.toHaveBeenCalled();
+
+    // Sem motivo escolhido, confirmar só mostra o aviso.
+    await user.click(within(dialog).getByRole('button', { name: 'Registrar perda' }));
+    expect(within(dialog).getByText('Selecione um motivo para continuar.')).toBeInTheDocument();
+    expect(apiPatchMock).not.toHaveBeenCalled();
+
+    await user.click(within(dialog).getByRole('button', { name: 'Cancelar' }));
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Registrar perda' })).not.toBeInTheDocument());
+    expect(within(column('qualificacao')).getByText('Ana Souza')).toBeInTheDocument();
+    expect(within(column('perdido')).queryByText('Ana Souza')).not.toBeInTheDocument();
+    expect(apiPatchMock).not.toHaveBeenCalled();
+  });
+
+  it('com o motivo escolhido: move para Perdido enviando o código do motivo e a observação', async () => {
+    const user = userEvent.setup();
+    apiPatchMock.mockImplementation(async () => {
+      serverLeads = serverLeads.map((entry) => (entry.id === 'l1' ? { ...entry, stage: 'perdido' } : entry));
+      return { success: true, data: { ...lead('l1', 'Ana Souza', 'perdido') } };
+    });
+    renderBoard();
+    await screen.findByText('Ana Souza');
+
+    const menu = await openMoveMenu(user, 'Ana Souza');
+    await user.click(within(menu).getByRole('menuitemradio', { name: /Perdido/ }));
+    const dialog = await screen.findByRole('dialog', { name: 'Registrar perda' });
+
+    await user.click(within(dialog).getByRole('combobox'));
+    const options = await screen.findByRole('listbox');
+    // Os mesmos motivos (e códigos) da conversa.
+    expect(within(options).getAllByRole('option').map((option) => option.textContent)).toEqual([
+      'Sem interesse',
+      'Sem margem disponível',
+      'Sem orçamento disponível',
+      'Fechou com a concorrência',
+      'Documentação incompleta',
+      'Número errado',
+      'Falecido',
+      'Outro',
+    ]);
+    await user.click(within(options).getByRole('option', { name: 'Sem margem disponível' }));
+    await user.type(within(dialog).getByLabelText('Observações (opcional)'), 'margem tomada por outro banco');
+    await user.click(within(dialog).getByRole('button', { name: 'Registrar perda' }));
+
+    await waitFor(() =>
+      expect(apiPatchMock).toHaveBeenCalledWith('/api/crm/leads/l1/stage', {
+        stage: 'perdido',
+        reason: 'margem tomada por outro banco',
+        lossReason: 'sem_margem',
+      })
+    );
+    await waitFor(() => expect(within(column('perdido')).getByText('Ana Souza')).toBeInTheDocument());
+    expect(screen.queryByRole('dialog', { name: 'Registrar perda' })).not.toBeInTheDocument();
+    expect(toastError).not.toHaveBeenCalled();
+  });
+
+  it('as outras etapas continuam sem pedir motivo (e sem enviar lossReason)', async () => {
+    const user = userEvent.setup();
+    apiPatchMock.mockResolvedValue({ success: true, data: { ...lead('l1', 'Ana Souza', 'reciclar') } });
+    renderBoard();
+    await screen.findByText('Ana Souza');
+
+    const menu = await openMoveMenu(user, 'Ana Souza');
+    await user.click(within(menu).getByRole('menuitemradio', { name: /Reciclar/ }));
+
+    await waitFor(() => expect(apiPatchMock).toHaveBeenCalledWith('/api/crm/leads/l1/stage', { stage: 'reciclar' }));
+    expect(screen.queryByRole('dialog', { name: 'Registrar perda' })).not.toBeInTheDocument();
   });
 
   it('só oferece transições permitidas: Perdido → Reciclar; Ganho não arrasta nem muda', async () => {

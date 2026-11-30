@@ -1,9 +1,9 @@
 import type { ReactNode } from 'react';
+import { FileText } from 'lucide-react';
 import type { LeadDetail } from '../../state/leads';
 import {
   formatDateTime,
-  getSourceIcon,
-  getSourceLabel,
+  resolveLeadOrigin,
   IDLE_TONE_CLASS,
   getIdleTone,
 } from '../../utils/labels';
@@ -15,6 +15,12 @@ type LeadHeaderProps = {
   lead: LeadDetail;
   /** Dados do contato (telefone/e-mail) quando disponíveis. */
   contact?: { phone?: string | null; email?: string | null } | null;
+  /** Lead encaminhado pelo Margens (vem da lista de vínculos do contato): data do primeiro encaminhamento. */
+  margensOrigin?: { at?: string | null } | null;
+  /** De onde vieram telefone e e-mail (fonte de dados cadastrais + data), já em texto. */
+  contactProvenance?: string[];
+  /** Pedido de não contato ou óbito: o telefone fica só para consulta, sem atalho para ligar. */
+  contactRestricted?: boolean;
 };
 
 const Item = ({ label, children, wide = false }: { label: string; children: ReactNode; wide?: boolean }) => (
@@ -25,9 +31,11 @@ const Item = ({ label, children, wide = false }: { label: string; children: Reac
 );
 
 /** Dados do lead no painel lateral. Só mostra o que a API informa (sem "Sem e-mail" com link vazio). */
-const LeadHeader = ({ lead, contact }: LeadHeaderProps) => {
-  const sourceLabel = getSourceLabel(lead.source);
-  const SourceIcon = getSourceIcon(lead.source);
+const LeadHeader = ({ lead, contact, margensOrigin = null, contactProvenance = [], contactRestricted = false }: LeadHeaderProps) => {
+  const origin = resolveLeadOrigin(lead, { fromMargens: Boolean(margensOrigin) });
+  const sourceLabel = origin?.label ?? null;
+  const SourceIcon = origin?.icon ?? FileText;
+  const originSince = margensOrigin?.at ? formatDateTime(margensOrigin.at) : null;
   const value = formatBRL(lead.potentialValue);
   const phone = formatPhone(contact?.phone ?? lead.phone);
   const email = contact?.email ?? lead.email ?? null;
@@ -46,6 +54,7 @@ const LeadHeader = ({ lead, contact }: LeadHeaderProps) => {
           <span className="inline-flex items-center gap-1">
             <SourceIcon className="size-3.5 text-muted-foreground" aria-hidden="true" />
             {sourceLabel}
+            {originSince ? <span className="text-xs text-muted-foreground">· {originSince}</span> : null}
           </span>
         ) : (
           <span className="text-muted-foreground">Não informada</span>
@@ -62,9 +71,13 @@ const LeadHeader = ({ lead, contact }: LeadHeaderProps) => {
       </Item>
       {phone ? (
         <Item label="WhatsApp">
-          <a href={`tel:${contact?.phone ?? lead.phone}`} className="tabular-nums hover:underline">
-            {phone}
-          </a>
+          {contactRestricted ? (
+            <span className="tabular-nums">{phone}</span>
+          ) : (
+            <a href={`tel:${contact?.phone ?? lead.phone}`} className="tabular-nums hover:underline">
+              {phone}
+            </a>
+          )}
         </Item>
       ) : null}
       {email ? (
@@ -73,6 +86,16 @@ const LeadHeader = ({ lead, contact }: LeadHeaderProps) => {
             {email}
           </a>
         </Item>
+      ) : null}
+      {contactProvenance.length > 0 ? (
+        <div className="col-span-2 space-y-0.5">
+          <dt className="text-xs text-muted-foreground">Dados de contato</dt>
+          {contactProvenance.map((line) => (
+            <dd key={line} className="text-sm text-foreground [overflow-wrap:anywhere]">
+              {line}
+            </dd>
+          ))}
+        </div>
       ) : null}
       {lead.notes ? (
         <div className="col-span-2 space-y-0.5">

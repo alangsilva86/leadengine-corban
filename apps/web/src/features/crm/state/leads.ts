@@ -12,6 +12,8 @@ export interface LeadSummary {
   ownerName: string | null;
   lastActivityAt: string | null;
   source: string | null;
+  /** Integração que encaminhou o lead (ex.: "margens"), quando a API informa. */
+  origin?: string | null;
   channel: string | null;
   potentialValue?: number | null;
   status: LeadStatus;

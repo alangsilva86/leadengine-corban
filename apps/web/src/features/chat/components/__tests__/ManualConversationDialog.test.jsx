@@ -280,6 +280,69 @@ describe('ManualConversationDialog', { timeout: 20_000 }, () => {
     expect(onSubmit.mock.calls[0][0]).toMatchObject({ consent: null, inss: { isInssBeneficiary: false } });
   });
 
+  const LEGITIMATE_INTEREST_RECORD = {
+    id: 'li-1',
+    legalBasis: 'LEGITIMATE_INTEREST',
+    sourceType: 'PARTNER',
+    source: 'Margens (legítimo interesse) · vínculo vin_001 · convênio Governo de Teste [conv_go] · margem lida em 24/11/2026',
+    collectedAt: '2026-11-24T12:00:00Z',
+    consentText: 'Base legal: legítimo interesse.',
+    createdAt: '2026-11-24T13:30:00Z',
+    margensLegitimateInterest: true,
+    validForCurrentPhone: true,
+    revokedAt: null,
+  };
+
+  it('lead do Margens com legítimo interesse ligado pela empresa: dispensa o aceite, com rótulo próprio', async () => {
+    launcherApi.findContactByPhone.mockResolvedValue({ id: 'c-1', phone: '+5511999991234' });
+    outreachApi.fetchContactConsentState.mockResolvedValue({
+      items: [LEGITIMATE_INTEREST_RECORD],
+      isInssBeneficiary: false,
+      inssBenefitGrantedAt: null,
+      legitimateInterestEnabled: true,
+    });
+    const onSubmit = vi.fn().mockResolvedValue({});
+    renderDialog({ onSubmit });
+    const user = userEvent.setup();
+
+    await user.type(screen.getByLabelText(/telefone/i), '(11) 99999-1234');
+    expect(await screen.findByText('Legítimo interesse (Margens)', {}, { timeout: 2000 })).toBeInTheDocument();
+    expect(screen.getByText(/não é preciso registrar aceite/)).toBeInTheDocument();
+    expect(screen.queryByLabelText(/onde o contato foi obtido/i)).not.toBeInTheDocument();
+    await selectInstance(user);
+    await user.type(screen.getByLabelText(/motivo do contato/i), 'você tem margem disponível');
+    // A proveniência do registro não vai para a mensagem ao cliente: {{origem}} fica para o atendente preencher.
+    await waitFor(() => expect(screen.getByLabelText(/mensagem inicial/i).value).toContain('porque você tem margem disponível'), {
+      timeout: 2000,
+    });
+    expect(screen.getByLabelText(/mensagem inicial/i).value).not.toContain('vin_001');
+    const message = screen.getByLabelText(/mensagem inicial/i);
+    await user.clear(message);
+    await user.type(message, 'Olá Maria, aqui é Ana, da Crédito Fácil. Se não quiser receber nossas mensagens, responda SAIR.');
+    await user.click(screen.getByRole('button', { name: /^enviar$/i }));
+
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledTimes(1));
+    expect(onSubmit.mock.calls[0][0]).toMatchObject({ consent: null });
+  });
+
+  it('com o legítimo interesse desligado na empresa, o registro não dispensa o aceite', async () => {
+    launcherApi.findContactByPhone.mockResolvedValue({ id: 'c-1', phone: '+5511999991234' });
+    outreachApi.fetchContactConsentState.mockResolvedValue({
+      items: [LEGITIMATE_INTEREST_RECORD],
+      isInssBeneficiary: false,
+      inssBenefitGrantedAt: null,
+      legitimateInterestEnabled: false,
+    });
+    renderDialog();
+    const user = userEvent.setup();
+
+    await user.type(screen.getByLabelText(/telefone/i), '(11) 99999-1234');
+    await waitFor(() => expect(outreachApi.fetchContactConsentState).toHaveBeenCalledWith('c-1'), { timeout: 2000 });
+    await waitFor(() => expect(screen.queryByText('Conferindo o contato…')).not.toBeInTheDocument(), { timeout: 2000 });
+    expect(screen.queryByText('Legítimo interesse (Margens)')).not.toBeInTheDocument();
+    expect(screen.getByLabelText(/onde o contato foi obtido/i)).toBeInTheDocument();
+  });
+
   it('ao trocar o telefone, não reaproveita a autorização nem o INSS do contato anterior', async () => {
     launcherApi.findContactByPhone.mockImplementation(async (digits) =>
       digits.endsWith('1234') ? { id: 'c-1', phone: '+5511999991234' } : null,

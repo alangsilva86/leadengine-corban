@@ -185,12 +185,46 @@ export const isActiveConsentRecord = (record) =>
     record &&
       record.legalBasis === 'CONSENT' &&
       !record.revokedAt &&
+      // O aceite vale para um telefone: a API marca `false` quando ele foi dado para outro número do contato.
+      record.validForCurrentPhone !== false &&
       typeof record.source === 'string' &&
       record.source.trim() &&
       record.collectedAt &&
       typeof record.consentText === 'string' &&
       record.consentText.trim(),
   );
+
+/** Rótulo de cada base legal (LGPD art. 7º) como aparece para o atendente. */
+export const LEGAL_BASIS_LABELS = Object.freeze({
+  CONSENT: 'Consentimento',
+  LEGITIMATE_INTEREST: 'Legítimo interesse (Margens)',
+  CONTRACT: 'Contrato',
+});
+
+export const legalBasisLabel = (value) => LEGAL_BASIS_LABELS[value] ?? value ?? '—';
+
+/**
+ * Registro de legítimo interesse que a integração com o Margens gravou para o telefone principal atual
+ * (mesmo critério da API: só o da integração, não revogado e do telefone atual). Só libera o primeiro contato com a
+ * configuração da empresa ligada — quem decide isso é `findActiveLegitimateInterest` com `enabled`.
+ */
+export const isActiveLegitimateInterestRecord = (record) =>
+  Boolean(
+    record &&
+      record.legalBasis === 'LEGITIMATE_INTEREST' &&
+      record.margensLegitimateInterest === true &&
+      !record.revokedAt &&
+      record.validForCurrentPhone !== false,
+  );
+
+/** Registro de legítimo interesse vigente (ou null). `enabled` = configuração da empresa ligada. */
+export const findActiveLegitimateInterest = (records, { enabled = false } = {}) => {
+  if (!enabled || !Array.isArray(records)) return null;
+  const active = records.filter(isActiveLegitimateInterestRecord);
+  if (!active.length) return null;
+  const time = (record) => new Date(record.createdAt ?? record.collectedAt ?? 0).getTime() || 0;
+  return active.sort((a, b) => time(b) - time(a))[0];
+};
 
 /** Consentimento vigente mais recente (ou null). */
 export const findActiveConsent = (records) => {

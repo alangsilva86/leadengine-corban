@@ -66,6 +66,22 @@ describe('useTicketStageMutation (Inbox)', () => {
     expect(stageOf(client, 't1')).toBe('proposta');
   });
 
+  it('manda o código do motivo junto com a etapa "Perdido" (e só com ela)', async () => {
+    fetchMock.mockImplementation(async () => jsonResponse(200, { success: true, data: { id: 't1', stage: 'perdido' } }));
+    const client = createClient();
+    const { result } = renderHook(() => useTicketStageMutation(), { wrapper: wrapperFor(client) });
+
+    await act(async () => {
+      await result.current.mutateAsync({ ticketId: 't1', stage: 'perdido', lossReason: 'sem_margem' });
+    });
+    expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({ stage: 'perdido', lossReason: 'sem_margem' });
+
+    await act(async () => {
+      await result.current.mutateAsync({ ticketId: 't2', stage: 'contato', lossReason: 'sem_margem' });
+    });
+    expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toEqual({ stage: 'contato' });
+  });
+
   it('volta à etapa anterior quando a API recusa e expõe a mensagem do servidor', async () => {
     fetchMock.mockResolvedValue(
       jsonResponse(409, { success: false, error: { code: 'INVALID_STAGE_TRANSITION', message: 'Lead perdido só pode ir para Reciclar.' } }),

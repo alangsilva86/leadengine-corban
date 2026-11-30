@@ -176,6 +176,33 @@ describe('Composer', () => {
     expect(onReopen).toHaveBeenCalledTimes(1);
   });
 
+  it('contato com óbito ou pedido de não contato: não oferece o envio, só a nota interna', async () => {
+    const onReopen = vi.fn();
+    const { props } = renderComposer({
+      closed: true,
+      onReopen,
+      contactBlock: {
+        title: 'Óbito informado',
+        description: 'Mensagens para este contato estão bloqueadas. Notas internas continuam liberadas.',
+      },
+    });
+    const user = userEvent.setup();
+
+    const status = screen.getByRole('status');
+    expect(status).toHaveTextContent('Óbito informado');
+    expect(status).toHaveTextContent('Mensagens para este contato estão bloqueadas.');
+    // O bloqueio do contato vale mais que "conversa encerrada": não adianta reabrir.
+    expect(screen.queryByRole('button', { name: 'Reabrir' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Enviar' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('textbox', { name: /Mensagem para/ })).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('tab', { name: 'Nota interna' }));
+    await user.type(screen.getByRole('textbox'), 'Família avisou por telefone');
+    await user.keyboard('{Enter}');
+    expect(props.onCreateNote).toHaveBeenCalled();
+    expect(props.onSend).not.toHaveBeenCalled();
+  });
+
   it('mostra bloqueio da Proteção do WhatsApp como aviso, com o porquê, o horário e o atalho', () => {
     renderComposer({
       notice: {

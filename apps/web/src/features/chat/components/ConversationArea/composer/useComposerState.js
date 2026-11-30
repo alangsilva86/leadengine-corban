@@ -37,6 +37,22 @@ export const useComposerState = ({ ticketId = null } = {}) => {
     [hasStore, mode, noteDraft, replyDraft],
   );
 
+  /**
+   * Escreve no rascunho da RESPOSTA, qualquer que seja o modo aberto: é por aqui que entra um texto preparado fora
+   * do composer (ex.: o resumo de uma simulação). Nunca cai na nota interna por engano.
+   */
+  const setReplyValue = useCallback(
+    (next) => {
+      const resolve = (current) => (typeof next === 'function' ? next(current ?? '') : next ?? '');
+      if (!hasStore) {
+        setLocalValue((current) => ({ ...current, reply: resolve(current.reply) }));
+        return;
+      }
+      replyDraft.setDraft(resolve(replyDraft.draft));
+    },
+    [hasStore, replyDraft],
+  );
+
   const clearValue = useCallback(() => {
     if (!hasStore) {
       setLocalValue((current) => ({ ...current, [mode]: '' }));
@@ -93,6 +109,7 @@ export const useComposerState = ({ ticketId = null } = {}) => {
     value: value ?? '',
     trimmed,
     setValue,
+    setReplyValue,
     clearValue,
     attachments,
     addFiles,

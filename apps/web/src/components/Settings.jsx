@@ -1,6 +1,6 @@
 import { Suspense, lazy, useMemo } from 'react';
 import { Link, Navigate, NavLink, useParams } from 'react-router-dom';
-import { Bot, Building2, ListOrdered, Megaphone, ShieldCheck, Stethoscope, Users } from 'lucide-react';
+import { Bot, Building2, Landmark, ListOrdered, Megaphone, ShieldCheck, Stethoscope, Users } from 'lucide-react';
 import { useAuth } from '@/features/auth/AuthProvider.jsx';
 import { PageHeader } from '@/components/page/PageHeader.jsx';
 import { PageSkeleton } from '@/components/page/PageSkeleton.jsx';
@@ -15,6 +15,8 @@ import UsersSettingsTab from '@/features/users/components/UsersSettingsTab';
 
 const DiagnosticsTab = lazy(() => import('@/features/debug/BaileysLogs.jsx'));
 const OutreachSettingsTab = lazy(() => import('@/features/outreach/settings/OutreachSettingsTab.jsx'));
+const MargensSettingsTab = lazy(() => import('@/features/margens/settings/MargensSettingsTab.jsx'));
+const RateTablesCard = lazy(() => import('@/features/simulations/settings/RateTablesCard.jsx'));
 
 const CompanyTab = ({ user }) => (
   <Card>
@@ -68,6 +70,21 @@ const Settings = () => {
         { id: 'queues', label: 'Filas', icon: ListOrdered, visible: managesWorkspace, render: () => <QueuesTab /> },
         { id: 'ai', label: 'IA', icon: Bot, visible: isAdmin, render: () => <AiSettingsTab /> },
         { id: 'integrations', label: 'Meta Ads', icon: Megaphone, visible: isAdmin, render: () => <MetaSettingsTab /> },
+        {
+          id: 'margens',
+          label: 'Margens',
+          icon: Landmark,
+          // Credenciais da integração e tabelas de taxa da simulação: a API só deixa administradores escreverem.
+          visible: isAdmin,
+          render: () => (
+            <Suspense fallback={<PageSkeleton />}>
+              <div className="space-y-6">
+                <MargensSettingsTab />
+                <RateTablesCard />
+              </div>
+            </Suspense>
+          ),
+        },
         {
           id: 'outreach',
           label: 'Proteção do WhatsApp',

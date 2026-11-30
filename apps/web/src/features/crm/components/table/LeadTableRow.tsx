@@ -1,7 +1,7 @@
 import { memo } from 'react';
 import type { MouseEvent } from 'react';
 import { Link } from 'react-router-dom';
-import { MessageCircle } from 'lucide-react';
+import { FileText, MessageCircle } from 'lucide-react';
 import { TableCell, TableRow } from '@/components/ui/table.jsx';
 import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip.jsx';
 import { cn } from '@/lib/utils.js';
@@ -11,8 +11,7 @@ import {
   buildInboxHref,
   formatDateTime,
   getIdleTone,
-  getSourceIcon,
-  getSourceLabel,
+  resolveLeadOrigin,
 } from '../../utils/labels';
 import LeadStageBadge from '../lead-stage/LeadStageBadge';
 import { formatBRL } from '@/lib/currency';
@@ -28,8 +27,9 @@ const isInteractive = (target: EventTarget) =>
   target instanceof Element && Boolean(target.closest('a,button'));
 
 const LeadTableRow = memo(({ lead, onOpenDrawer }: LeadTableRowProps) => {
-  const sourceLabel = getSourceLabel(lead.source);
-  const SourceIcon = getSourceIcon(lead.source);
+  const origin = resolveLeadOrigin(lead);
+  const sourceLabel = origin?.label ?? null;
+  const SourceIcon = origin?.icon ?? FileText;
   const relative = formatRelativeShort(lead.lastActivityAt);
   const value = formatBRL(lead.potentialValue);
 

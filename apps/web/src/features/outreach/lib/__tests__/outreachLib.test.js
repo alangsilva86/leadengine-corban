@@ -6,6 +6,8 @@ import {
   buildInssPayload,
   dateInputToIso,
   findActiveConsent,
+  findActiveLegitimateInterest,
+  legalBasisLabel,
   parseDateInput,
   validateConsent,
   validateInss,
@@ -149,7 +151,7 @@ describe('settings form', () => {
     expect(form.firstMessageTemplate).toBe(DEFAULT_FIRST_MESSAGE_TEMPLATE);
     expect(form.limits.dailyCap).toBe('40');
     const payload = formToSettings({ ...form, enabled: true });
-    expect(payload.limits).toEqual({ somethingElse: 3, dailyCap: 40, pacingSeconds: 90, newNumberHours: 72, followUpHours: 72, cooldownDays: 90 });
+    expect(payload.limits).toEqual({ somethingElse: 3, dailyCap: 40, tenantDailyCap: 80, pacingSeconds: 90, newNumberHours: 72, followUpHours: 72, cooldownDays: 90 });
     expect(payload.identity.cnpj).toBe('11.222.333/0001-81');
     expect(payload.contactHours).toEqual({ weekdays: ['09:00', '17:00'], saturday: null });
     expect(validateSettingsForm({ ...form, enabled: false })).toEqual({});
@@ -259,3 +261,55 @@ describe('number health', () => {
     });
   });
 });
+
+describe('base legal: legítimo interesse dos leads do Margens', () => {
+  it('formulário: lê ligado/referência e quem ligou, envia só enabled + referência e exige a referência para ligar', () => {
+    const empty = settingsToForm({});
+    expect(empty.legitimateInterest).toEqual({
+      enabled: false,
+      reference: '',
+      enabledAt: null,
+      enabledByName: null,
+      disabledAt: null,
+      disabledByName: null,
+    });
+    expect(formToSettings(empty).legalBasis).toEqual({ legitimateInterest: { enabled: false, reference: null } });
+
+    const form = settingsToForm({
+      legalBasis: {
+        legitimateInterest: { enabled: true, reference: 'Parecer 12/2026', enabledAt: '2026-11-24T17:05:00.000Z', enabledById: 'u1', enabledByName: 'Alan' },
+      },
+    });
+    expect(form.legitimateInterest).toMatchObject({ enabled: true, reference: 'Parecer 12/2026', enabledByName: 'Alan' });
+    expect(formToSettings(form).legalBasis).toEqual({ legitimateInterest: { enabled: true, reference: 'Parecer 12/2026' } });
+
+    const missing = validateSettingsForm({ ...form, legitimateInterest: { ...form.legitimateInterest, reference: '   ' } });
+    expect(missing['legalBasis.legitimateInterest.reference']).toBe('Informe a referência do parecer jurídico para ligar.');
+    const tooLong = validateSettingsForm({ ...form, legitimateInterest: { ...form.legitimateInterest, reference: 'x'.repeat(301) } });
+    expect(tooLong['legalBasis.legitimateInterest.reference']).toMatch(/300 caracteres/);
+    // Desligado, a referência pode ficar em branco.
+    expect(validateSettingsForm({ ...empty })).not.toHaveProperty(['legalBasis.legitimateInterest.reference']);
+  });
+
+  it('registro de legítimo interesse: rótulo próprio e só vale com a configuração ligada, da integração e do telefone atual', () => {
+    const record = {
+      id: 'li-1',
+      legalBasis: 'LEGITIMATE_INTEREST',
+      sourceType: 'PARTNER',
+      margensLegitimateInterest: true,
+      validForCurrentPhone: true,
+      revokedAt: null,
+      createdAt: '2026-11-24T12:00:00.000Z',
+    };
+    expect(legalBasisLabel('LEGITIMATE_INTEREST')).toBe('Legítimo interesse (Margens)');
+    expect(legalBasisLabel('CONSENT')).toBe('Consentimento');
+    expect(findActiveLegitimateInterest([record])).toBeNull();
+    expect(findActiveLegitimateInterest([record], { enabled: true })?.id).toBe('li-1');
+    for (const override of [{ revokedAt: '2026-11-25T00:00:00.000Z' }, { validForCurrentPhone: false }, { margensLegitimateInterest: false }]) {
+      expect(findActiveLegitimateInterest([{ ...record, ...override }], { enabled: true })).toBeNull();
+    }
+    // Nunca é confundido com consentimento.
+    expect(findActiveConsent([record])).toBeNull();
+  });
+});
+

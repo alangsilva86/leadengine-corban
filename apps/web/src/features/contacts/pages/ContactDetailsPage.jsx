@@ -37,6 +37,16 @@ import {
 } from '../hooks/useContactsApi.js';
 import { formatPhone } from '@/lib/phone';
 import { formatRelativeShort } from '@/lib/relative-time';
+import ContactMargins from '@/features/margens/components/ContactMargins.jsx';
+import { useContactVinculos } from '@/features/margens/hooks/useContactVinculos.js';
+import { renderSimulationAction } from '@/features/simulations/components/SimulateMarginAction.jsx';
+import {
+  describeProvenance,
+  formatDay,
+  resolveContactProvenance,
+  resolveContactRestriction,
+  resolveMargensOrigin,
+} from '@/features/margens/lib/margins.js';
 
 const TabCount = ({ value }) =>
   typeof value === 'number' && value > 0 ? (
@@ -94,6 +104,13 @@ const ContactDetailsPage = () => {
   const completeTask = useCompleteContactTaskMutation(contactId);
 
   useContactsLiveUpdates({ contactId, enabled: Boolean(contactId) });
+
+  // Vínculos do Margens: origem do lead, proveniência dos dados de contato e bloqueios (não contatar, óbito).
+  const vinculosQuery = useContactVinculos(contactId);
+  const margensOriginRaw = resolveMargensOrigin(vinculosQuery.data);
+  const margensOrigin = margensOriginRaw ? { ...margensOriginRaw, sinceLabel: formatDay(margensOriginRaw.at) } : null;
+  const contactProvenance = resolveContactProvenance(vinculosQuery.data).map(describeProvenance).filter(Boolean);
+  const restriction = resolveContactRestriction(vinculosQuery.data);
 
   const contact = detailsQuery.data;
   const tasks = tasksQuery.data ?? [];
@@ -217,12 +234,22 @@ const ContactDetailsPage = () => {
       />
 
       <div className="grid min-w-0 items-start gap-4 lg:grid-cols-[320px_minmax(0,1fr)]">
-        <ContactSummary
-          contact={contact}
-          lead={leadIndexQuery.data?.index?.get(contactId) ?? null}
-          isLoading={detailsQuery.isLoading}
-          canViewSensitiveData={canViewSensitiveData}
-        />
+        <div className="flex min-w-0 flex-col gap-4">
+          <ContactSummary
+            contact={contact}
+            lead={leadIndexQuery.data?.index?.get(contactId) ?? null}
+            isLoading={detailsQuery.isLoading}
+            canViewSensitiveData={canViewSensitiveData}
+            margensOrigin={margensOrigin}
+            contactProvenance={contactProvenance}
+            restriction={restriction}
+          />
+          <ContactMargins
+            contactId={contactId}
+            renderMarginAction={renderSimulationAction({ contactId })}
+            wrap={(card) => <div className="rounded-lg border border-border bg-surface p-4">{card}</div>}
+          />
+        </div>
 
         <div className="min-w-0 rounded-lg border border-border bg-surface">
           <Tabs value={activeTab} onValueChange={setActiveTab} className="gap-0">
@@ -288,6 +315,7 @@ const ContactDetailsPage = () => {
         onSubmit={handleUpdateContact}
         isSubmitting={updateMutation.isPending}
         canViewSensitiveData={canViewSensitiveData}
+        blockLocked={restriction?.kind === 'deceased'}
       />
       <ContactTaskDialog
         open={isTaskOpen}

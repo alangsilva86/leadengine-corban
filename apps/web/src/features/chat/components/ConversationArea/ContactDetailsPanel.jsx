@@ -277,6 +277,11 @@ const ContactDetailsPanel = ({
   stage = null,
   onStageChange,
   pendingStage = null,
+  // Integração Margens: cartão de margem (nó pronto), bloqueio de contato, origem do lead e proveniência dos dados.
+  margins = null,
+  contactRestriction = null,
+  leadOrigin = null,
+  contactProvenance = [],
 }) => {
   const identity = useMemo(() => getTicketIdentity(ticket), [ticket]);
   const document = ticket?.contact?.document ?? null;
@@ -298,13 +303,17 @@ const ContactDetailsPanel = ({
   const contextItems = useMemo(() => {
     const { instance, campaignId, campaignName, productType, strategy } = ticketContext;
     const instanceLabel = instance ? toSentenceCase(instancePresentation.known ? instancePresentation.label : instance) : null;
+    const originLabel = leadOrigin
+      ? [leadOrigin.label, leadOrigin.sinceLabel ? `desde ${leadOrigin.sinceLabel}` : null].filter(Boolean).join(' · ')
+      : null;
     return [
+      { id: 'lead-origin', label: 'Lead', value: originLabel },
       { id: 'instance', label: 'Número', value: instanceLabel },
       { id: 'campaign', label: 'Regra de roteamento', value: campaignName ?? campaignId },
       { id: 'product', label: 'Produto', value: productType },
       { id: 'strategy', label: 'Estratégia', value: strategy },
     ].filter(({ value }) => value);
-  }, [instancePresentation.known, instancePresentation.label, ticketContext]);
+  }, [instancePresentation.known, instancePresentation.label, leadOrigin, ticketContext]);
 
   return (
     <div className="flex w-full flex-col gap-4">
@@ -342,13 +351,17 @@ const ContactDetailsPanel = ({
           />
           <div className="flex flex-col gap-2">
             <div className="flex flex-wrap gap-2">
-              <Button type="button" variant="outline" size="xs" onClick={onCall}>
-                <PhoneIcon aria-hidden />
-                Ligar
-              </Button>
-              <Button type="button" variant="outline" size="xs" onClick={onSendSms}>
-                Enviar SMS
-              </Button>
+              {contactRestriction ? null : (
+                <>
+                  <Button type="button" variant="outline" size="xs" onClick={onCall}>
+                    <PhoneIcon aria-hidden />
+                    Ligar
+                  </Button>
+                  <Button type="button" variant="outline" size="xs" onClick={onSendSms}>
+                    Enviar SMS
+                  </Button>
+                </>
+              )}
               {contactId ? (
                 <>
                   <Button asChild variant="outline" size="xs">
@@ -360,9 +373,17 @@ const ContactDetailsPanel = ({
                 </>
               ) : null}
             </div>
+            {contactRestriction ? (
+              <p className="text-xs font-medium text-warning-soft-foreground" role="note">
+                {contactRestriction.title}: ligação e SMS ficam indisponíveis.
+              </p>
+            ) : null}
           </div>
         </div>
       </section>
+
+      {/* Cartão de margem (Margens): só existe quando o contato tem vínculo; a moldura vem com ele. */}
+      {margins}
 
       <LeadStageSection stage={stage} onStageChange={onStageChange} pendingStage={pendingStage} />
       <ContactSummary ticket={ticket} />
@@ -388,6 +409,16 @@ const ContactDetailsPanel = ({
             </div>
           ))}
         </div>
+        {contactProvenance.length > 0 ? (
+          <div className="flex flex-col gap-1">
+            <span className="text-xs font-medium text-muted-foreground">Dados de contato</span>
+            {contactProvenance.map((line) => (
+              <span key={line} className="text-sm text-foreground [overflow-wrap:anywhere]">
+                {line}
+              </span>
+            ))}
+          </div>
+        ) : null}
       </div>
 
       <section className="w-full border-t border-border pt-4 text-xs text-muted-foreground">

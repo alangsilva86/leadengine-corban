@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { Check, Copy, Eye, EyeOff, Lock, Mail, Phone } from 'lucide-react';
+import { Check, Copy, Eye, EyeOff, Landmark, Lock, Mail, Phone } from 'lucide-react';
 import { Badge } from '@/components/ui/badge.jsx';
 import { Button } from '@/components/ui/button.jsx';
 import { Skeleton } from '@/components/ui/skeleton.jsx';
@@ -62,7 +62,16 @@ const formatCustomValue = (value) => {
  * Identidade do contato (coluna esquerda do detalhe).
  * CPF sempre mascarado; só quem tem `canViewSensitiveData` pode revelar.
  */
-const ContactSummary = ({ contact, lead = null, isLoading = false, canViewSensitiveData = false }) => {
+const ContactSummary = ({
+  contact,
+  lead = null,
+  isLoading = false,
+  canViewSensitiveData = false,
+  // Integração Margens (lista de vínculos do contato): origem, proveniência de telefone/e-mail e bloqueio de contato.
+  margensOrigin = null,
+  contactProvenance = [],
+  restriction = null,
+}) => {
   const [revealDocument, setRevealDocument] = useState(false);
 
   if (isLoading || !contact) {
@@ -96,10 +105,16 @@ const ContactSummary = ({ contact, lead = null, isLoading = false, canViewSensit
       <h2 id="contact-summary-title" className="text-sm font-medium text-foreground">
         Dados do contato
       </h2>
-      {statusLabel || contact.isBlocked ? (
+      {statusLabel || contact.isBlocked || restriction ? (
         <div className="flex flex-wrap items-center gap-1.5">
           {statusLabel ? <Badge variant="secondary">{statusLabel}</Badge> : null}
-          {contact.isBlocked ? <Badge variant="destructive">Bloqueado</Badge> : null}
+          {restriction?.kind === 'deceased' ? (
+            <Badge variant="destructive">Óbito informado</Badge>
+          ) : contact.isBlocked || restriction?.kind === 'blocked' ? (
+            <Badge variant="destructive">Bloqueado</Badge>
+          ) : restriction ? (
+            <Badge variant="warning">Não contatar</Badge>
+          ) : null}
         </div>
       ) : null}
 
@@ -108,9 +123,14 @@ const ContactSummary = ({ contact, lead = null, isLoading = false, canViewSensit
           {phone ? (
             <span className="flex items-center gap-1">
               <Phone className="size-3.5 text-muted-foreground" aria-hidden="true" />
-              <a href={`tel:${contact.phone}`} className="tabular-nums no-underline hover:underline">
-                {phone}
-              </a>
+              {restriction ? (
+                // Óbito ou pedido de não contato: o número fica só para consulta, sem atalho para ligar.
+                <span className="tabular-nums">{phone}</span>
+              ) : (
+                <a href={`tel:${contact.phone}`} className="tabular-nums no-underline hover:underline">
+                  {phone}
+                </a>
+              )}
               <CopyButton value={contact.phone} label="telefone" />
             </span>
           ) : (
@@ -140,6 +160,26 @@ const ContactSummary = ({ contact, lead = null, isLoading = false, canViewSensit
             <span className="text-muted-foreground">Sem lead no funil</span>
           )}
         </Field>
+        {margensOrigin ? (
+          <Field label="Origem">
+            <span className="flex flex-wrap items-center gap-1">
+              <Landmark className="size-3.5 text-muted-foreground" aria-hidden="true" />
+              Margens
+              {margensOrigin.sinceLabel ? <span className="text-muted-foreground">· desde {margensOrigin.sinceLabel}</span> : null}
+            </span>
+          </Field>
+        ) : null}
+        {contactProvenance.length > 0 ? (
+          <Field label="Dados de contato">
+            <span className="flex flex-col">
+              {contactProvenance.map((line) => (
+                <span key={line} className="[overflow-wrap:anywhere]">
+                  {line}
+                </span>
+              ))}
+            </span>
+          </Field>
+        ) : null}
         <Field label={documentLabel}>
           {documentValue ? (
             <span className="flex items-center gap-1">

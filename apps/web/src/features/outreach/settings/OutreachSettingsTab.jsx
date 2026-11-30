@@ -13,6 +13,7 @@ import { isValidCnpj } from '../lib/cnpj.js';
 import { formToSettings, settingsToForm, validateSettingsForm } from '../lib/settingsForm.js';
 import ContactHoursCard from './ContactHoursCard.jsx';
 import IdentityCard from './IdentityCard.jsx';
+import LegalBasisCard from './LegalBasisCard.jsx';
 import LimitsCard from './LimitsCard.jsx';
 import MessagesCard from './MessagesCard.jsx';
 import OutreachToggleCard from './OutreachToggleCard.jsx';
@@ -117,6 +118,13 @@ const OutreachSettingsForm = () => {
         );
         if (Object.keys(fieldErrors).length > 0) setErrors((current) => ({ ...current, ...fieldErrors }));
       }
+      // Ligar o legítimo interesse sem a referência do parecer: a API devolve VALIDATION_ERROR com o motivo.
+      if (info.details?.reason === 'LEGAL_OPINION_REFERENCE_REQUIRED') {
+        setErrors((current) => ({
+          ...current,
+          'legalBasis.legitimateInterest.reference': 'Informe a referência do parecer jurídico para ligar.',
+        }));
+      }
       setSaveError(policy ?? { title: 'Não foi possível salvar', description: getFriendlyErrorMessage(error), detail: null });
     } finally {
       setSaving(false);
@@ -149,6 +157,13 @@ const OutreachSettingsForm = () => {
         errors={errors}
         disabled={saving}
         onChange={(key, value) => update({ identity: { ...form.identity, [key]: value } })}
+      />
+      <LegalBasisCard
+        legitimateInterest={form.legitimateInterest}
+        savedEnabled={Boolean(saved?.legitimateInterest?.enabled)}
+        errors={errors}
+        disabled={saving}
+        onChange={(patch) => update({ legitimateInterest: { ...form.legitimateInterest, ...patch } })}
       />
       <ContactHoursCard
         timezone={form.timezone}

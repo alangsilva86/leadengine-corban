@@ -3,6 +3,7 @@ import { KanbanSquare, Loader2, SearchX } from 'lucide-react';
 import { EmptyState, ErrorState } from '@/components/page';
 import { Button } from '@/components/ui/button.jsx';
 import KanbanBoard from '../components/kanban/KanbanBoard';
+import LeadLossReasonPrompt from '../components/LeadLossReasonPrompt.jsx';
 import useKanbanStages from '../hooks/useKanbanStages';
 import useCrmLeads from '../hooks/useCrmLeads';
 import useMoveLeadStage from '../hooks/useMoveLeadStage';
@@ -20,7 +21,7 @@ const LeadKanbanView = () => {
   const { openLeadDrawer, setFilters } = useCrmViewContext();
   const { pipeline, exits } = useKanbanStages();
   const { leads, isLoading, error, refetch, hasNextPage, fetchNextPage, isFetchingNextPage } = useCrmLeads(filters);
-  const { moveLead } = useMoveLeadStage();
+  const { moveLead, lossReasonPrompt } = useMoveLeadStage();
 
   const leadsByStage = useMemo(() => {
     const map = Object.fromEntries(LEAD_STAGES.map((stage) => [stage, [] as LeadSummary[]])) as Record<LeadStage, LeadSummary[]>;
@@ -111,6 +112,8 @@ const LeadKanbanView = () => {
         onMoveLead={handleMoveLead}
         autoScrollKey={serializeCrmFilters(filters)}
       />
+      {/* Mover para "Perdido" (arrastando ou pelo menu do cartão) pede o motivo antes de mudar a etapa. */}
+      <LeadLossReasonPrompt prompt={lossReasonPrompt} />
       {hasNextPage ? (
         <div className="flex justify-center">
           <Button type="button" variant="outline" size="sm" onClick={() => void fetchNextPage()} disabled={isFetchingNextPage}>

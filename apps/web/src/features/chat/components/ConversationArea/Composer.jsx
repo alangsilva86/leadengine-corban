@@ -1,5 +1,5 @@
 import { forwardRef, useCallback, useEffect, useId, useImperativeHandle, useMemo, useRef, useState } from 'react';
-import { AlertCircle, Bot, FileText, Loader2, Lock, PlugZap, RotateCcw, Send, ShieldAlert, Unplug } from 'lucide-react';
+import { AlertCircle, Ban, Bot, FileText, Loader2, Lock, PlugZap, RotateCcw, Send, ShieldAlert, Unplug } from 'lucide-react';
 import { Button } from '@/components/ui/button.jsx';
 import { useMediaQuery } from '@/hooks/use-media-query.js';
 import { cn } from '@/lib/utils.js';
@@ -118,6 +118,8 @@ export const Composer = forwardRef(function Composer(
     aiAutonomous = false,
     onTakeOver,
     notice = null,
+    // Contato que não pode receber mensagens (óbito, bloqueio, pedido de não contato): `{ title, description }`.
+    contactBlock = null,
   },
   ref,
 ) {
@@ -134,6 +136,7 @@ export const Composer = forwardRef(function Composer(
     value,
     trimmed,
     setValue,
+    setReplyValue,
     clearValue,
     attachments,
     addFiles,
@@ -167,6 +170,14 @@ export const Composer = forwardRef(function Composer(
 
   // Motivo para não responder (notas internas continuam liberadas).
   const blockedReason = useMemo(() => {
+    if (contactBlock) {
+      // A API recusaria o envio; aqui não há o que reabrir, assumir ou reconectar.
+      return {
+        icon: Ban,
+        title: contactBlock.title ?? 'Contato indisponível para mensagens',
+        description: contactBlock.description ?? 'Notas internas continuam liberadas.',
+      };
+    }
     if (closed) {
       return {
         icon: Lock,
@@ -223,7 +234,7 @@ export const Composer = forwardRef(function Composer(
       };
     }
     return null;
-  }, [aiAutonomous, closed, disabled, disabledReason, instanceBlockingSend, onReopen, onTakeOver, selector]);
+  }, [aiAutonomous, closed, contactBlock, disabled, disabledReason, instanceBlockingSend, onReopen, onTakeOver, selector]);
 
   const replyBlocked = !isNote && Boolean(blockedReason);
 
@@ -396,13 +407,28 @@ export const Composer = forwardRef(function Composer(
         setTemplatePickerOpen(true);
       },
       insertText: (text) => insertText(text),
+      /**
+       * Leva um texto preparado fora do composer (ex.: o resumo de uma simulação) para o campo de RESPOSTA, para o
+       * atendente revisar e enviar. Só preenche: nunca envia. Devolve `false` (e não escreve nada) quando a resposta
+       * está bloqueada para este contato.
+       */
+      insertReplyText: (text) => {
+        if (typeof text !== 'string' || !text.trim() || contactBlock) return false;
+        setMode('reply');
+        setReplyValue((current) => {
+          if (!current.trim() || SLASH_PATTERN.test(current)) return text;
+          return `${current.replace(/\s+$/, '')}\n\n${text}`;
+        });
+        requestAnimationFrame?.(() => textareaRef.current?.focus());
+        return true;
+      },
       setDraftValue: (nextValue, options = {}) => {
         if (typeof nextValue !== 'string') return;
         const { append = false } = options;
         setValue((current) => (append ? `${current ?? ''}${nextValue}` : nextValue));
       },
     }),
-    [insertText, setMode, setValue],
+    [contactBlock, insertText, setMode, setReplyValue, setValue],
   );
 
   const placeholder = isNote

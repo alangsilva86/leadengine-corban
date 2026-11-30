@@ -11,6 +11,41 @@ import { usePhoneActions } from '../../hooks/usePhoneActions.js';
 import { getTicketIdentity } from '../../utils/ticketIdentity.js';
 import { useInboxLayout } from '../layout/InboxLayoutContext.js';
 import { NO_INBOUND_NOTICE } from './utils/presentation.js';
+import ContactMargins from '@/features/margens/components/ContactMargins.jsx';
+import { useContactVinculos } from '@/features/margens/hooks/useContactVinculos.js';
+import { renderSimulationAction } from '@/features/simulations/components/SimulateMarginAction.jsx';
+import {
+  describeProvenance,
+  formatDay,
+  resolveContactProvenance,
+  resolveContactRestriction,
+  resolveMargensOrigin,
+} from '@/features/margens/lib/margins.js';
+
+/**
+ * Bloqueio do campo de resposta por causa do contato.
+ * Óbito e contato bloqueado: a API recusa qualquer envio. Pedido de não contato ou lista de bloqueio: recusa só
+ * o que inicia conversa, então o campo só fecha com a janela de 24 h fechada (ou sem mensagem recebida).
+ */
+export const resolveComposerContactBlock = (restriction, windowState) => {
+  if (!restriction) return null;
+  if (restriction.blocksReplies) {
+    return {
+      title: restriction.title,
+      description:
+        restriction.kind === 'deceased'
+          ? 'Mensagens para este contato estão bloqueadas. Notas internas continuam liberadas.'
+          : 'Nenhuma mensagem é enviada para este contato. Notas internas continuam liberadas.',
+    };
+  }
+  if (windowState?.state === 'closed' || windowState?.state === 'none') {
+    return {
+      title: restriction.title,
+      description: 'Não dá para iniciar conversa com este contato. Se ele escrever, você pode responder. Notas internas continuam liberadas.',
+    };
+  }
+  return null;
+};
 
 /** Painel do contato fixo (≥1440px): não-modal, ao lado da conversa. */
 const ContextPane = ({ title, onClose, children }) => {
@@ -98,6 +133,40 @@ export const ConversationAreaView = ({ timeline, composer, header, currentUser =
   const headerProps = header?.props ?? {};
   const ticket = headerProps?.ticket ?? null;
 
+  // Vínculos do Margens: cartão de margem, origem do lead e bloqueios de contato (não contatar, óbito).
+  const contactId = ticket?.contact?.id ?? ticket?.contactId ?? null;
+  const vinculosQuery = useContactVinculos(contactId);
+  const vinculosData = vinculosQuery.data ?? null;
+  const contactRestriction = useMemo(() => resolveContactRestriction(vinculosData), [vinculosData]);
+  const contactBlock = useMemo(
+    () => resolveComposerContactBlock(contactRestriction, composerWindowState ?? windowState),
+    [composerWindowState, contactRestriction, windowState],
+  );
+  const leadOrigin = useMemo(() => {
+    const origin = resolveMargensOrigin(vinculosData);
+    return origin ? { ...origin, sinceLabel: formatDay(origin.at) } : null;
+  }, [vinculosData]);
+  const contactProvenance = useMemo(
+    () => resolveContactProvenance(vinculosData).map(describeProvenance).filter(Boolean),
+    [vinculosData],
+  );
+
+  // Simulação de crédito no cartão de margem. "Levar à mensagem" só PREENCHE o campo de resposta (o atendente
+  // revisa e envia) e respeita o mesmo bloqueio de contato do campo.
+  const handleUseSimulationInMessage = useCallback(
+    (text) => {
+      const accepted = composerApiRef?.current?.insertReplyText?.(text) ?? false;
+      // No celular o painel do contato cobre a conversa: fecha para o atendente ver o texto que entrou.
+      if (accepted && !isPaneLayout) setDetailsOpen(false);
+      return accepted;
+    },
+    [composerApiRef, isPaneLayout, setDetailsOpen],
+  );
+  const renderMarginAction = useMemo(
+    () => renderSimulationAction({ contactId, onUseInMessage: handleUseSimulationInMessage, messageBlock: contactBlock }),
+    [contactBlock, contactId, handleUseSimulationInMessage],
+  );
+
   const handleDetailsRequest = useCallback(
     (intent = {}) => {
       setDetailsIntent(intent);
@@ -152,6 +221,16 @@ export const ConversationAreaView = ({ timeline, composer, header, currentUser =
       onStageChange={headerProps?.onStageChange}
       pendingStage={headerProps?.pendingStage ?? null}
       contextSectionRef={contextSectionRef}
+      contactRestriction={contactRestriction}
+      leadOrigin={leadOrigin}
+      contactProvenance={contactProvenance}
+      margins={
+        <ContactMargins
+          contactId={contactId}
+          renderMarginAction={renderMarginAction}
+          wrap={(card) => <div className="w-full border-t border-border pt-4">{card}</div>}
+        />
+      }
     />
   );
 
@@ -170,6 +249,8 @@ export const ConversationAreaView = ({ timeline, composer, header, currentUser =
           detailsOpen={detailsOpen}
           onRequestDetails={handleDetailsRequest}
           onToggleDetails={handleToggleDetails}
+          contactRestriction={contactRestriction}
+          contactBlocked={Boolean(contactBlock)}
         />
 
         <div className="relative min-h-0 flex-1">
@@ -234,6 +315,7 @@ export const ConversationAreaView = ({ timeline, composer, header, currentUser =
               onReopen={onReopen}
               aiAutonomous={aiAutonomous}
               onTakeOver={onTakeOver}
+              contactBlock={contactBlock}
             />
           </div>
         </footer>

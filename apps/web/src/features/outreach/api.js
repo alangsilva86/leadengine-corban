@@ -83,6 +83,8 @@ export const fetchContactConsentState = async (contactId) => {
     items: pickArray(data, ['items', 'consents', 'records']),
     isInssBeneficiary: typeof data?.isInssBeneficiary === 'boolean' ? data.isInssBeneficiary : null,
     inssBenefitGrantedAt: typeof data?.inssBenefitGrantedAt === 'string' ? data.inssBenefitGrantedAt : null,
+    // A empresa ligou a abordagem por legítimo interesse dos leads do Margens.
+    legitimateInterestEnabled: data?.legitimateInterestEnabled === true,
   };
 };
 

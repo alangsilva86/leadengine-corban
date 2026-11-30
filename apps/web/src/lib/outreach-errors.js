@@ -12,6 +12,7 @@ export const OUTREACH_ERROR_CODES = Object.freeze([
   'OUTREACH_DISABLED',
   'CONTACT_OPTED_OUT',
   'CONTACT_SUPPRESSED',
+  'CONTACT_DATA_EXPIRED',
   'MISSING_LEGAL_BASIS',
   'INSS_CONTACT_RESTRICTED',
   'OUTSIDE_CONTACT_HOURS',
@@ -20,6 +21,7 @@ export const OUTREACH_ERROR_CODES = Object.freeze([
   'NUMBER_RESTRICTED',
   'NUMBER_TOO_NEW',
   'OUTREACH_DAILY_CAP_REACHED',
+  'OUTREACH_TENANT_DAILY_CAP_REACHED',
   'OUTREACH_PACING',
   'FIRST_MESSAGE_NONCOMPLIANT',
   'OUTREACH_IDENTITY_REQUIRED',
@@ -48,6 +50,11 @@ export const OUTREACH_ERROR_COPY = Object.freeze({
   CONTACT_SUPPRESSED: {
     title: 'Número na lista de não contato',
     description: 'Este número está numa lista de bloqueio e não pode receber mensagens da empresa.',
+  },
+  CONTACT_DATA_EXPIRED: {
+    title: 'Telefone vencido',
+    description:
+      'O telefone deste contato veio do Margens e o prazo de uso venceu, então ele foi removido. Peça um novo encaminhamento ou cadastre um telefone informado pelo próprio cliente.',
   },
   MISSING_LEGAL_BASIS: {
     title: 'Falta registrar o consentimento',
@@ -81,6 +88,11 @@ export const OUTREACH_ERROR_COPY = Object.freeze({
   OUTREACH_DAILY_CAP_REACHED: {
     title: 'Limite diário de primeiros contatos',
     description: 'Este número já fez todos os primeiros contatos de hoje; o limite protege o número contra restrições.',
+  },
+  OUTREACH_TENANT_DAILY_CAP_REACHED: {
+    title: 'Limite diário de primeiros contatos da empresa',
+    description:
+      'A empresa já fez todos os primeiros contatos de hoje, somando todos os números; trocar de número não libera. Respostas a quem escreveu continuam liberadas.',
   },
   OUTREACH_PACING: {
     title: 'Aguarde um pouco',
@@ -259,6 +271,7 @@ const SUPPRESSION_REASON_LABELS = {
   MANUAL: 'lista de bloqueio da empresa',
   INVALID_NUMBER: 'número marcado como inválido',
   COMPLAINT: 'registro após uma reclamação',
+  DECEASED: 'óbito informado; o bloqueio não pode ser removido',
   // Não é entrada da lista: o contato está marcado como bloqueado no cadastro (`contacts.isBlocked`).
   CONTACT_BLOCKED: 'contato marcado como bloqueado no cadastro',
 };
@@ -349,7 +362,9 @@ const buildDetail = (code, details, now) => {
       // `until: null` = sem previsão (ex.: restrição do WhatsApp sem data de fim informada).
       return d.hardStop === true || reason.hardStop || ('until' in d && d.until === null) ? 'Sem previsão de liberação' : null;
     }
-    case 'OUTREACH_DAILY_CAP_REACHED': {
+    case 'OUTREACH_DAILY_CAP_REACHED':
+    case 'OUTREACH_TENANT_DAILY_CAP_REACHED': {
+      // Os dois tetos (do número e da empresa) informam `limit`, `used` e `resetAt`.
       const limit = asNumber(d.limit);
       const used = asNumber(d.used);
       const reset = formatMoment(d.resetAt, now);
@@ -382,6 +397,22 @@ const buildDetail = (code, details, now) => {
         .filter(Boolean);
       return labels.length ? `Faltou: ${labels.join(', ')}` : null;
     }
+    case 'MISSING_LEGAL_BASIS': {
+      const reason = normalizeCode(d.reason);
+      // O registro de legítimo interesse do Margens também vale para um número só.
+      if (reason === 'LEGITIMATE_INTEREST_FOR_ANOTHER_PHONE') {
+        const last4 = typeof d.legitimateInterestPhoneLast4 === 'string' && /^\d{4}$/.test(d.legitimateInterestPhoneLast4) ? d.legitimateInterestPhoneLast4 : null;
+        return last4
+          ? `O lead do Margens foi encaminhado com outro telefone (final ${last4}), não com o telefone atual do contato`
+          : 'O lead do Margens foi encaminhado com outro telefone, não com o telefone atual do contato';
+      }
+      // O aceite vale para um número: se o telefone principal mudou depois dele, é preciso um aceite para o novo.
+      if (reason !== 'CONSENT_FOR_ANOTHER_PHONE') return null;
+      const last4 = typeof d.consentPhoneLast4 === 'string' && /^\d{4}$/.test(d.consentPhoneLast4) ? d.consentPhoneLast4 : null;
+      return last4
+        ? `O aceite registrado vale para outro telefone (final ${last4}), não para o telefone atual do contato`
+        : 'O aceite registrado vale para outro telefone, não para o telefone atual do contato';
+    }
     case 'CONTACT_SUPPRESSED': {
       const label = describeSuppressionReason(d.reason);
       return label ? `Motivo: ${label}` : null;
@@ -390,7 +421,11 @@ const buildDetail = (code, details, now) => {
       const date = formatShortDate(d.allowedFrom ?? d.until ?? d.retryAt);
       if (date) return `Contato liberado a partir de ${date}`;
       const reason = normalizeCode(d.reason);
-      if (reason === 'CONSENT_NOT_DIRECT') return 'A autorização precisa ter sido dada diretamente à empresa, não a um parceiro';
+      if (reason === 'CONSENT_NOT_DIRECT') {
+        return normalizeCode(d.legalBasis) === 'LEGITIMATE_INTEREST'
+          ? 'Lead do Margens: para beneficiário do INSS, o legítimo interesse não basta; registre a autorização dada diretamente à empresa'
+          : 'A autorização precisa ter sido dada diretamente à empresa, não a um parceiro';
+      }
       if (reason === 'MISSING_BENEFIT_GRANT_DATE') return 'Falta a data de concessão do benefício (DDB) no cadastro do contato';
       return null;
     }
@@ -430,6 +465,12 @@ export const resolveOutreachErrorCopy = (code, details, { now } = {}) => {
     if (hours !== null && hours > 0) {
       description = `O contato não respondeu à mensagem anterior; o lembrete só pode sair ${hours} h depois dela.`;
     }
+  }
+  if (normalized === 'MISSING_LEGAL_BASIS' && normalizeCode(details?.reason) === 'LEGITIMATE_INTEREST_DISABLED') {
+    // Lead do Margens com registro de legítimo interesse, mas a empresa não ligou essa base legal.
+    title = 'Legítimo interesse desligado';
+    description =
+      'Este lead veio do Margens e pode ser abordado por legítimo interesse, mas a sua empresa ainda não ligou essa opção. Peça a um administrador para ligá-la em Configurações › Proteção do WhatsApp › Base legal da abordagem, ou registre o consentimento do contato.';
   }
   if (normalized === 'NUMBER_TOO_NEW') {
     // O prazo é configurável (`limits.newNumberHours`): quando a API manda as duas datas, usamos as horas reais.

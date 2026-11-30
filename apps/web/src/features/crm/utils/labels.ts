@@ -7,6 +7,7 @@ import {
   FileText,
   Globe,
   Handshake,
+  Landmark,
   Mail,
   Megaphone,
   MessageCircle,
@@ -52,6 +53,26 @@ const resolveSource = (value: string | null | undefined) => {
 
 export const getSourceLabel = (value: string | null | undefined) => resolveSource(value)?.label ?? null;
 export const getSourceIcon = (value: string | null | undefined): LucideIcon => resolveSource(value)?.icon ?? FileText;
+
+/**
+ * Leads encaminhados pelo Margens (consulta de margem consignável). Não entra em `LEAD_SOURCES` porque não é um
+ * valor do enum LeadSource: a API grava esses leads como "partner" e, quando informa a integração, manda
+ * `origin: 'margens'`. Nos detalhes, quem sabe é a lista de vínculos do contato (`fromMargens`).
+ */
+export const MARGENS_ORIGIN: { id: string; label: string; icon: LucideIcon } = { id: 'margens', label: 'Margens', icon: Landmark };
+
+type LeadOriginInput = { source?: string | null | undefined; origin?: string | null | undefined } | null | undefined;
+
+const isMargens = (value: string | null | undefined) => typeof value === 'string' && value.trim().toLowerCase() === MARGENS_ORIGIN.id;
+
+/** Origem do lead para exibição: Margens quando identificado; senão o rótulo da origem (ou `null`). */
+export const resolveLeadOrigin = (
+  lead: LeadOriginInput,
+  { fromMargens = false }: { fromMargens?: boolean } = {}
+): { id: string; label: string; icon: LucideIcon } | null => {
+  if (fromMargens || isMargens(lead?.origin) || isMargens(lead?.source)) return MARGENS_ORIGIN;
+  return resolveSource(lead?.source);
+};
 
 export const TIMELINE_EVENT_TYPES: Array<{ id: string; label: string; icon: LucideIcon }> = [
   { id: 'message', label: 'Mensagem', icon: MessageCircle },

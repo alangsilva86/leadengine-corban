@@ -128,7 +128,10 @@ const ManualConversationDialog = ({
   ]);
 
   const contactContext = useContactOutreachContext({ enabled: open && outreach.status !== 'disabled', phone });
-  const existingConsent = contactContext.existingConsent;
+  // Base legal já registrada: o consentimento vale antes; sem ele, o legítimo interesse do lead do Margens (só quando a
+  // empresa ligou essa opção — a API confere de novo no envio).
+  const existingConsent = contactContext.existingConsent ?? contactContext.legitimateInterest ?? null;
+  const reusingLegitimateInterest = existingConsent?.legalBasis === 'LEGITIMATE_INTEREST';
   const suppression = useMemo(() => splitSuppressionEntries(contactContext.suppressionEntries), [contactContext.suppressionEntries]);
   // Depois de um pedido de saída, só uma autorização nova (e explícita) libera o contato.
   const reusingConsent = Boolean(existingConsent && useExistingConsent && !suppression.optOut);
@@ -140,7 +143,8 @@ const ManualConversationDialog = ({
     contactId: contactContext.contact?.id ?? null,
     instanceId,
     motivo,
-    origem: reusingConsent ? existingConsent?.source : consentValues?.source,
+    // O registro de legítimo interesse descreve a proveniência para a auditoria, não é texto para o cliente.
+    origem: reusingConsent ? (reusingLegitimateInterest ? null : existingConsent?.source) : consentValues?.source,
     message,
     companyName: outreach.companyName,
     fallbackTemplate: outreach.template,

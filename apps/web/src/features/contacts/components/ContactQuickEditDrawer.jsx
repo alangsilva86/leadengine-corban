@@ -30,7 +30,16 @@ const buildInitialValues = (contact, canViewSensitiveData) => ({
  * Edição rápida do contato (PATCH /api/contacts/:id).
  * Só envia campos alterados e válidos; o CPF só aparece para quem pode ver dados sensíveis.
  */
-const ContactQuickEditDrawer = ({ open, onOpenChange, contact, onSubmit, isSubmitting = false, canViewSensitiveData = false }) => {
+const ContactQuickEditDrawer = ({
+  open,
+  onOpenChange,
+  contact,
+  onSubmit,
+  isSubmitting = false,
+  canViewSensitiveData = false,
+  // Óbito informado por integração: a API não deixa desbloquear, então a opção fica travada.
+  blockLocked = false,
+}) => {
   const [values, setValues] = useState(() => buildInitialValues(contact, canViewSensitiveData));
   const [error, setError] = useState(null);
 
@@ -148,9 +157,16 @@ const ContactQuickEditDrawer = ({ open, onOpenChange, contact, onSubmit, isSubmi
               />
             </div>
             <label className="flex items-center gap-2 text-sm">
-              <Checkbox checked={values.isBlocked} onCheckedChange={(next) => setField('isBlocked', Boolean(next))} />
+              <Checkbox
+                checked={blockLocked || values.isBlocked}
+                disabled={blockLocked}
+                onCheckedChange={(next) => setField('isBlocked', Boolean(next))}
+              />
               Bloquear envio de mensagens a este contato
             </label>
+            {blockLocked ? (
+              <p className="text-xs text-muted-foreground">Óbito informado: o bloqueio deste contato não pode ser desfeito.</p>
+            ) : null}
             {error ? (
               <p role="alert" className="rounded-md bg-danger-soft px-3 py-2 text-sm text-danger-soft-foreground">
                 {error}

@@ -6,7 +6,7 @@ export const useTicketStatusMutation = ({ fallbackTicketId } = {}) => {
 
   return useMutation({
     mutationKey: ['chat', 'ticket-status', fallbackTicketId ?? null],
-    mutationFn: async ({ ticketId, status, reason }) => {
+    mutationFn: async ({ ticketId, status, reason, lossReason }) => {
       const targetTicketId = ticketId ?? fallbackTicketId;
       if (!targetTicketId) {
         throw new Error('ticketId is required to update ticket status');
@@ -15,6 +15,8 @@ export const useTicketStatusMutation = ({ fallbackTicketId } = {}) => {
       const payload = await apiPost(`/api/tickets/${targetTicketId}/status`, {
         status,
         reason,
+        // Código do motivo de perda (lossReasons.js), só no fechamento como perda.
+        ...(status === 'CLOSED' && lossReason ? { lossReason } : {}),
       });
 
       return payload?.data ?? null;

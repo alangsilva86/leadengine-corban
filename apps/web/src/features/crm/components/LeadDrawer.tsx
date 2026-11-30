@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { ReactNode } from 'react';
 import { toast } from 'sonner';
 import { ErrorState } from '@/components/page';
@@ -26,10 +26,20 @@ import LeadStageMenu, { LeadStageChip } from './lead-stage/LeadStageMenu';
 import LeadHeader from './lead-drawer/LeadHeader';
 import LeadTimeline from './lead-drawer/LeadTimeline';
 import LeadActionList from './lead-drawer/LeadActionList';
+import LeadLossReasonPrompt from './LeadLossReasonPrompt.jsx';
 import useCrmPermissions from '../state/permissions';
 import { useCrmViewContext } from '../state/view-context';
 import { formatBRL } from '@/lib/currency';
 import { getLeadStageLabel } from '../utils/lead-stage';
+import ContactMargins from '@/features/margens/components/ContactMargins.jsx';
+import { useContactVinculos } from '@/features/margens/hooks/useContactVinculos.js';
+import { renderSimulationAction } from '@/features/simulations/components/SimulateMarginAction.jsx';
+import {
+  describeProvenance,
+  resolveContactProvenance,
+  resolveContactRestriction,
+  resolveMargensOrigin,
+} from '@/features/margens/lib/margins.js';
 
 type LeadDrawerProps = {
   open: boolean;
@@ -55,7 +65,15 @@ const LeadDrawer = ({ open, leadId, onOpenChange }: LeadDrawerProps) => {
   const contactQuery = useContactDetailsQuery(contactId, { enabled: open });
   const tasksQuery = useContactTasksQuery(contactId, { enabled: open });
   const completeTask = useCompleteContactTaskMutation(contactId);
-  const { moveLead, pendingLeadId } = useMoveLeadStage();
+  // Mesma consulta do cartão de margem: diz se o lead veio do Margens e de onde vieram telefone e e-mail.
+  const vinculosQuery = useContactVinculos(contactId, { enabled: open });
+  const margensOrigin = resolveMargensOrigin(vinculosQuery.data);
+  const contactProvenance = resolveContactProvenance(vinculosQuery.data)
+    .map((entry) => describeProvenance(entry))
+    .filter((line): line is string => Boolean(line));
+  const { moveLead, pendingLeadId, lossReasonPrompt } = useMoveLeadStage();
+  // Simulação de crédito por produto no cartão de margem (aqui não há conversa: o resumo pode ser copiado).
+  const renderMarginAction = useMemo(() => renderSimulationAction({ contactId }), [contactId]);
 
   useEffect(() => {
     if (open) {
@@ -116,7 +134,13 @@ const LeadDrawer = ({ open, leadId, onOpenChange }: LeadDrawerProps) => {
           {leadError ? (
             <ErrorState size="compact" title="Não foi possível carregar o lead" error={leadError} onRetry={() => void refetch()} />
           ) : lead ? (
-            <LeadHeader lead={lead} contact={contactQuery.data ?? null} />
+            <LeadHeader
+              lead={lead}
+              contact={contactQuery.data ?? null}
+              margensOrigin={margensOrigin}
+              contactProvenance={contactProvenance}
+              contactRestricted={Boolean(resolveContactRestriction(vinculosQuery.data))}
+            />
           ) : (
             <div className="grid grid-cols-2 gap-3" aria-busy="true">
               {Array.from({ length: 4 }).map((_, index) => (
@@ -124,6 +148,8 @@ const LeadDrawer = ({ open, leadId, onOpenChange }: LeadDrawerProps) => {
               ))}
             </div>
           )}
+
+          <ContactMargins contactId={contactId} enabled={open} renderMarginAction={renderMarginAction} />
 
           {contactId ? (
             <Section title="Tarefas">
@@ -157,6 +183,8 @@ const LeadDrawer = ({ open, leadId, onOpenChange }: LeadDrawerProps) => {
             )}
           </Section>
         </div>
+
+        <LeadLossReasonPrompt prompt={lossReasonPrompt} />
 
         {contactId ? (
           <ContactTaskDialog

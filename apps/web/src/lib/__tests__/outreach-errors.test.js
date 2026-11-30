@@ -17,7 +17,7 @@ const NOW = new Date(2026, 10, 25, 10, 0, 0);
 
 describe('outreach error copy', () => {
   it('has pt-BR copy for every contract code, none looking like a connection error', () => {
-    expect(OUTREACH_ERROR_CODES).toHaveLength(14);
+    expect(OUTREACH_ERROR_CODES).toHaveLength(16);
     for (const code of OUTREACH_ERROR_CODES) {
       expect(code.startsWith('INSTANCE_') || code.startsWith('BROKER_')).toBe(false);
       const copy = resolveOutreachErrorCopy(code, null, { now: NOW });
@@ -63,6 +63,31 @@ describe('outreach error copy', () => {
     expect(resolveOutreachErrorCopy('NUMBER_TOO_NEW', { until: new Date(2026, 10, 27, 10, 15).toISOString() }, { now: NOW }).detail).toBe(
       'Primeiros contatos liberados: sex 10:15',
     );
+  });
+
+  it('teto diário da EMPRESA (todos os números): explica que trocar de número não libera e mostra usados e renovação', () => {
+    const copy = resolveOutreachErrorCopy(
+      'OUTREACH_TENANT_DAILY_CAP_REACHED',
+      { limit: 80, used: 80, resetAt: new Date(2026, 10, 26, 0, 0).toISOString() },
+      { now: NOW },
+    );
+    expect(copy).toMatchObject({
+      code: 'OUTREACH_TENANT_DAILY_CAP_REACHED',
+      title: 'Limite diário de primeiros contatos da empresa',
+      detail: '80 de 80 usados hoje · renova amanhã 00:00',
+      kind: 'policy',
+      retryable: false,
+    });
+    expect(copy.description).toContain('somando todos os números');
+    expect(copy.description).toContain('trocar de número não libera');
+    // Não se confunde com o teto do número.
+    expect(copy.title).not.toBe(resolveOutreachErrorCopy('OUTREACH_DAILY_CAP_REACHED', null).title);
+    expect(isOutreachErrorCode('outreach_tenant_daily_cap_reached')).toBe(true);
+    expect(resolveOutreachErrorCopy('OUTREACH_TENANT_DAILY_CAP_REACHED', null, { now: NOW }).detail).toBeNull();
+    // Chega à tela pelo mesmo caminho dos outros bloqueios (lib/errors.js).
+    const error = { status: 429, payload: { success: false, error: { code: 'OUTREACH_TENANT_DAILY_CAP_REACHED', message: 'x', details: { limit: 40, used: 40 } } } };
+    expect(getFriendlyErrorMessage(error)).toContain('A empresa já fez todos os primeiros contatos de hoje');
+    expect(getFriendlyErrorMessage(error)).toContain('40 de 40 usados hoje.');
   });
 
   it('uses the tenant follow-up interval (details.followUpHours), falling back to 72 h', () => {
@@ -172,5 +197,25 @@ describe('outreach error copy', () => {
     expect(extractApiErrorInfo(error)).toMatchObject({ code: 'OUTSIDE_CONTACT_HOURS', status: 409 });
     expect(getFriendlyErrorMessage(error)).toMatch(/horário comercial/);
     expect(getFriendlyErrorMessage(new Error('Outra coisa'))).toBe('Outra coisa');
+  });
+
+  it('MISSING_LEGAL_BASIS orienta o atendente quando o legítimo interesse do Margens está desligado', () => {
+    const disabled = resolveOutreachErrorCopy('MISSING_LEGAL_BASIS', {
+      reason: 'LEGITIMATE_INTEREST_DISABLED',
+      legitimateInterestEnabled: false,
+    });
+    expect(disabled.title).toBe('Legítimo interesse desligado');
+    expect(disabled.description).toMatch(/veio do Margens/);
+    expect(disabled.description).toMatch(/administrador/);
+    expect(disabled.description).toMatch(/Base legal da abordagem/);
+    expect(disabled.description).toMatch(/registre o consentimento/);
+    // Sem o motivo, o texto de sempre (registrar o consentimento).
+    expect(resolveOutreachErrorCopy('MISSING_LEGAL_BASIS', { legitimateInterestEnabled: false }).title).toBe('Falta registrar o consentimento');
+    expect(
+      resolveOutreachErrorCopy('MISSING_LEGAL_BASIS', { reason: 'LEGITIMATE_INTEREST_FOR_ANOTHER_PHONE', legitimateInterestPhoneLast4: '0001' }).detail,
+    ).toBe('O lead do Margens foi encaminhado com outro telefone (final 0001), não com o telefone atual do contato');
+    expect(
+      resolveOutreachErrorCopy('INSS_CONTACT_RESTRICTED', { reason: 'CONSENT_NOT_DIRECT', legalBasis: 'LEGITIMATE_INTEREST' }).detail,
+    ).toMatch(/legítimo interesse não basta/);
   });
 });

@@ -10,7 +10,7 @@ import { formatPhone } from '@/lib/phone';
 import { checkSuppression, removeSuppression } from '../../api.js';
 import { formatDateBR } from '../../lib/consent.js';
 import { normalizeBrazilianPhone } from '../../lib/suppressionCsv.js';
-import { reasonLabel, REMOVABLE_REASONS } from './reasons.js';
+import { permanentReasonNote, reasonLabel, REMOVABLE_REASONS } from './reasons.js';
 
 const entryDate = (value) => (value ? formatDateBR(new Date(value)) : null);
 
@@ -100,6 +100,7 @@ const SuppressionCheck = ({ disabled = false }) => {
                 const removable = entry.id && REMOVABLE_REASONS.includes(String(entry.reason ?? '').toUpperCase());
                 const created = entryDate(entry.createdAt);
                 const expires = entryDate(entry.expiresAt);
+                const permanentNote = permanentReasonNote(entry.reason);
                 return (
                   <li key={entry.id ?? `${entry.reason}-${entry.createdAt}`} className="flex flex-wrap items-center gap-2 px-3 py-2 text-sm">
                     <div className="min-w-0 flex-1">
@@ -119,6 +120,8 @@ const SuppressionCheck = ({ disabled = false }) => {
                         <Trash2 aria-hidden="true" />
                         Remover
                       </Button>
+                    ) : permanentNote ? (
+                      <span className="text-xs text-muted-foreground">{permanentNote}</span>
                     ) : null}
                   </li>
                 );

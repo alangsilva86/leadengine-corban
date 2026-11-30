@@ -92,6 +92,9 @@ const ConversationHeader = ({
   onBack,
   onStageChange,
   pendingStage = null,
+  // Não contatar / óbito (vínculos do Margens): tira ligação, SMS e o atalho de enviar modelo.
+  contactRestriction = null,
+  contactBlocked = false,
   className,
 }) => {
   const [activeDialog, setActiveDialog] = useState(null);
@@ -174,7 +177,8 @@ const ConversationHeader = ({
       const reasonLabel = LOSS_REASON_HELPERS[reason] ?? reason;
       const finalReason = notes ? `${reasonLabel} — ${notes}` : reasonLabel;
       try {
-        await onRegisterResult({ outcome: 'lost', reason: finalReason });
+        // `reason` é o texto que fecha a conversa; `lossReason` é o código que acompanha a etapa "Perdido".
+        await onRegisterResult({ outcome: 'lost', reason: finalReason, lossReason: reason });
         closeDialog();
       } catch {
         // feedback tratado a montante
@@ -184,17 +188,14 @@ const ConversationHeader = ({
   );
 
   const handleSuccessSubmit = useCallback(
-    async ({ installment, netAmount, term, product, bank, notes }) => {
+    async ({ deal, notes }) => {
       if (!onRegisterResult) {
         toast.error('Não foi possível concluir. Tente novamente.');
         return;
       }
       try {
-        await onRegisterResult({
-          outcome: 'won',
-          metadata: { installment, netAmount, term, product, bank },
-          reason: notes,
-        });
+        // `deal`: parcela e valor liberado em centavos inteiros, prazo em meses, produto e banco.
+        await onRegisterResult({ outcome: 'won', deal, reason: notes });
         closeDialog();
       } catch {
         // feedback tratado a montante
@@ -222,8 +223,8 @@ const ConversationHeader = ({
         canGenerateProposal: Boolean(ticket && onGenerateProposal),
         canAssign: Boolean(ticket),
         canRegisterResult: Boolean(ticket),
-        canCall: Boolean(rawPhone),
-        canSendSms: Boolean(rawPhone),
+        canCall: Boolean(rawPhone) && !contactRestriction,
+        canSendSms: Boolean(rawPhone) && !contactRestriction,
         canQuickFollowUp: Boolean(ticket),
         canAttachFile: true,
         canEditContact: Boolean(ticket?.contact?.id),
@@ -238,6 +239,7 @@ const ConversationHeader = ({
     }),
     [
       aiAssistant,
+      contactRestriction,
       handleCall,
       handleSendSms,
       identity,
@@ -265,7 +267,7 @@ const ConversationHeader = ({
     stage,
     canAssign: typeof onAssign === 'function',
     canTakeOver: typeof onTakeOver === 'function',
-    canOpenTemplates: typeof onOpenTemplates === 'function',
+    canOpenTemplates: typeof onOpenTemplates === 'function' && !contactBlocked,
   });
 
   const handlePrimaryAction = useCallback(

@@ -6,12 +6,34 @@ import { Input } from '@/components/ui/input.jsx';
 import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group.jsx';
 import { Textarea } from '@/components/ui/textarea.jsx';
 
-import { CONSENT_SOURCE_TYPES, formatDateBR, toDateInputValue } from '../lib/consent.js';
+import { CONSENT_SOURCE_TYPES, formatDateBR, legalBasisLabel, toDateInputValue } from '../lib/consent.js';
 
 const sourceTypeLabel = (value) => CONSENT_SOURCE_TYPES.find((item) => item.value === value)?.label ?? value ?? '—';
 
+/** Lead do Margens abordado por legítimo interesse (a empresa ligou essa base legal). */
+const LegitimateInterestSummary = ({ record, onRegisterNew = undefined, disabled = false }) => {
+  const readAt = record?.collectedAt ? formatDateBR(new Date(record.collectedAt)) : null;
+  return (
+    <div className="space-y-2 rounded-md border border-border bg-surface-sunken p-3 text-sm" role="status">
+      <p className="font-medium text-foreground">{legalBasisLabel('LEGITIMATE_INTEREST')}</p>
+      <p className="text-xs text-muted-foreground">
+        Lead encaminhado pelo Margens{readAt ? ` (margem lida em ${readAt})` : ''}. A empresa liberou o primeiro contato por
+        legítimo interesse, com base no parecer jurídico: não é preciso registrar aceite. As demais regras continuam valendo.
+      </p>
+      {onRegisterNew ? (
+        <Button type="button" variant="link" size="sm" onClick={onRegisterNew} disabled={disabled}>
+          Registrar a autorização do contato
+        </Button>
+      ) : null}
+    </div>
+  );
+};
+
 /** Resumo do consentimento já registrado para o contato. */
 const ExistingConsentSummary = ({ record, onRegisterNew = undefined, disabled = false }) => {
+  if (record?.legalBasis === 'LEGITIMATE_INTEREST') {
+    return <LegitimateInterestSummary record={record} onRegisterNew={onRegisterNew} disabled={disabled} />;
+  }
   const collected = record?.collectedAt ? formatDateBR(new Date(record.collectedAt)) : null;
   return (
     <div className="space-y-2 rounded-md border border-border bg-surface-sunken p-3 text-sm" role="status">
@@ -40,7 +62,9 @@ const ConsentFields = ({ disabled = false, existingConsent = null, useExisting =
   if (existingConsent && useExisting) {
     return (
       <fieldset className="space-y-3">
-        <legend className="text-sm font-semibold text-foreground">Consentimento (LGPD)</legend>
+        <legend className="text-sm font-semibold text-foreground">
+          {existingConsent.legalBasis === 'LEGITIMATE_INTEREST' ? 'Base legal (LGPD)' : 'Consentimento (LGPD)'}
+        </legend>
         <ExistingConsentSummary
           record={existingConsent}
           disabled={disabled}
@@ -164,7 +188,7 @@ const ConsentFields = ({ disabled = false, existingConsent = null, useExisting =
 
       {existingConsent && onUseExistingChange ? (
         <Button type="button" variant="link" size="sm" onClick={() => onUseExistingChange(true)} disabled={disabled}>
-          Usar a autorização já registrada
+          {existingConsent.legalBasis === 'LEGITIMATE_INTEREST' ? 'Usar o legítimo interesse (lead do Margens)' : 'Usar a autorização já registrada'}
         </Button>
       ) : null}
     </fieldset>

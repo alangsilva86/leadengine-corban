@@ -20,6 +20,7 @@ import {
 } from '@/components/ui/select.jsx';
 import { cn } from '@/lib/utils.js';
 import { LEAD_STAGE_DEFINITIONS } from '@/features/crm/utils/lead-stage';
+import { DEAL_PRODUCT_OPTIONS, parseDealForm } from '../../utils/deal.js';
 
 const DEFAULT_SUCCESS_STATE = {
   installment: '',
@@ -41,37 +42,6 @@ const OUTCOME_MODES = [
   { id: 'loss', label: LEAD_STAGE_DEFINITIONS.perdido.label },
 ];
 
-const normalizeDecimalInput = (value) => {
-  const trimmed = String(value ?? '').trim();
-  if (!trimmed) {
-    return undefined;
-  }
-
-  const normalized = trimmed.replace(/\./g, '').replace(',', '.');
-  const parsed = Number(normalized);
-
-  if (Number.isFinite(parsed)) {
-    return parsed;
-  }
-
-  return trimmed;
-};
-
-const normalizeIntegerInput = (value) => {
-  const trimmed = String(value ?? '').trim();
-  if (!trimmed) {
-    return undefined;
-  }
-
-  const parsed = Number.parseInt(trimmed, 10);
-
-  if (Number.isFinite(parsed)) {
-    return parsed;
-  }
-
-  return trimmed;
-};
-
 const normalizeTextInput = (value) => {
   const trimmed = String(value ?? '').trim();
   return trimmed ? trimmed : undefined;
@@ -89,6 +59,7 @@ const OutcomeDialog = ({
   const [successState, setSuccessState] = useState(DEFAULT_SUCCESS_STATE);
   const [lossState, setLossState] = useState(DEFAULT_LOSS_STATE);
   const [lossSubmitted, setLossSubmitted] = useState(false);
+  const [successErrors, setSuccessErrors] = useState({});
   const successInitialFocusRef = useRef(null);
   const lossInitialFocusRef = useRef(null);
 
@@ -104,6 +75,7 @@ const OutcomeDialog = ({
       setSuccessState(DEFAULT_SUCCESS_STATE);
       setLossState(DEFAULT_LOSS_STATE);
       setLossSubmitted(false);
+      setSuccessErrors({});
       return;
     }
 
@@ -124,6 +96,7 @@ const OutcomeDialog = ({
   const handleSuccessFieldChange = (field) => (event) => {
     const value = event?.target?.value ?? '';
     setSuccessState((prev) => ({ ...prev, [field]: value }));
+    setSuccessErrors((prev) => (prev[field] ? { ...prev, [field]: undefined } : prev));
   };
 
   const handleLossFieldChange = (field) => (value) => {
@@ -137,14 +110,14 @@ const OutcomeDialog = ({
 
   const handleConfirmSuccess = (event) => {
     event?.preventDefault();
-    onConfirmSuccess?.({
-      installment: normalizeDecimalInput(successState.installment),
-      netAmount: normalizeDecimalInput(successState.netAmount),
-      term: normalizeIntegerInput(successState.term),
-      product: normalizeTextInput(successState.product),
-      bank: normalizeTextInput(successState.bank),
-      notes: normalizeTextInput(successState.notes),
-    });
+    // Dinheiro sai em centavos inteiros; valor digitado que não dá para ler não é enviado nem descartado em silêncio.
+    const { deal, errors } = parseDealForm(successState);
+    if (Object.keys(errors).length > 0) {
+      setSuccessErrors(errors);
+      return;
+    }
+    setSuccessErrors({});
+    onConfirmSuccess?.({ deal, notes: normalizeTextInput(successState.notes) });
   };
 
   const handleConfirmLoss = (event) => {
@@ -169,9 +142,16 @@ const OutcomeDialog = ({
             ref={successInitialFocusRef}
             value={successState.installment}
             onChange={handleSuccessFieldChange('installment')}
-            placeholder="Valor da parcela"
+            placeholder="Ex.: 350,00"
             inputMode="decimal"
+            aria-invalid={Boolean(successErrors.installment)}
+            aria-describedby={successErrors.installment ? 'outcome-success-installment-error' : undefined}
           />
+          {successErrors.installment ? (
+            <p id="outcome-success-installment-error" className="text-xs text-danger-soft-foreground" role="alert">
+              {successErrors.installment}
+            </p>
+          ) : null}
         </div>
         <div className="space-y-1.5">
           <Label htmlFor="outcome-success-net-amount">Valor liberado</Label>
@@ -179,9 +159,16 @@ const OutcomeDialog = ({
             id="outcome-success-net-amount"
             value={successState.netAmount}
             onChange={handleSuccessFieldChange('netAmount')}
-            placeholder="Valor líquido"
+            placeholder="Ex.: 12.500,00"
             inputMode="decimal"
+            aria-invalid={Boolean(successErrors.netAmount)}
+            aria-describedby={successErrors.netAmount ? 'outcome-success-net-amount-error' : undefined}
           />
+          {successErrors.netAmount ? (
+            <p id="outcome-success-net-amount-error" className="text-xs text-danger-soft-foreground" role="alert">
+              {successErrors.netAmount}
+            </p>
+          ) : null}
         </div>
         <div className="space-y-1.5">
           <Label htmlFor="outcome-success-term">Prazo (meses)</Label>
@@ -189,18 +176,34 @@ const OutcomeDialog = ({
             id="outcome-success-term"
             value={successState.term}
             onChange={handleSuccessFieldChange('term')}
-            placeholder="Prazo em meses"
+            placeholder="Ex.: 84"
             inputMode="numeric"
+            aria-invalid={Boolean(successErrors.term)}
+            aria-describedby={successErrors.term ? 'outcome-success-term-error' : undefined}
           />
+          {successErrors.term ? (
+            <p id="outcome-success-term-error" className="text-xs text-danger-soft-foreground" role="alert">
+              {successErrors.term}
+            </p>
+          ) : null}
         </div>
         <div className="space-y-1.5">
           <Label htmlFor="outcome-success-product">Produto</Label>
-          <Input
-            id="outcome-success-product"
+          <Select
             value={successState.product}
-            onChange={handleSuccessFieldChange('product')}
-            placeholder="Produto contratado"
-          />
+            onValueChange={(value) => setSuccessState((prev) => ({ ...prev, product: value }))}
+          >
+            <SelectTrigger id="outcome-success-product" className="w-full">
+              <SelectValue placeholder="Produto contratado" />
+            </SelectTrigger>
+            <SelectContent>
+              {DEAL_PRODUCT_OPTIONS.map((option) => (
+                <SelectItem key={option.value} value={option.value}>
+                  {option.label}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
         </div>
         <div className="space-y-1.5 sm:col-span-2">
           <Label htmlFor="outcome-success-bank">Banco</Label>

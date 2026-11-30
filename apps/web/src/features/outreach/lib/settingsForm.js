@@ -49,6 +49,16 @@ export const LIMIT_FIELDS = Object.freeze([
     unit: 'contatos',
   },
   {
+    key: 'tenantDailyCap',
+    label: 'Primeiros contatos da empresa, por dia',
+    help: 'Padrão: 80 por dia, somando todos os números. Ter vários números não aumenta este teto; você pode baixá-lo.',
+    defaultValue: 80,
+    min: 1,
+    max: 80,
+    stricter: 'lower',
+    unit: 'contatos',
+  },
+  {
     key: 'pacingSeconds',
     label: 'Intervalo mínimo entre primeiros contatos',
     help: 'Padrão: 90 segundos no mesmo número.',
@@ -92,6 +102,27 @@ export const LIMIT_FIELDS = Object.freeze([
 
 const str = (value, fallback = '') => (typeof value === 'string' ? value : fallback);
 
+/** Tamanho máximo da referência do parecer jurídico (o mesmo da API). */
+export const LEGAL_OPINION_REFERENCE_MAX = 300;
+
+const strOrNull = (value) => (typeof value === 'string' && value.trim() ? value : null);
+
+/**
+ * Base legal da abordagem (legítimo interesse dos leads do Margens). `enabled` e `reference` são editáveis; quem e
+ * quando ligou/desligou vêm da API e só são exibidos (nunca enviados).
+ */
+const legitimateInterestToForm = (source) => {
+  const value = source && typeof source === 'object' ? source : {};
+  return {
+    enabled: value.enabled === true,
+    reference: str(value.reference),
+    enabledAt: strOrNull(value.enabledAt),
+    enabledByName: strOrNull(value.enabledByName),
+    disabledAt: strOrNull(value.disabledAt),
+    disabledByName: strOrNull(value.disabledByName),
+  };
+};
+
 const pair = (value, fallback) =>
   Array.isArray(value) && value.length === 2 && value.every((item) => typeof item === 'string') ? [...value] : [...fallback];
 
@@ -130,6 +161,7 @@ export const settingsToForm = (settings) => {
     extraLimits: Object.fromEntries(
       Object.entries(limits).filter(([key]) => !LIMIT_FIELDS.some((field) => field.key === key)),
     ),
+    legitimateInterest: legitimateInterestToForm(source.legalBasis?.legitimateInterest),
   };
 };
 
@@ -211,6 +243,14 @@ export const validateSettingsForm = (form) => {
           : `Use no mínimo ${field.min} (o padrão) e no máximo ${field.max}.`;
     }
   }
+
+  const legitimateInterest = form.legitimateInterest ?? {};
+  const reference = String(legitimateInterest.reference ?? '').trim();
+  if (legitimateInterest.enabled && !reference) {
+    errors['legalBasis.legitimateInterest.reference'] = 'Informe a referência do parecer jurídico para ligar.';
+  } else if (reference.length > LEGAL_OPINION_REFERENCE_MAX) {
+    errors['legalBasis.legitimateInterest.reference'] = `Use no máximo ${LEGAL_OPINION_REFERENCE_MAX} caracteres.`;
+  }
   return errors;
 };
 
@@ -240,5 +280,12 @@ export const formToSettings = (form) => {
     optOutConfirmation: form.optOutConfirmation.trim(),
     firstMessageTemplate: form.firstMessageTemplate.trim(),
     limits,
+    // Só o que o administrador edita; quem/quando ligou é gravado pela API.
+    legalBasis: {
+      legitimateInterest: {
+        enabled: Boolean(form.legitimateInterest?.enabled),
+        reference: String(form.legitimateInterest?.reference ?? '').trim() || null,
+      },
+    },
   };
 };
