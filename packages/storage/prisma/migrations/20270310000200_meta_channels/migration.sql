@@ -13,6 +13,15 @@
 
 BEGIN;
 
+-- CreateEnum
+CREATE TYPE "MetaAssetKind" AS ENUM ('FACEBOOK_PAGE', 'INSTAGRAM_ACCOUNT');
+
+-- CreateEnum
+CREATE TYPE "MetaConnectionStatus" AS ENUM ('ACTIVE', 'NEEDS_ATTENTION', 'DISCONNECTED');
+
+-- CreateEnum
+CREATE TYPE "MetaLeadIntakeStatus" AS ENUM ('PENDING', 'PROCESSED', 'FAILED');
+
 -- CreateTable
 CREATE TABLE "meta_assets" (
     "id" TEXT NOT NULL,
