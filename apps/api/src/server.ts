@@ -5,6 +5,7 @@ import { createHttpServer } from './app/http-server';
 import { buildDebugMessagesRouter, registerRouters } from './app/routers';
 import { registerSocketServer } from './app/sockets';
 import { startInboundWebhookWorker } from './features/whatsapp-inbound/services/inbound-queue';
+import { startContactExpiryWorker } from './services/integrations/margens/contact-expiry';
 import { isDatabaseEnabled } from './lib/prisma';
 import { isWhatsappDebugFeatureEnabled } from './config/feature-flags';
 import { getPollEncryptionConfig } from './config/poll-encryption';
@@ -84,6 +85,8 @@ server.listen(PORT, HOST, () => {
   logger.info(`🧭 Prometheus metrics available at http://localhost:${PORT}/metrics`);
   logger.info(`📡 WebSocket server ready for real-time connections`);
   if (isDatabaseEnabled) server.once('close', startInboundWebhookWorker());
+  // Vencimento do contato vindo do Margens (telefone/e-mail sem conversa saem depois do prazo informado).
+  if (isDatabaseEnabled) server.once('close', startContactExpiryWorker());
   markApplicationReady('http listener bound', {
     port: PORT,
     nodeEnv: NODE_ENV,

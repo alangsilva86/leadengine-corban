@@ -16,11 +16,13 @@ import { resolveWhatsAppInstanceId } from '../shared/whatsapp';
 import { handleDatabaseError, isForeignKeyViolation } from '../shared/prisma-helpers';
 import { OPEN_STATUSES } from '../constants';
 import { prisma } from '../../../lib/prisma';
-import { setLeadStage } from '../../leads/lead-stage-service';
+import { recordLossReasonForContact, setLeadStage } from '../../leads/lead-stage-service';
 
 export type UpdateTicketOptions = {
   /** Usuário que fez a alteração (registrado na atividade do lead quando a etapa muda). */
   actorId?: string | null;
+  /** Código do motivo de perda (LossReasonCode), quando a etapa vai para `perdido` ou a conversa fecha como perda. */
+  lossReason?: string | null;
 };
 
 /**
@@ -32,7 +34,8 @@ const syncLeadStageFromTicket = async (
   tenantId: string,
   ticketId: string,
   stage: NonNullable<UpdateTicketDTO['stage']>,
-  actorId: string | null
+  actorId: string | null,
+  loss: { lossReason?: string | null; reason?: string | null } = {}
 ): Promise<void> => {
   const current = await storageFindTicketById(tenantId, ticketId);
   if (!current) {
@@ -47,7 +50,14 @@ const syncLeadStageFromTicket = async (
     return;
   }
 
-  await setLeadStage({ tenantId, leadId: lead.id, stage, actorId, source: 'inbox' });
+  await setLeadStage({
+    tenantId,
+    leadId: lead.id,
+    stage,
+    actorId,
+    source: 'inbox',
+    ...(stage === 'perdido' ? { lossReason: loss.lossReason ?? null, reason: loss.reason ?? null } : {}),
+  });
 };
 
 export const createTicket = async (input: CreateTicketDTO): Promise<Ticket> => {
@@ -100,7 +110,10 @@ export const updateTicket = async (
   let updated: Ticket | null = null;
 
   if (input.stage) {
-    await syncLeadStageFromTicket(tenantId, ticketId, input.stage, options.actorId ?? null);
+    await syncLeadStageFromTicket(tenantId, ticketId, input.stage, options.actorId ?? null, {
+      lossReason: options.lossReason ?? null,
+      reason: input.closeReason ?? null,
+    });
   }
 
   try {
@@ -119,6 +132,16 @@ export const updateTicket = async (
   }
   if (!updated) {
     throw new NotFoundError('Ticket', ticketId);
+  }
+
+  // Fechamento pelo Inbox: o motivo de perda vem junto com o status (depois de a etapa já ter ido para `perdido`).
+  if (input.status === 'CLOSED' && (options.lossReason || input.closeReason)) {
+    await recordLossReasonForContact({
+      tenantId,
+      contactId: updated.contactId,
+      lossReason: options.lossReason ?? null,
+      reason: input.closeReason ?? null,
+    });
   }
 
   const ticketEnvelope = buildTicketRealtimeEnvelope({
@@ -167,7 +190,8 @@ export const closeTicket = async (
   tenantId: string,
   ticketId: string,
   reason: string | undefined,
-  userId: string | undefined
+  userId: string | undefined,
+  options: Pick<UpdateTicketOptions, 'lossReason'> = {}
 ): Promise<Ticket> => {
   let updated: Ticket | null = null;
 
@@ -183,6 +207,15 @@ export const closeTicket = async (
   }
   if (!updated) {
     throw new NotFoundError('Ticket', ticketId);
+  }
+
+  if (options.lossReason || reason) {
+    await recordLossReasonForContact({
+      tenantId,
+      contactId: updated.contactId,
+      lossReason: options.lossReason ?? null,
+      reason: reason ?? null,
+    });
   }
 
   const actorId = userId ?? updated.userId ?? null;

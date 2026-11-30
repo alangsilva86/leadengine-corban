@@ -114,6 +114,9 @@ vi.mock('../../lib/prisma', () => ({
     tenant: { findUnique: (...args: unknown[]) => tenantFindUniqueMock(...args) },
     suppressionEntry: { findMany: async () => [] },
     outreachEvent: { create: async () => ({}), findMany: async () => [], count: async () => 0, findFirst: async () => null },
+    // Vencimento do contato vindo do Margens (integrations/margens/contact-expiry.ts), consultado antes de todo envio
+    // iniciado pela empresa: nenhum contato destes testes tem vínculo do Margens, então não há nada vencido.
+    contactVinculo: { findMany: async () => [] },
   },
   isDatabaseEnabled: true,
   DatabaseDisabledError: MockDatabaseDisabledError,

@@ -1,3 +1,4 @@
+import { ValidationError } from '@ticketz/core';
 import { z } from 'zod';
 
 import { prisma } from '../../lib/prisma';
@@ -29,6 +30,8 @@ export type OutreachIdentity = {
 const LIMIT_DEFINITIONS = {
   /** Teto absoluto de primeiros contatos/dia por número. */
   dailyCap: { default: 80, stricter: 'lower', bound: 1 },
+  /** Teto de primeiros contatos/dia do TENANT, somando todos os números (vários números não multiplicam o volume). */
+  tenantDailyCap: { default: 80, stricter: 'lower', bound: 1 },
   /** Rampa: início (primeira semana). */
   rampStart: { default: 20, stricter: 'lower', bound: 1 },
   /** Rampa: acréscimo por semana completa desde a primeira conexão. */
@@ -72,6 +75,7 @@ export const OUTREACH_LIMIT_KEYS = Object.keys(LIMIT_DEFINITIONS) as OutreachLim
 
 const INTEGER_LIMITS = new Set<OutreachLimitKey>([
   'dailyCap',
+  'tenantDailyCap',
   'rampStart',
   'rampStepPerWeek',
   'pacingSeconds',
@@ -116,6 +120,32 @@ export const DEFAULT_FIRST_MESSAGE_TEMPLATE =
   'Estou falando com você porque {{motivo}}. Recebemos seu contato por {{origem}}. ' +
   'Se não quiser receber nossas mensagens, responda SAIR.';
 
+/** Tamanho máximo do texto de referência do parecer jurídico. */
+export const LEGAL_OPINION_REFERENCE_MAX = 300;
+
+/**
+ * Abordagem por legítimo interesse (LGPD art. 7º, IX) dos leads que chegam do Margens, validada por parecer jurídico
+ * da empresa. Desligada por padrão; só o ADMIN liga, informando a referência do parecer. Ligada, o primeiro contato
+ * passa também com o registro de legítimo interesse que a integração grava para o telefone principal do contato
+ * (checagem 3 da política); todas as outras checagens continuam iguais.
+ *
+ * `enabledAt`/`enabledById` = última vez que foi ligada e por quem; `disabledAt`/`disabledById` = última vez que foi
+ * desligada. Só ids de usuário e datas (nenhum dado pessoal); o histórico completo fica em `outreach_events`
+ * (SETTINGS_CHANGED).
+ */
+export type LegitimateInterestSettings = {
+  enabled: boolean;
+  reference: string | null;
+  enabledAt: string | null;
+  enabledById: string | null;
+  disabledAt: string | null;
+  disabledById: string | null;
+};
+
+export type OutreachLegalBasisSettings = {
+  legitimateInterest: LegitimateInterestSettings;
+};
+
 export type OutreachSettings = {
   enabled: boolean;
   identity: OutreachIdentity;
@@ -125,7 +155,17 @@ export type OutreachSettings = {
   optOutConfirmation: string;
   firstMessageTemplate: string;
   limits: OutreachLimits;
+  legalBasis: OutreachLegalBasisSettings;
 };
+
+export const DEFAULT_LEGITIMATE_INTEREST: LegitimateInterestSettings = Object.freeze({
+  enabled: false,
+  reference: null,
+  enabledAt: null,
+  enabledById: null,
+  disabledAt: null,
+  disabledById: null,
+}) as LegitimateInterestSettings;
 
 export const DEFAULT_OUTREACH_SETTINGS: OutreachSettings = Object.freeze({
   enabled: false,
@@ -136,6 +176,7 @@ export const DEFAULT_OUTREACH_SETTINGS: OutreachSettings = Object.freeze({
   optOutConfirmation: DEFAULT_OPT_OUT_CONFIRMATION,
   firstMessageTemplate: DEFAULT_FIRST_MESSAGE_TEMPLATE,
   limits: DEFAULT_OUTREACH_LIMITS,
+  legalBasis: { legitimateInterest: DEFAULT_LEGITIMATE_INTEREST },
 }) as OutreachSettings;
 
 const asRecord = (value: unknown): Record<string, unknown> =>
@@ -173,6 +214,28 @@ const clampWindow = (raw: unknown, fallback: TimeWindow | null, allowClosed: boo
   return [raw[0] < fallback[0] ? fallback[0] : raw[0], raw[1] > fallback[1] ? fallback[1] : raw[1]] as const;
 };
 
+const readIsoDate = (value: unknown): string | null => {
+  if (typeof value !== 'string') return null;
+  const time = Date.parse(value);
+  return Number.isFinite(time) ? new Date(time).toISOString() : null;
+};
+
+const readId = (value: unknown): string | null => readTrimmed(value, 200);
+
+/** Ligada só com referência do parecer: um `enabled:true` sem referência (gravado por fora) não vale. */
+const parseLegitimateInterest = (raw: unknown): LegitimateInterestSettings => {
+  const source = asRecord(raw);
+  const reference = readTrimmed(source.reference, LEGAL_OPINION_REFERENCE_MAX);
+  return {
+    enabled: source.enabled === true && reference !== null,
+    reference,
+    enabledAt: readIsoDate(source.enabledAt),
+    enabledById: readId(source.enabledById),
+    disabledAt: readIsoDate(source.disabledAt),
+    disabledById: readId(source.disabledById),
+  };
+};
+
 /** Lê `settings.outreach` (e `settings.timezone` como fallback de fuso) já normalizado. */
 export const parseOutreachSettings = (tenantSettings: unknown): OutreachSettings => {
   const settings = asRecord(tenantSettings);
@@ -199,6 +262,7 @@ export const parseOutreachSettings = (tenantSettings: unknown): OutreachSettings
     optOutConfirmation: readTrimmed(outreach.optOutConfirmation, 1_000) ?? DEFAULT_OPT_OUT_CONFIRMATION,
     firstMessageTemplate: readTrimmed(outreach.firstMessageTemplate, 2_000) ?? DEFAULT_FIRST_MESSAGE_TEMPLATE,
     limits: normalizeLimits(outreach.limits),
+    legalBasis: { legitimateInterest: parseLegitimateInterest(asRecord(outreach.legalBasis).legitimateInterest) },
   };
 };
 
@@ -246,18 +310,93 @@ export const OutreachSettingsUpdateSchema = z
     optOutConfirmation: z.string().trim().min(1).max(1_000).optional(),
     firstMessageTemplate: z.string().trim().min(1).max(2_000).optional(),
     limits: LimitsSchema.optional(),
+    /**
+     * Base legal da abordagem. `reference` = texto de referência do parecer jurídico (obrigatório para ligar). Quem e
+     * quando ligou/desligou é gravado pelo servidor, nunca vem do corpo.
+     */
+    legalBasis: z
+      .object({
+        legitimateInterest: z
+          .object({
+            enabled: z.boolean().optional(),
+            reference: z.string().trim().max(LEGAL_OPINION_REFERENCE_MAX).nullable().optional(),
+          })
+          .strict()
+          .optional(),
+      })
+      .strict()
+      .optional(),
   })
   .strict();
 
 export type OutreachSettingsUpdate = z.infer<typeof OutreachSettingsUpdateSchema>;
 
-/** Mescla a atualização no `settings.outreach` salvo e devolve o objeto a persistir + o efetivo normalizado. */
+/** Mudança na base legal, para a auditoria (`outreach_events` SETTINGS_CHANGED). Sem dado pessoal. */
+export type LegalBasisChange = {
+  code: 'LEGITIMATE_INTEREST_ENABLED' | 'LEGITIMATE_INTEREST_DISABLED' | 'LEGITIMATE_INTEREST_REFERENCE_CHANGED';
+  reference: string | null;
+  previousReference: string | null;
+  changedById: string | null;
+  changedAt: string;
+};
+
+export type SettingsActor = { userId: string | null; now?: Date };
+
+/** Aplica a parte `legalBasis.legitimateInterest` da atualização e diz o que mudou. */
+const mergeLegitimateInterest = (
+  currentRaw: unknown,
+  patch: NonNullable<NonNullable<OutreachSettingsUpdate['legalBasis']>['legitimateInterest']>,
+  actor: SettingsActor
+): { stored: LegitimateInterestSettings; change: LegalBasisChange | null } => {
+  const previous = parseLegitimateInterest(currentRaw);
+  const reference = patch.reference !== undefined ? (patch.reference?.trim() || null) : previous.reference;
+  const enabled = patch.enabled ?? previous.enabled;
+  if (enabled && !reference) {
+    throw new ValidationError('Informe a referência do parecer jurídico para ligar a abordagem por legítimo interesse.', {
+      reason: 'LEGAL_OPINION_REFERENCE_REQUIRED',
+      errors: [{ field: 'legalBasis.legitimateInterest.reference', message: 'Informe a referência do parecer jurídico.' }],
+    });
+  }
+  const changedAt = (actor.now ?? new Date()).toISOString();
+  const changedById = actor.userId ?? null;
+  const stored: LegitimateInterestSettings = { ...previous, enabled, reference };
+  let code: LegalBasisChange['code'] | null = null;
+  if (enabled && !previous.enabled) {
+    stored.enabledAt = changedAt;
+    stored.enabledById = changedById;
+    code = 'LEGITIMATE_INTEREST_ENABLED';
+  } else if (!enabled && previous.enabled) {
+    stored.disabledAt = changedAt;
+    stored.disabledById = changedById;
+    code = 'LEGITIMATE_INTEREST_DISABLED';
+  } else if (reference !== previous.reference) {
+    code = 'LEGITIMATE_INTEREST_REFERENCE_CHANGED';
+  }
+  return {
+    stored,
+    change: code ? { code, reference, previousReference: previous.reference, changedById, changedAt } : null,
+  };
+};
+
+/**
+ * Mescla a atualização no `settings.outreach` salvo e devolve o objeto a persistir + o efetivo normalizado.
+ * `actor` = quem está salvando (grava quem/quando ligou ou desligou o legítimo interesse).
+ */
 export const mergeOutreachSettings = (
   storedTenantSettings: unknown,
-  update: OutreachSettingsUpdate
-): { stored: Record<string, unknown>; effective: OutreachSettings } => {
+  update: OutreachSettingsUpdate,
+  actor: SettingsActor = { userId: null }
+): { stored: Record<string, unknown>; effective: OutreachSettings; legalBasisChanges: LegalBasisChange[] } => {
   const current = asRecord(asRecord(storedTenantSettings).outreach);
   const next: Record<string, unknown> = { ...current };
+  const legalBasisChanges: LegalBasisChange[] = [];
+  const legitimateInterestPatch = update.legalBasis?.legitimateInterest;
+  if (legitimateInterestPatch !== undefined) {
+    const currentLegalBasis = asRecord(current.legalBasis);
+    const merged = mergeLegitimateInterest(currentLegalBasis.legitimateInterest, legitimateInterestPatch, actor);
+    next.legalBasis = { ...currentLegalBasis, legitimateInterest: merged.stored };
+    if (merged.change) legalBasisChanges.push(merged.change);
+  }
   if (update.enabled !== undefined) next.enabled = update.enabled;
   if (update.identity !== undefined) next.identity = { ...asRecord(current.identity), ...update.identity };
   if (update.timezone !== undefined) next.timezone = update.timezone;
@@ -287,7 +426,7 @@ export const mergeOutreachSettings = (
       ])
     ),
   };
-  return { stored, effective };
+  return { stored, effective, legalBasisChanges };
 };
 
 /** Grava `settings.outreach` com jsonb_set (não sobrescreve outras chaves de `settings` gravadas em paralelo). */

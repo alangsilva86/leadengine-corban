@@ -4,7 +4,12 @@ import type { SuppressionEntry } from '@prisma/client';
 import { logger } from '../../config/logger';
 import { prisma } from '../../lib/prisma';
 import type { BudgetFactor } from './budget';
-import { isValidFirstContactConsent } from './consent';
+import {
+  ACTIVE_CONSENT_SCAN,
+  integrationLegitimateInterestWhere,
+  pickFirstContactConsent,
+  pickFirstContactLegitimateInterest,
+} from './consent';
 import { checkFirstMessageContent, type OutboundContentSummary } from './content';
 import { OutreachPolicyError, type OutreachErrorCode } from './errors';
 import { recordOutreachEvent, recordOutreachEventWithRetry } from './events';
@@ -28,6 +33,8 @@ import {
 import { fingerprintPhone } from './phone-hash';
 import { addSuppression, findActiveSuppressionsByHash } from './suppression';
 import { loadOutreachSettings, type OutreachSettings } from './settings';
+import { expireContactChannelsIfDue } from '../integrations/margens/contact-expiry';
+import { emitNumberNotOnWhatsApp, emitOutreachSent } from '../integrations/margens/feedback-emitters';
 
 /**
  * Motor de política de envio (docs/outreach-guardrails.md). Chamado no ponto único de despacho
@@ -42,6 +49,12 @@ import { loadOutreachSettings, type OutreachSettings } from './settings';
 const HOUR_MS = 3_600_000;
 const DAY_MS = 86_400_000;
 const SERVICE_WINDOW_MS = 24 * HOUR_MS;
+/**
+ * Por quanto tempo a reserva de um número (lastFirstContactAt) conta no teto do tenant sem o FIRST_CONTACT_SENT
+ * correspondente: é o intervalo entre reservar a vez e o transporte responder. Passado isso sem evento, o envio
+ * falhou de vez (falha definitiva não conta no orçamento).
+ */
+const TENANT_RESERVATION_PENDING_MS = 5 * 60_000;
 const REENGAGEMENT_WINDOW_MS = 90 * DAY_MS;
 
 export type SendKind = 'REPLY' | 'FIRST_CONTACT' | 'REENGAGEMENT';
@@ -75,6 +88,16 @@ export type SendPolicyInput = {
   now?: Date;
 };
 
+/**
+ * Base legal que liberou um primeiro contato (checagem 3). `recordId` = id do registro em `contact_consents`;
+ * `reference` = referência do parecer jurídico vigente no tenant (só para LEGITIMATE_INTEREST). Sem dado pessoal.
+ */
+export type FirstContactLegalBasis = {
+  basis: 'CONSENT' | 'LEGITIMATE_INTEREST';
+  recordId: string;
+  reference: string | null;
+};
+
 export type SendPolicyDecision = {
   kind: SendKind;
   tenantId: string;
@@ -83,11 +106,19 @@ export type SendPolicyDecision = {
   phone: string | null;
   /** Primeiro contato que reservou a vez (ritmo) na fase de despacho. */
   reserved: boolean;
+  /** Só primeiro contato: o que liberou a checagem 3 (vai para o FIRST_CONTACT_SENT). */
+  legalBasis?: FirstContactLegalBasis | null;
 };
+
+/** Recusa da checagem 3 quando o lead tem registro de legítimo interesse, mas a configuração está desligada. */
+const MISSING_LEGAL_BASIS_LEGITIMATE_INTEREST_DISABLED =
+  'Este lead veio do Margens com registro de legítimo interesse, mas a abordagem por legítimo interesse está desligada nas configurações da empresa. Peça a um administrador para ligá-la (com a referência do parecer jurídico) ou registre o consentimento do contato.';
 
 export type PolicyDependencies = {
   brokerFetcher?: BrokerInstanceFetcher;
   loadSettings?: (tenantId: string) => Promise<OutreachSettings>;
+  /** Vencimento do contato vindo do Margens (padrão: contact-expiry.ts → expireContactChannelsIfDue). */
+  expireContactChannels?: (input: { tenantId: string; contactId: string; now: Date }) => Promise<{ applied: boolean; primaryPhoneRemoved: boolean }>;
 };
 
 const fail = (code: OutreachErrorCode, details: Record<string, unknown> = {}, message?: string): never => {
@@ -210,6 +241,13 @@ export const evaluateSendPolicy = async (
   }
 
   /* ---------------------------------------------------------------- Iniciada pela empresa */
+  // 0. Contato vindo do Margens com o prazo vencido: o vencimento é aplicado aqui mesmo (telefone e e-mail que vieram
+  // de lá e nunca tiveram conversa são removidos). Se o telefone principal saiu, este envio não tem mais para onde ir.
+  const expiry = await (deps.expireContactChannels ?? expireContactChannelsIfDue)({ tenantId, contactId, now });
+  if (expiry.primaryPhoneRemoved) {
+    await block('CONTACT_DATA_EXPIRED', { reason: 'MARGENS_CONTACT_EXPIRED' });
+  }
+
   const settings = await (deps.loadSettings ?? loadOutreachSettings)(tenantId);
   const limits = settings.limits;
 
@@ -254,15 +292,55 @@ export const evaluateSendPolicy = async (
     await block('CONTACT_SUPPRESSED', { reason: 'CONTACT_BLOCKED' }, 'O contato está bloqueado para comunicação.');
   }
 
-  // 3. Base legal (só primeiro contato).
+  // 3. Base legal (só primeiro contato). O aceite vale para um telefone: consentimento com telefone registrado só
+  // serve quando esse é o telefone principal atual (é para ele que o envio sai). Trocar o principal — pelo CRM, ou
+  // porque o contato de um vínculo venceu e outro número assumiu — não leva o aceite junto.
+  // Sem consentimento, passa também o legítimo interesse (lead do Margens): configuração ligada no tenant E registro
+  // da integração, não revogado, preso ao telefone principal atual. A leitura extra só acontece sem consentimento.
   let consent: Awaited<ReturnType<typeof prisma.contactConsent.findFirst>> = null;
+  let legalBasis: FirstContactLegalBasis | null = null;
   if (isFirstContact) {
-    consent = await prisma.contactConsent.findFirst({
+    const consents = await prisma.contactConsent.findMany({
       where: { tenantId, contactId, revokedAt: null, legalBasis: 'CONSENT' },
       orderBy: { createdAt: 'desc' },
+      take: ACTIVE_CONSENT_SCAN,
     });
-    if (!isValidFirstContactConsent(consent)) {
-      await block('MISSING_LEGAL_BASIS', { required: ['legalBasis=CONSENT', 'source', 'collectedAt', 'consentText'] });
+    const picked = pickFirstContactConsent(consents ?? [], contact.primaryPhone);
+    consent = picked.consent;
+    if (consent) {
+      legalBasis = { basis: 'CONSENT', recordId: consent.id, reference: null };
+    } else {
+      const legitimateInterestSettings = settings.legalBasis.legitimateInterest;
+      const records = await prisma.contactConsent.findMany({
+        where: integrationLegitimateInterestWhere(tenantId, contactId),
+        orderBy: { createdAt: 'desc' },
+        take: ACTIVE_CONSENT_SCAN,
+      });
+      const legitimate = pickFirstContactLegitimateInterest(records ?? [], contact.primaryPhone);
+      if (legitimateInterestSettings.enabled && legitimate.record) {
+        legalBasis = {
+          basis: 'LEGITIMATE_INTEREST',
+          recordId: legitimate.record.id,
+          reference: legitimateInterestSettings.reference,
+        };
+      } else {
+        const disabledWithRecord = !legitimateInterestSettings.enabled && legitimate.record !== null;
+        await block(
+          'MISSING_LEGAL_BASIS',
+          {
+            required: ['legalBasis=CONSENT', 'source', 'collectedAt', 'consentText'],
+            legitimateInterestEnabled: legitimateInterestSettings.enabled,
+            ...(disabledWithRecord
+              ? { reason: 'LEGITIMATE_INTEREST_DISABLED' }
+              : picked.otherPhone
+                ? { reason: 'CONSENT_FOR_ANOTHER_PHONE', consentPhoneLast4: picked.otherPhone.phoneLast4 ?? null }
+                : legitimateInterestSettings.enabled && legitimate.otherPhone
+                  ? { reason: 'LEGITIMATE_INTEREST_FOR_ANOTHER_PHONE', legitimateInterestPhoneLast4: legitimate.otherPhone.phoneLast4 ?? null }
+                  : {}),
+          },
+          disabledWithRecord ? MISSING_LEGAL_BASIS_LEGITIMATE_INTEREST_DISABLED : undefined
+        );
+      }
     }
   }
 
@@ -276,8 +354,13 @@ export const evaluateSendPolicy = async (
       if (nowMs < allowedFrom.getTime()) {
         await block('INSS_CONTACT_RESTRICTED', { reason: 'WITHIN_180_DAYS_OF_GRANT', allowedFrom: allowedFrom.toISOString() });
       }
+      // Inalterado com o legítimo interesse: beneficiário do INSS só com autorização dada DIRETAMENTE à empresa.
       if (consent?.sourceType !== 'DIRECT') {
-        await block('INSS_CONTACT_RESTRICTED', { reason: 'CONSENT_NOT_DIRECT', sourceType: consent?.sourceType ?? null });
+        await block('INSS_CONTACT_RESTRICTED', {
+          reason: 'CONSENT_NOT_DIRECT',
+          sourceType: consent?.sourceType ?? null,
+          legalBasis: legalBasis?.basis ?? null,
+        });
       }
     }
   }
@@ -411,6 +494,18 @@ export const evaluateSendPolicy = async (
     });
   }
 
+  // 10b. Teto diário do tenant: soma dos primeiros contatos de TODOS os números (índice tenant/tipo/data).
+  const tenantFirstContactsToday = await prisma.outreachEvent.count({
+    where: { tenantId, type: 'FIRST_CONTACT_SENT', createdAt: { gte: snapshot.dayStart } },
+  });
+  if (tenantFirstContactsToday >= limits.tenantDailyCap) {
+    await block('OUTREACH_TENANT_DAILY_CAP_REACHED', {
+      limit: limits.tenantDailyCap,
+      used: tenantFirstContactsToday,
+      resetAt: snapshot.resetAt.toISOString(),
+    });
+  }
+
   // 11. Ritmo.
   const pacingMs = limits.pacingSeconds * 1000;
   if (snapshot.lastFirstContactAt && nowMs - snapshot.lastFirstContactAt.getTime() < pacingMs) {
@@ -425,31 +520,36 @@ export const evaluateSendPolicy = async (
     }
   }
 
-  // Reserva atômica da vez (ritmo + orçamento) sob lock por instância: envios concorrentes do mesmo número não
-  // passam juntos. A reserva só acontece imediatamente antes da chamada ao transporte.
+  // Reserva atômica da vez (ritmo + orçamento do número + teto do tenant) sob lock por instância e, dentro dele, lock
+  // por tenant: envios concorrentes do mesmo número não passam juntos, e envios concorrentes de números diferentes
+  // não estouram o teto do tenant. A reserva só acontece imediatamente antes da chamada ao transporte.
   if (phase === 'dispatch') {
     await reserveFirstContactSlot({
       tenantId,
       instanceId,
       now,
       dailyLimit: snapshot.dailyLimit,
+      tenantDailyCap: limits.tenantDailyCap,
       budgetFactors: snapshot.budgetFactors,
       dayStart: snapshot.dayStart,
       resetAt: snapshot.resetAt,
       pacingMs,
       onBlock: block,
     });
-    return { ...decision(), reserved: true };
+    return { ...decision(), reserved: true, legalBasis };
   }
 
-  return decision();
+  return { ...decision(), legalBasis };
 };
+
+const tenantBudgetLockKey = (tenantId: string): string => `outreach:tenant-budget:${tenantId}`;
 
 const reserveFirstContactSlot = async ({
   tenantId,
   instanceId,
   now,
   dailyLimit,
+  tenantDailyCap,
   budgetFactors,
   dayStart,
   resetAt,
@@ -460,6 +560,8 @@ const reserveFirstContactSlot = async ({
   instanceId: string;
   now: Date;
   dailyLimit: number;
+  /** Teto de primeiros contatos/dia do tenant, somando todos os números. */
+  tenantDailyCap: number;
   /** Mesmos `details.factors` da checagem 10 (o corpo do erro não muda conforme a fase). */
   budgetFactors: BudgetFactor[];
   dayStart: Date;
@@ -468,21 +570,51 @@ const reserveFirstContactSlot = async ({
   onBlock: (code: OutreachErrorCode, details: Record<string, unknown>) => Promise<never>;
 }): Promise<void> => {
   const outcome = await withInstanceLock(instanceId, async (tx) => {
-    // Uma leitura para orçamento e ritmo: primeiros contatos desde o início do dia local OU dentro do intervalo de ritmo
-    // (o anterior pode ser de ontem, segundos antes da meia-noite). São poucas linhas (o orçamento é de até 80/dia) e
-    // a mais recente vem primeiro. Um primeiro contato mais antigo que isso não muda nenhuma das duas decisões.
-    const floor = new Date(Math.min(dayStart.getTime(), now.getTime() - pacingMs));
+    // Segundo lock, por tenant (sempre nesta ordem: instância → tenant): serializa a reserva entre os números do
+    // tenant. Sem ele, dois números com o teto do tenant a um envio do fim passariam juntos.
+    await tx.$queryRaw`SELECT 1 AS ok FROM (SELECT pg_advisory_xact_lock(hashtext(${tenantBudgetLockKey(tenantId)}))) AS l`;
+    // Uma leitura para orçamento, teto do tenant e ritmo: primeiros contatos do TENANT desde o início do dia local OU
+    // dentro do intervalo de ritmo (o anterior pode ser de ontem, segundos antes da meia-noite). São poucas linhas (o
+    // teto do tenant é de até 80/dia) e a mais recente vem primeiro. Um primeiro contato mais antigo que isso não muda
+    // nenhuma das decisões.
+    const dayStartMs = dayStart.getTime();
+    const floor = new Date(Math.min(dayStartMs, now.getTime() - pacingMs));
     const recent = await tx.outreachEvent.findMany({
-      where: { tenantId, instanceId, type: 'FIRST_CONTACT_SENT', createdAt: { gte: floor } },
+      where: { tenantId, type: 'FIRST_CONTACT_SENT', createdAt: { gte: floor } },
       orderBy: { createdAt: 'desc' },
-      select: { createdAt: true },
+      select: { createdAt: true, instanceId: true },
     });
-    const events = recent ?? [];
-    const used = events.filter((event) => event.createdAt.getTime() >= dayStart.getTime()).length;
+    const tenantEvents = recent ?? [];
+    const events = tenantEvents.filter((event) => event.instanceId === instanceId);
+    const used = events.filter((event) => event.createdAt.getTime() >= dayStartMs).length;
     if (used >= dailyLimit) {
       return { code: 'OUTREACH_DAILY_CAP_REACHED' as const, details: { limit: dailyLimit, used, resetAt: resetAt.toISOString(), factors: budgetFactors } };
     }
-    const row = await tx.whatsAppInstance.findFirst({ where: { id: instanceId, tenantId }, select: { metadata: true } });
+    const rows = (await tx.whatsAppInstance.findMany({ where: { tenantId }, select: { id: true, metadata: true } })) ?? [];
+
+    // Teto do tenant: o que já saiu hoje + as vezes reservadas por OUTROS números cujo envio ainda está no
+    // transporte (reserva de hoje, recente, sem FIRST_CONTACT_SENT posterior). A deste número é a que está em jogo.
+    const sentToday = tenantEvents.filter((event) => event.createdAt.getTime() >= dayStartMs).length;
+    const lastSentByInstance = new Map<string, number>();
+    for (const event of tenantEvents) {
+      if (event.instanceId && !lastSentByInstance.has(event.instanceId)) {
+        lastSentByInstance.set(event.instanceId, event.createdAt.getTime());
+      }
+    }
+    const inFlight = rows.filter((other) => {
+      if (other.id === instanceId) return false;
+      const reserved = toDate(parseInstanceOutreachState(other.metadata).lastFirstContactAt)?.getTime();
+      if (reserved === undefined || reserved < dayStartMs || now.getTime() - reserved >= TENANT_RESERVATION_PENDING_MS) return false;
+      return (lastSentByInstance.get(other.id) ?? 0) < reserved;
+    }).length;
+    if (sentToday + inFlight >= tenantDailyCap) {
+      return {
+        code: 'OUTREACH_TENANT_DAILY_CAP_REACHED' as const,
+        details: { limit: tenantDailyCap, used: sentToday + inFlight, resetAt: resetAt.toISOString() },
+      };
+    }
+
+    const row = rows.find((candidate) => candidate.id === instanceId);
     const reservedAt = toDate(parseInstanceOutreachState(row?.metadata).lastFirstContactAt);
     const last = [events[0]?.createdAt ?? null, reservedAt].reduce<Date | null>(
       (best, date) => (date && (!best || date > best) ? date : best),
@@ -524,8 +656,22 @@ export const recordOutreachSendOutcome = async ({
     contactId: decision.contactId,
     instanceId: decision.instanceId,
     messageId,
-    details: uncertain ? { uncertain: true } : {},
+    details: {
+      ...(uncertain ? { uncertain: true } : {}),
+      // Qual base legal liberou o primeiro contato e a referência do parecer (legítimo interesse). Sem dado pessoal.
+      ...(decision.kind === 'FIRST_CONTACT' && decision.legalBasis
+        ? {
+            legalBasis: decision.legalBasis.basis,
+            legalBasisRecordId: decision.legalBasis.recordId,
+            ...(decision.legalBasis.basis === 'LEGITIMATE_INTEREST' ? { legalOpinionReference: decision.legalBasis.reference } : {}),
+          }
+        : {}),
+    },
   });
+  // Retorno para o Margens: só o que o transporte ACEITOU (resultado incerto fica de fora). Não lança.
+  if (!uncertain) {
+    await emitOutreachSent({ tenantId: decision.tenantId, contactId: decision.contactId, kind: decision.kind, messageId });
+  }
 };
 
 /** INVALID_TO num primeiro contato → supressão INVALID_NUMBER (não insistir em número inexistente). */
@@ -539,7 +685,7 @@ export const recordOutreachSendFailure = async ({
   if (!decision || decision.kind !== 'FIRST_CONTACT' || !decision.phone) return;
   if ((errorCode ?? '').toUpperCase() !== 'INVALID_TO') return;
   try {
-    await addSuppression({
+    const suppression = await addSuppression({
       tenantId: decision.tenantId,
       phone: decision.phone,
       reason: 'INVALID_NUMBER',
@@ -547,6 +693,15 @@ export const recordOutreachSendFailure = async ({
       contactId: decision.contactId,
       instanceId: decision.instanceId,
     });
+    if (suppression) {
+      // Retorno para o Margens: o número não existe no WhatsApp (só o final do telefone vai no evento). Não lança.
+      await emitNumberNotOnWhatsApp({
+        tenantId: decision.tenantId,
+        contactId: decision.contactId,
+        phone: decision.phone,
+        ref: `suppression:${suppression.entry.id}`,
+      });
+    }
   } catch (error) {
     logger.error('outreach.invalid_number.suppression_failed', {
       tenantId: decision.tenantId,

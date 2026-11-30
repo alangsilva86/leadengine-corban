@@ -311,3 +311,36 @@ describe('consentimento e supressão', () => {
     expect(parseSuppressionImportBody({ foo: 1 })).toBeNull();
   });
 });
+
+describe('opt-out recebido revoga também o legítimo interesse', () => {
+  it('"SAIR" pelo WhatsApp revoga o registro de legítimo interesse do contato, além do consentimento', async () => {
+    const db = seed();
+    db.consents.push({
+      id: 'li-1',
+      tenantId: 't1',
+      contactId: 'c1',
+      legalBasis: 'LEGITIMATE_INTEREST',
+      sourceType: 'PARTNER',
+      consentVersion: 'margens:legitimate-interest:v1',
+      recordedById: null,
+      phoneHash: fingerprintPhone('+5511988887777')!.hash,
+      revokedAt: null,
+      createdAt: new Date(NOW.getTime() - HOUR),
+    });
+    await handleInboundOptOut({
+      tenantId: 't1',
+      ticketId: 'ticket-1',
+      contactId: 'c1',
+      instanceId: 'i1',
+      phone: '+5511988887777',
+      messageId: 'm-1',
+      text: 'SAIR',
+      sendMessage: vi.fn(async () => ({})),
+      loadSettings: async () => parseOutreachSettings(db.tenants[0]!.settings),
+    });
+    expect(db.consents.map((row) => [row.legalBasis, row.revokedAt])).toEqual([
+      ['CONSENT', NOW],
+      ['LEGITIMATE_INTEREST', NOW],
+    ]);
+  });
+});

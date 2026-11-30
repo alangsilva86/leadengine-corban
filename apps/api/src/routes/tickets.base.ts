@@ -1,6 +1,6 @@
 import { Router, Request, Response } from 'express';
 import { body, param } from 'express-validator';
-import { LEAD_STAGES, parseLeadStage, type LeadStage } from '../lib/lead-stages';
+import { LEAD_STAGES, LOSS_REASON_CODES, parseLeadStage, parseLossReason, type LeadStage } from '../lib/lead-stages';
 import type {
   CreateTicketDTO,
   UpdateTicketDTO,
@@ -52,6 +52,23 @@ const stageValidation = () =>
       return true;
     })
     .customSanitizer((value) => parseLeadStage(value) ?? value);
+
+/**
+ * Motivo de perda (código do contrato com o Margens). Acompanha a mudança para `perdido` e o fechamento da conversa
+ * como perda; é o que fica em `Lead.lostReason`. O rótulo do código também é aceito e normalizado.
+ */
+const lossReasonValidation = () =>
+  body('lossReason')
+    .optional({ values: 'null' })
+    .custom((value) => {
+      if (!parseLossReason(value)) {
+        throw new Error(`lossReason must be one of: ${LOSS_REASON_CODES.join(', ')}`);
+      }
+      return true;
+    })
+    .customSanitizer((value) => parseLossReason(value) ?? value);
+
+const readLossReason = (req: Request): string | null => (typeof req.body.lossReason === 'string' ? req.body.lossReason : null);
 
 const normalizeStageFilter = (values: string[] | undefined): LeadStage[] | undefined => {
   if (!values || values.length === 0) {
@@ -141,12 +158,14 @@ const updateTicketValidation = [
   body('tags').optional().isArray(),
   body('metadata').optional().isObject(),
   body('closeReason').optional().isString().isLength({ max: 500 }),
+  lossReasonValidation(),
 ];
 
 const updateStatusValidation = [
   param('id').custom(validateTicketId),
   body('status').isIn(['OPEN', 'PENDING', 'ASSIGNED', 'RESOLVED', 'CLOSED']).withMessage('Status inválido para ticket'),
   body('reason').optional().isString().isLength({ max: 500 }),
+  lossReasonValidation(),
 ];
 
 // GET /api/tickets - Listar tickets
@@ -316,7 +335,10 @@ router.put(
 
     let ticket;
     try {
-      ticket = await lifecycle.updateTicket(tenantId, ticketId, updateData, { actorId: req.user?.id ?? null });
+      ticket = await lifecycle.updateTicket(tenantId, ticketId, updateData, {
+        actorId: req.user?.id ?? null,
+        lossReason: readLossReason(req),
+      });
     } catch (error) {
       // Etapa inválida para o lead do contato (ex.: lead ganho) → 409 INVALID_STAGE_TRANSITION.
       if (
@@ -352,7 +374,7 @@ router.post(
       closeReason: reason,
     };
 
-    const ticket = await lifecycle.updateTicket(tenantId, ticketId, updateData);
+    const ticket = await lifecycle.updateTicket(tenantId, ticketId, updateData, { lossReason: readLossReason(req) });
 
     res.json({
       success: true,
@@ -388,13 +410,14 @@ router.post(
   '/:id/close',
   param('id').custom(validateTicketId),
   body('reason').optional().isString().isLength({ max: 500 }),
+  lossReasonValidation(),
   validateRequest,
   requireTenant,
   asyncHandler(async (req: Request, res: Response) => {
     const ticketId = ensureTicketId(req.params.id);
     const reason = req.body.reason as string | undefined;
     const tenantId = resolveRequestTenantId(req);
-    const ticket = await lifecycle.closeTicket(tenantId, ticketId, reason, req.user!.id);
+    const ticket = await lifecycle.closeTicket(tenantId, ticketId, reason, req.user!.id, { lossReason: readLossReason(req) });
 
     res.json({
       success: true,

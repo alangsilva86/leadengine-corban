@@ -6,6 +6,7 @@ const mocks = vi.hoisted(() => ({
   listTickets: vi.fn(),
   createTicket: vi.fn(),
   updateTicket: vi.fn(),
+  closeTicket: vi.fn(),
 }));
 
 vi.mock('../../middleware/auth', () => ({
@@ -18,7 +19,7 @@ vi.mock('../../services/ticket-service', () => ({
       createTicket: mocks.createTicket,
       updateTicket: mocks.updateTicket,
       assignTicket: vi.fn(),
-      closeTicket: vi.fn(),
+      closeTicket: mocks.closeTicket,
     },
   },
 }));
@@ -60,6 +61,50 @@ describe('tickets routes — etapa do funil único', () => {
     mocks.listTickets.mockResolvedValue({ items: [], total: 0, page: 1, limit: 20, totalPages: 0, hasNext: false, hasPrev: false });
   });
 
+  it('PUT com perdido leva o código do motivo de perda para a sincronização do lead (inclusive os novos do contrato)', async () => {
+    for (const lossReason of ['numero_errado', 'sem_margem', 'falecido']) {
+      mocks.updateTicket.mockClear();
+      const response = await request(buildApp()).put(`/api/tickets/${TICKET_ID}`).send({ stage: 'perdido', lossReason });
+      expect(response.status).toBe(200);
+      expect(mocks.updateTicket).toHaveBeenCalledWith('tenant-1', TICKET_ID, expect.objectContaining({ stage: 'perdido' }), {
+        actorId: 'user-1',
+        lossReason,
+      });
+    }
+  });
+
+  it('fechamento pelo Inbox: POST /status e POST /close aceitam o motivo de perda (código ou rótulo) e o repassam', async () => {
+    mocks.closeTicket.mockResolvedValue({ id: TICKET_ID, status: 'CLOSED' });
+
+    const status = await request(buildApp())
+      .post(`/api/tickets/${TICKET_ID}/status`)
+      .send({ status: 'CLOSED', reason: 'Sem margem disponível — margem zerada', lossReason: 'Sem margem disponível' });
+    expect(status.status).toBe(200);
+    expect(mocks.updateTicket).toHaveBeenCalledWith(
+      'tenant-1',
+      TICKET_ID,
+      { status: 'CLOSED', closeReason: 'Sem margem disponível — margem zerada' },
+      { lossReason: 'sem_margem' }
+    );
+
+    const close = await request(buildApp()).post(`/api/tickets/${TICKET_ID}/close`).send({ reason: 'atendeu outra pessoa', lossReason: 'numero_errado' });
+    expect(close.status).toBe(200);
+    expect(mocks.closeTicket).toHaveBeenCalledWith('tenant-1', TICKET_ID, 'atendeu outra pessoa', 'user-1', { lossReason: 'numero_errado' });
+  });
+
+  it('motivo de perda fora da lista do contrato → 400, sem alterar nada', async () => {
+    for (const send of [
+      () => request(buildApp()).put(`/api/tickets/${TICKET_ID}`).send({ stage: 'perdido', lossReason: 'mudou_de_ideia' }),
+      () => request(buildApp()).post(`/api/tickets/${TICKET_ID}/status`).send({ status: 'CLOSED', lossReason: 'mudou_de_ideia' }),
+      () => request(buildApp()).post(`/api/tickets/${TICKET_ID}/close`).send({ lossReason: 'mudou_de_ideia' }),
+    ]) {
+      const response = await send();
+      expect(response.status).toBe(400);
+    }
+    expect(mocks.updateTicket).not.toHaveBeenCalled();
+    expect(mocks.closeTicket).not.toHaveBeenCalled();
+  });
+
   it.each([
     ['proposta', 'proposta'],
     ['aguardando_cliente', 'documentacao'],
@@ -75,7 +120,7 @@ describe('tickets routes — etapa do funil único', () => {
       'tenant-1',
       TICKET_ID,
       expect.objectContaining({ stage }),
-      { actorId: 'user-1' }
+      { actorId: 'user-1', lossReason: null }
     );
   });
 

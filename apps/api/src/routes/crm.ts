@@ -4,7 +4,9 @@ import {
   CLOSED_LEAD_STAGES,
   LEAD_STAGES,
   LEAD_STAGE_DEFINITIONS,
+  LOSS_REASON_CODES,
   parseLeadStage,
+  parseLossReason,
   type LeadStage,
 } from '../lib/lead-stages';
 import { NotFoundError, ValidationError } from '@ticketz/core';
@@ -13,6 +15,7 @@ import { asyncHandler } from '../middleware/error-handler';
 import { requireTenant } from '../middleware/auth';
 import { prisma } from '../lib/prisma';
 import { getDashboardSummary } from '../services/dashboard-summary';
+import { MARGENS_PROVIDER } from '../services/integrations/margens/credentials';
 import { sendLeadStageError, setLeadStage } from '../services/leads/lead-stage-service';
 import { opportunitiesRouter } from './opportunities';
 
@@ -107,15 +110,36 @@ const filteredLeads = (tenantId: string, userId: string, raw: unknown): Prisma.L
 };
 
 const leadSelect = {
-  id: true, stage: true, status: true, value: true, source: true, updatedAt: true,
+  id: true, stage: true, status: true, value: true, source: true, updatedAt: true, lostReason: true,
   contact: { select: { id: true, fullName: true } },
   assignee: { select: { id: true, name: true } },
 } satisfies Prisma.LeadSelect;
-const summarize = (lead: Prisma.LeadGetPayload<{ select: typeof leadSelect }>) => ({
+type LeadRow = Prisma.LeadGetPayload<{ select: typeof leadSelect }>;
+
+/**
+ * Contatos (entre os dos leads informados) que têm vínculo vindo do Margens. UMA consulta para a página inteira,
+ * pelo índice (tenantId, contactId) de `contact_vinculos` — nunca uma por linha.
+ */
+const loadMargensContactIds = async (tenantId: string, leads: readonly LeadRow[]): Promise<Set<string>> => {
+  const contactIds = [...new Set(leads.map((lead) => lead.contact.id))];
+  if (contactIds.length === 0) return new Set();
+  const rows = await prisma.contactVinculo.findMany({
+    where: { tenantId, source: MARGENS_PROVIDER, contactId: { in: contactIds } },
+    select: { contactId: true },
+    distinct: ['contactId'],
+  });
+  return new Set(rows.map((row) => row.contactId));
+};
+
+const summarize = (lead: LeadRow, margensContactIds: ReadonlySet<string>) => ({
   id: lead.id, name: lead.contact.fullName, contactId: lead.contact.id, stage: lead.stage as LeadStage,
   ownerId: lead.assignee?.id ?? null, ownerName: lead.assignee?.name ?? null, lastActivityAt: lead.updatedAt,
   source: lead.source.toLowerCase(), channel: ['WHATSAPP', 'EMAIL', 'PHONE', 'WEBSITE'].includes(lead.source) ? lead.source.toLowerCase() : null,
+  /** Integração que encaminhou o lead: `margens` quando o contato tem vínculo vindo de lá (o `source` segue `partner`). */
+  origin: margensContactIds.has(lead.contact.id) ? MARGENS_PROVIDER : null,
   potentialValue: lead.value,
+  /** Código do motivo de perda; `null` fora de `perdido` ou quando a linha antiga só tem texto livre. */
+  lossReason: lead.stage === 'perdido' ? parseLossReason(lead.lostReason) : null,
   status: lead.status === 'CONVERTED' ? 'won' : lead.status === 'LOST' ? 'lost' :
     lead.status === 'NEW' ? 'new' : lead.status === 'ENGAGED' ? 'engaged' : 'in_progress',
 });
@@ -130,7 +154,8 @@ crmRouter.get('/leads', asyncHandler(async (req: Request, res: Response) => {
     prisma.lead.count({ where }),
   ]);
   const page = records.slice(0, PAGE_SIZE);
-  res.json({ success: true, data: { items: page.map(summarize), total,
+  const margensContactIds = await loadMargensContactIds(tenantId, page);
+  res.json({ success: true, data: { items: page.map((lead) => summarize(lead, margensContactIds)), total,
     nextCursor: records.length > PAGE_SIZE ? page.at(-1)?.id : null } });
 }));
 
@@ -140,12 +165,15 @@ crmRouter.get('/leads/:leadId', asyncHandler(async (req: Request, res: Response)
     select: { ...leadSelect, notes: true, score: true },
   });
   if (!lead) throw new NotFoundError('Lead', req.params.leadId ?? '');
-  res.json({ success: true, data: { ...summarize(lead), notes: lead.notes } });
+  const margensContactIds = await loadMargensContactIds(req.user!.tenantId, [lead]);
+  res.json({ success: true, data: { ...summarize(lead, margensContactIds), notes: lead.notes } });
 }));
 
 const stageInput = z.object({
   stage: z.string().trim().min(1).max(40),
   reason: z.string().trim().max(500).nullish(),
+  /** Motivo de perda (código do contrato com o Margens, ou o rótulo dele). Só é usado quando a etapa é `perdido`. */
+  lossReason: z.string().trim().max(60).nullish(),
 });
 
 /**
@@ -157,6 +185,20 @@ crmRouter.patch('/leads/:leadId/stage', asyncHandler(async (req: Request, res: R
   const leadId = req.params.leadId ?? '';
   const parsed = stageInput.safeParse(req.body ?? {});
   const stage = parsed.success ? parseLeadStage(parsed.data.stage, { legacy: false }) : null;
+  const lossReasonGiven = parsed.success && typeof parsed.data.lossReason === 'string' && parsed.data.lossReason.length > 0;
+  const lossReason = parsed.success && lossReasonGiven ? parseLossReason(parsed.data.lossReason) : null;
+  if (parsed.success && stage && lossReasonGiven && !lossReason) {
+    res.locals.errorCode = 'VALIDATION_ERROR';
+    res.status(400).json({
+      success: false,
+      error: {
+        code: 'VALIDATION_ERROR',
+        message: `Motivo de perda inválido. Use um destes: ${LOSS_REASON_CODES.join(', ')}.`,
+        details: { lossReasons: LOSS_REASON_CODES },
+      },
+    });
+    return;
+  }
   if (!parsed.success || !stage) {
     res.locals.errorCode = 'VALIDATION_ERROR';
     res.status(400).json({
@@ -179,7 +221,7 @@ crmRouter.patch('/leads/:leadId/stage', asyncHandler(async (req: Request, res: R
   }
 
   try {
-    await setLeadStage({ tenantId, leadId, stage, actorId, reason: parsed.data.reason ?? null, source: 'crm' });
+    await setLeadStage({ tenantId, leadId, stage, actorId, reason: parsed.data.reason ?? null, lossReason, source: 'crm' });
   } catch (error) {
     if (sendLeadStageError(res, error)) return;
     throw error;
@@ -187,7 +229,7 @@ crmRouter.patch('/leads/:leadId/stage', asyncHandler(async (req: Request, res: R
 
   const lead = await prisma.lead.findFirst({ where: scoped, select: leadSelect });
   if (!lead) throw new NotFoundError('Lead', leadId);
-  res.json({ success: true, data: summarize(lead) });
+  res.json({ success: true, data: summarize(lead, await loadMargensContactIds(tenantId, [lead])) });
 }));
 
 crmRouter.get('/metrics', asyncHandler(async (req: Request, res: Response) => {

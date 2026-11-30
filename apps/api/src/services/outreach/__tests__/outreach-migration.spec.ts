@@ -27,10 +27,16 @@ const sqlEnum = (name: string): string[] =>
 const prismaEnum = (name: string): string[] =>
   (schema.match(new RegExp(`enum ${name} \\{([^}]*)\\}`))?.[1] ?? '').split('\n').map((line) => line.trim()).filter(Boolean);
 
+/**
+ * Valores acrescentados aos enums por migrações posteriores (20270305000100_margens_integration: DECEASED;
+ * 20270309000100_outreach_settings_changed_event: SETTINGS_CHANGED).
+ */
+const ADDED_LATER: Record<string, string[]> = { SuppressionReason: ['DECEASED'], OutreachEventType: ['SETTINGS_CHANGED'] };
+
 describe(`migração ${MIGRATION}`, () => {
-  it('ordena depois da migração anterior mais recente', () => {
+  it('ordena depois da migração anterior', () => {
     const folders = readdirSync(path.join(prismaDir, 'migrations')).filter((name) => /^\d{14}_/.test(name)).sort();
-    expect(folders[folders.length - 1]).toBe(MIGRATION);
+    expect(folders).toContain(MIGRATION);
     expect(folders.indexOf(MIGRATION)).toBeGreaterThan(folders.indexOf('20270223000100_unified_lead_stage'));
   });
 
@@ -38,10 +44,10 @@ describe(`migração ${MIGRATION}`, () => {
     expect(sql.trim().startsWith('BEGIN;')).toBe(true);
     expect(sql.trim().endsWith('COMMIT;')).toBe(true);
     for (const name of ['ConsentLegalBasis', 'ConsentSourceType', 'SuppressionReason', 'OutreachEventType']) {
-      expect(sqlEnum(name)).toEqual(prismaEnum(name));
+      expect([...sqlEnum(name), ...(ADDED_LATER[name] ?? [])]).toEqual(prismaEnum(name));
       expect(sqlEnum(name).length).toBeGreaterThan(0);
     }
-    expect(sqlEnum('SuppressionReason')).toEqual([...SUPPRESSION_REASONS]);
+    expect([...sqlEnum('SuppressionReason'), ...ADDED_LATER.SuppressionReason!]).toEqual([...SUPPRESSION_REASONS]);
     expect(sqlEnum('ConsentLegalBasis')).toEqual([...CONSENT_LEGAL_BASES]);
     expect(sqlEnum('ConsentSourceType')).toEqual([...CONSENT_SOURCE_TYPES]);
     expect(sqlEnum('OutreachEventType')).toEqual(
@@ -85,5 +91,21 @@ describe(`migração ${MIGRATION}`, () => {
       expect(rollback).toContain(statement);
     }
     expect(rollback).toMatch(/ALTER TABLE "contacts" DROP COLUMN "inssBenefitGrantedAt", DROP COLUMN "isInssBeneficiary";/);
+  });
+});
+
+describe('migração 20270309000100_outreach_settings_changed_event', () => {
+  const NAME = '20270309000100_outreach_settings_changed_event';
+  const statements = readFileSync(path.join(prismaDir, `migrations/${NAME}/migration.sql`), 'utf8')
+    .split('\n')
+    .filter((line) => !line.trimStart().startsWith('--'))
+    .join('\n')
+    .trim();
+
+  it('só acrescenta SETTINGS_CHANGED ao enum (um comando, idempotente) e ordena depois das anteriores', () => {
+    expect(statements).toBe(`ALTER TYPE "OutreachEventType" ADD VALUE IF NOT EXISTS 'SETTINGS_CHANGED';`);
+    expect(prismaEnum('OutreachEventType')).toContain('SETTINGS_CHANGED');
+    const folders = readdirSync(path.join(prismaDir, 'migrations')).filter((name) => /^\d{14}_/.test(name)).sort();
+    expect(folders.at(-1)).toBe(NAME);
   });
 });

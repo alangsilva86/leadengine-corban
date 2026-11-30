@@ -97,9 +97,27 @@ describe('GET/PUT /api/outreach/settings', () => {
     seed();
     const get = await request(buildApp('AGENT')).get('/api/outreach/settings');
     expect(get.status).toBe(200);
-    expect(get.body.data).toMatchObject({ enabled: false, timezone: 'America/Sao_Paulo', limits: { dailyCap: 80, pacingSeconds: 90 } });
+    expect(get.body.data).toMatchObject({ enabled: false, timezone: 'America/Sao_Paulo', limits: { dailyCap: 80, tenantDailyCap: 80, pacingSeconds: 90 } });
     const put = await request(buildApp('AGENT')).put('/api/outreach/settings').send({ enabled: false });
     expect(put.status).toBe(403);
+  });
+
+  it('teto diário do tenant: padrão 80, ajustável só por ADMIN (e só para baixo)', async () => {
+    const db = seed();
+    for (const role of ['AGENT', 'SUPERVISOR'] as const) {
+      const denied = await request(buildApp(role)).put('/api/outreach/settings').send({ limits: { tenantDailyCap: 10 } });
+      expect(denied.status).toBe(403);
+    }
+    expect((db.tenants[0]!.settings as Record<string, unknown>).outreach).toEqual({});
+
+    const lowered = await request(buildApp()).put('/api/outreach/settings').send({ limits: { tenantDailyCap: 40 } });
+    expect(lowered.status).toBe(200);
+    expect(lowered.body.data.limits.tenantDailyCap).toBe(40);
+    expect(lowered.body.meta.defaults.limits.tenantDailyCap).toBe(80);
+    expect((db.tenants[0]!.settings as { outreach: { limits: unknown } }).outreach.limits).toEqual({ tenantDailyCap: 40 });
+
+    const raised = await request(buildApp()).put('/api/outreach/settings').send({ limits: { tenantDailyCap: 500 } });
+    expect(raised.body.data.limits.tenantDailyCap).toBe(80);
   });
 
   it('exige identidade para ativar (400 OUTREACH_IDENTITY_REQUIRED no formato padrão)', async () => {
@@ -275,6 +293,63 @@ describe('/api/contacts/:id/consents e PATCH INSS', () => {
     expect((await request(buildApp()).get('/api/contacts/ckcontact000000000000999/consents')).status).toBe(404);
   });
 
+  it('o consentimento registrado pela tela guarda o telefone principal do momento e deixa de valer se ele mudar', async () => {
+    const db = seed();
+    const created = await request(buildApp('AGENT')).post(`/api/contacts/${CONTACT_ID}/consents`).send(consentBody);
+    expect(created.status).toBe(201);
+    expect(db.consents[0]).toMatchObject({ phoneHash: fingerprintPhone('+5511988887777')!.hash, phoneLast4: '7777' });
+    expect(created.body.data).toMatchObject({ phoneLast4: '7777', validForFirstContact: true });
+    // O hash não sai na API: só o final do número.
+    expect(JSON.stringify(created.body)).not.toContain(fingerprintPhone('+5511988887777')!.hash);
+
+    // O telefone principal muda (pelo CRM ou porque o contato de um vínculo venceu).
+    db.contacts[0]!.primaryPhone = '+5511977776666';
+    const list = await request(buildApp('AGENT')).get(`/api/contacts/${CONTACT_ID}/consents`);
+    expect(list.body.data).toMatchObject({
+      activeConsentId: null,
+      firstContactAllowedByConsent: false,
+      consentForAnotherPhone: true,
+      primaryPhoneLast4: '6666',
+      items: [expect.objectContaining({ id: created.body.data.id, active: true, phoneLast4: '7777', validForCurrentPhone: false, validForFirstContact: false })],
+    });
+
+    // Um novo aceite, agora para o telefone atual, volta a liberar.
+    const again = await request(buildApp('AGENT')).post(`/api/contacts/${CONTACT_ID}/consents`).send(consentBody);
+    expect(again.status).toBe(201);
+    const after = await request(buildApp('AGENT')).get(`/api/contacts/${CONTACT_ID}/consents`);
+    expect(after.body.data).toMatchObject({ activeConsentId: again.body.data.id, firstContactAllowedByConsent: true, consentForAnotherPhone: false });
+  });
+
+  it('consentimento antigo (sem telefone registrado) continua valendo para o contato; contato sem telefone não recebe aceite novo', async () => {
+    const db = seed();
+    db.consents.push({
+      id: 'legado',
+      tenantId: 't1',
+      contactId: CONTACT_ID,
+      legalBasis: 'CONSENT',
+      sourceType: 'DIRECT',
+      source: 'formulário do site',
+      collectedAt: new Date(NOW.getTime() - 86_400_000),
+      consentText: 'Aceito receber mensagens da ACME pelo WhatsApp.',
+      revokedAt: null,
+      createdAt: new Date(NOW.getTime() - 86_400_000),
+    });
+    db.contacts[0]!.primaryPhone = '+5511977776666';
+    const list = await request(buildApp('AGENT')).get(`/api/contacts/${CONTACT_ID}/consents`);
+    expect(list.body.data).toMatchObject({
+      activeConsentId: 'legado',
+      firstContactAllowedByConsent: true,
+      consentForAnotherPhone: false,
+      items: [expect.objectContaining({ id: 'legado', phoneLast4: null, validForCurrentPhone: true, validForFirstContact: true })],
+    });
+
+    db.contacts[0]!.primaryPhone = null;
+    const refused = await request(buildApp('AGENT')).post(`/api/contacts/${CONTACT_ID}/consents`).send(consentBody);
+    expect(refused.status).toBe(400);
+    expect(refused.body.error).toMatchObject({ code: 'VALIDATION_ERROR', details: { reason: 'CONTACT_PHONE_REQUIRED' } });
+    expect(db.consents).toHaveLength(1);
+  });
+
   it('opt-out só é revertido com acknowledgeOptOutReversal=true (409 CONTACT_OPTED_OUT sem ele)', async () => {
     const db = seed();
     db.suppressions.push({ id: 's1', tenantId: 't1', phoneHash: fingerprintPhone('+5511988887777')!.hash, phoneLast4: '7777', reason: 'OPT_OUT', createdAt: new Date(NOW.getTime() - 2 * 3_600_000) });
@@ -301,5 +376,124 @@ describe('/api/contacts/:id/consents e PATCH INSS', () => {
     expect(invalid.status).toBe(400);
     const plain = await request(buildApp()).patch(`/api/contacts/${CONTACT_ID}`).send({ name: 'Maria' });
     expect(plain.body.data).toEqual({ id: CONTACT_ID, name: 'Maria Souza' });
+  });
+});
+
+describe('base legal: legítimo interesse dos leads do Margens', () => {
+  const REFERENCE = 'Parecer jurídico 2026/11 — abordagem de leads do Margens';
+  const body = (legitimateInterest: Record<string, unknown>) => ({ legalBasis: { legitimateInterest } });
+  const legitimateInterestRecord = (overrides: Record<string, unknown> = {}) => ({
+    id: 'li-1',
+    tenantId: 't1',
+    contactId: CONTACT_ID,
+    legalBasis: 'LEGITIMATE_INTEREST',
+    sourceType: 'PARTNER',
+    source: 'Margens (legítimo interesse) · vínculo vin_001 · convênio Governo de Teste [conv_go] · margem lida em 24/11/2026',
+    collectedAt: NOW,
+    consentText: 'Base legal: legítimo interesse (LGPD, art. 7º, IX) para o primeiro contato com lead encaminhado pelo Margens.',
+    consentVersion: 'margens:legitimate-interest:v1',
+    evidenceUrl: null,
+    recordedById: null,
+    phoneHash: fingerprintPhone('+5511988887777')!.hash,
+    phoneLast4: '7777',
+    revokedAt: null,
+    createdAt: NOW,
+    ...overrides,
+  });
+
+  it('só ADMIN liga; a referência do parecer é obrigatória; quem e quando ficam gravados e auditados', async () => {
+    const db = seed();
+    db.users.push({ id: 'user-1', tenantId: 't1', name: 'Ana Admin' });
+    for (const role of ['AGENT', 'SUPERVISOR'] as const) {
+      expect((await request(buildApp(role)).put('/api/outreach/settings').send(body({ enabled: true, reference: REFERENCE }))).status).toBe(403);
+    }
+
+    const missing = await request(buildApp()).put('/api/outreach/settings').send(body({ enabled: true }));
+    expect(missing.status).toBe(400);
+    expect(missing.body.error).toMatchObject({ code: 'VALIDATION_ERROR', details: { reason: 'LEGAL_OPINION_REFERENCE_REQUIRED' } });
+    expect((await request(buildApp()).put('/api/outreach/settings').send(body({ enabled: true, reference: '' }))).status).toBe(400);
+    expect((await request(buildApp()).put('/api/outreach/settings').send(body({ enabled: true, reference: 'x'.repeat(301) }))).status).toBe(400);
+    // Quem/quando não vêm do corpo.
+    expect((await request(buildApp()).put('/api/outreach/settings').send(body({ enabled: true, reference: REFERENCE, enabledById: 'x' }))).status).toBe(400);
+    expect((db.tenants[0]!.settings as Record<string, unknown>).outreach).toEqual({});
+    expect(db.events).toEqual([]);
+
+    const enabled = await request(buildApp()).put('/api/outreach/settings').send(body({ enabled: true, reference: REFERENCE }));
+    expect(enabled.status).toBe(200);
+    expect(enabled.body.data.legalBasis.legitimateInterest).toEqual({
+      enabled: true,
+      reference: REFERENCE,
+      enabledAt: NOW.toISOString(),
+      enabledById: 'user-1',
+      enabledByName: 'Ana Admin',
+      disabledAt: null,
+      disabledById: null,
+      disabledByName: null,
+    });
+    expect(enabled.body.meta.defaults.legalBasis.legitimateInterest.enabled).toBe(false);
+    expect((db.tenants[0]!.settings as { outreach: { legalBasis: unknown } }).outreach.legalBasis).toMatchObject({
+      legitimateInterest: { enabled: true, reference: REFERENCE, enabledById: 'user-1' },
+    });
+    expect(db.events).toEqual([
+      expect.objectContaining({
+        type: 'SETTINGS_CHANGED',
+        code: 'LEGITIMATE_INTEREST_ENABLED',
+        contactId: null,
+        details: {
+          setting: 'legalBasis.legitimateInterest',
+          changedById: 'user-1',
+          changedAt: NOW.toISOString(),
+          reference: REFERENCE,
+          previousReference: null,
+        },
+      }),
+    ]);
+
+    // Qualquer papel lê (o atendente vê se está ligado); salvar de novo sem mudança não audita.
+    const read = await request(buildApp('AGENT')).get('/api/outreach/settings');
+    expect(read.body.data.legalBasis.legitimateInterest).toMatchObject({ enabled: true, reference: REFERENCE, enabledByName: 'Ana Admin' });
+    await request(buildApp()).put('/api/outreach/settings').send(body({ enabled: true, reference: REFERENCE }));
+    expect(db.events).toHaveLength(1);
+
+    const disabled = await request(buildApp()).put('/api/outreach/settings').send(body({ enabled: false }));
+    expect(disabled.body.data.legalBasis.legitimateInterest).toMatchObject({ enabled: false, reference: REFERENCE, disabledById: 'user-1' });
+    expect(db.events.at(-1)).toMatchObject({ type: 'SETTINGS_CHANGED', code: 'LEGITIMATE_INTEREST_DISABLED' });
+  });
+
+  it('consentimentos do contato: o registro de legítimo interesse aparece com rótulo próprio e só libera com a configuração ligada', async () => {
+    const db = seed();
+    db.consents.push(legitimateInterestRecord());
+    const off = await request(buildApp('AGENT')).get(`/api/contacts/${CONTACT_ID}/consents`);
+    expect(off.body.data).toMatchObject({
+      items: [expect.objectContaining({ id: 'li-1', legalBasis: 'LEGITIMATE_INTEREST', margensLegitimateInterest: true, validForCurrentPhone: true, validForFirstContact: false })],
+      firstContactAllowedByConsent: false,
+      legitimateInterestEnabled: false,
+      activeLegitimateInterestId: 'li-1',
+      firstContactAllowedByLegitimateInterest: false,
+    });
+
+    db.tenants[0]!.settings = { outreach: { legalBasis: { legitimateInterest: { enabled: true, reference: REFERENCE } } } };
+    const on = await request(buildApp('AGENT')).get(`/api/contacts/${CONTACT_ID}/consents`);
+    expect(on.body.data).toMatchObject({ legitimateInterestEnabled: true, firstContactAllowedByLegitimateInterest: true });
+
+    // Telefone principal trocado: o registro aparece, mas não vale para o número atual.
+    db.contacts[0]!.primaryPhone = '+5511977776666';
+    const moved = await request(buildApp('AGENT')).get(`/api/contacts/${CONTACT_ID}/consents`);
+    expect(moved.body.data).toMatchObject({
+      items: [expect.objectContaining({ id: 'li-1', validForCurrentPhone: false })],
+      activeLegitimateInterestId: null,
+      firstContactAllowedByLegitimateInterest: false,
+    });
+  });
+
+  it('opt-out e denúncia informados pelo operador revogam também o legítimo interesse do número', async () => {
+    for (const reason of ['OPT_OUT', 'COMPLAINT'] as const) {
+      const db = seed();
+      db.consents.push(legitimateInterestRecord());
+      const response = await request(buildApp('AGENT')).post('/api/outreach/suppressions').send({ phone: '11 98888-7777', reason });
+      expect(response.status).toBe(201);
+      expect(response.body.data).toMatchObject({ reason, consentsRevoked: 1 });
+      expect(db.consents[0]).toMatchObject({ legalBasis: 'LEGITIMATE_INTEREST', revokedAt: expect.any(Date) });
+    }
   });
 });

@@ -6,6 +6,8 @@ import rateLimit from 'express-rate-limit';
 import type { IncomingMessage } from 'http';
 
 import { authenticateWhatsAppWebhookRequest, isWhatsAppWebhookPost } from '../features/whatsapp-inbound/routes/webhook-auth';
+import { isAuthenticatedMargensRequest } from '../middleware/margens-signature';
+import { MARGENS_EVENTS_PATH, MARGENS_FEEDBACK_PATH, MARGENS_PING_PATH } from '../services/integrations/margens/contract';
 import { attachRateLimitHeaders, buildRateLimitConfigFromEnv, createRateLimitOptionsHandler } from '../middleware/rate-limit';
 import type { RateLimitConfig, RateLimitedRequest } from '../middleware/rate-limit';
 import { type Logger } from '../types/logger';
@@ -82,7 +84,9 @@ export const configureSecurityMiddleware = (
     legacyHeaders: false,
     // Webhook do broker autenticado (chave + HMAC) tem limite próprio, bem maior, na rota
     // (features/whatsapp-inbound/routes/webhook-controller.ts); sem credencial válida continua contando aqui.
-    skip: (req) => isWhatsAppWebhookPost(req) && authenticateWhatsAppWebhookRequest(req).ok,
+    // O mesmo vale para as rotas assinadas do Margens (limite por credencial em middleware/margens-signature.ts).
+    skip: async (req) =>
+      (isWhatsAppWebhookPost(req) && authenticateWhatsAppWebhookRequest(req).ok) || (await isAuthenticatedMargensRequest(req)),
     handler: (req, res, next, options) => {
       const rateLimitedReq = req as RateLimitedRequest;
       const resetTime = rateLimitedReq.rateLimit?.resetTime;
@@ -128,6 +132,11 @@ export const configureSecurityMiddleware = (
 
   app.use('/api/integrations/whatsapp/webhook', createWebhookRawParser(), webhookRawBodyMiddleware);
   app.use('/api/webhooks/whatsapp', createWebhookRawParser(), webhookRawBodyMiddleware);
+  // Rotas assinadas do Margens: a assinatura cobre os bytes do corpo como enviados, então o corpo bruto precisa ser
+  // guardado (req.rawBody) antes do express.json.
+  for (const signedPath of [MARGENS_EVENTS_PATH, MARGENS_PING_PATH, MARGENS_FEEDBACK_PATH]) {
+    app.use(signedPath, createWebhookRawParser(), webhookRawBodyMiddleware);
+  }
   app.use(express.json({ limit: '10mb' }));
   app.use(express.urlencoded({ extended: true, limit: '10mb' }));
   app.use((req, res, next) => {

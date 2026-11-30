@@ -17,19 +17,23 @@ import {
   mergeOutreachSettings,
   OutreachSettingsUpdateSchema,
   saveOutreachSettings,
+  type OutreachSettings,
 } from '../services/outreach/settings';
+import { recordOutreachEvent } from '../services/outreach/events';
+import { logger } from '../config/logger';
 import { fingerprintPhone } from '../services/outreach/phone-hash';
 import {
   addSuppression,
   findActiveSuppressionsByHash,
   IMPORTABLE_SUPPRESSION_REASONS,
   importSuppressions,
+  MANUAL_SUPPRESSION_REASONS,
   parseSuppressionImportBody,
   recordSuppressionRemoval,
   REMOVABLE_SUPPRESSION_REASONS,
   serializeSuppression,
-  SUPPRESSION_REASONS,
 } from '../services/outreach/suppression';
+import { emitContactOptedOut } from '../services/integrations/margens/feedback-emitters';
 
 /**
  * /api/outreach — configurações, saúde do número, lista de supressão e prévia da primeira mensagem.
@@ -51,11 +55,34 @@ const tenantOf = (req: Request): string => req.user!.tenantId;
 
 /* ------------------------------------------------------------------ Configurações */
 
+/**
+ * Nome de quem ligou/desligou o legítimo interesse, para a tela (as configurações guardam só o id). Usuário de outro
+ * tenant ou removido: `null`.
+ */
+const withLegalBasisNames = async (tenantId: string, settings: OutreachSettings) => {
+  const legitimateInterest = settings.legalBasis.legitimateInterest;
+  const ids = [...new Set([legitimateInterest.enabledById, legitimateInterest.disabledById].filter((id): id is string => Boolean(id)))];
+  const users = ids.length > 0 ? await prisma.user.findMany({ where: { tenantId, id: { in: ids } }, select: { id: true, name: true } }) : [];
+  const nameOf = (id: string | null): string | null => (id ? (users ?? []).find((user) => user.id === id)?.name ?? null : null);
+  return {
+    ...settings,
+    legalBasis: {
+      ...settings.legalBasis,
+      legitimateInterest: {
+        ...legitimateInterest,
+        enabledByName: nameOf(legitimateInterest.enabledById),
+        disabledByName: nameOf(legitimateInterest.disabledById),
+      },
+    },
+  };
+};
+
 router.get(
   '/settings',
   asyncHandler(async (req: Request, res: Response) => {
-    const settings = await loadOutreachSettings(tenantOf(req));
-    res.json({ success: true, data: settings, meta: { defaults: DEFAULT_OUTREACH_SETTINGS } });
+    const tenantId = tenantOf(req);
+    const settings = await loadOutreachSettings(tenantId);
+    res.json({ success: true, data: await withLegalBasisNames(tenantId, settings), meta: { defaults: DEFAULT_OUTREACH_SETTINGS } });
   })
 );
 
@@ -68,10 +95,28 @@ router.put(
     const tenantId = tenantOf(req);
     const tenant = await prisma.tenant.findUnique({ where: { id: tenantId }, select: { settings: true } });
     if (!tenant) throw new NotFoundError('Tenant', tenantId);
-    // Lança OUTREACH_IDENTITY_REQUIRED (400) ao ativar sem nome, CNPJ e banco parceiro.
-    const { stored, effective } = mergeOutreachSettings(tenant.settings, update);
+    // Lança OUTREACH_IDENTITY_REQUIRED (400) ao ativar sem nome, CNPJ e banco parceiro, e VALIDATION_ERROR (400) ao
+    // ligar o legítimo interesse sem a referência do parecer.
+    const now = new Date();
+    const { stored, effective, legalBasisChanges } = mergeOutreachSettings(tenant.settings, update, { userId: req.user!.id, now });
     await saveOutreachSettings(tenantId, stored);
-    res.json({ success: true, data: effective, meta: { defaults: DEFAULT_OUTREACH_SETTINGS } });
+    // Auditoria de quem ligou/desligou a abordagem por legítimo interesse (só ids, datas e a referência do parecer).
+    for (const change of legalBasisChanges) {
+      await recordOutreachEvent({
+        tenantId,
+        type: 'SETTINGS_CHANGED',
+        code: change.code,
+        details: {
+          setting: 'legalBasis.legitimateInterest',
+          changedById: change.changedById,
+          changedAt: change.changedAt,
+          reference: change.reference,
+          previousReference: change.previousReference,
+        },
+      });
+      logger.info('outreach.settings.legal_basis_changed', { tenantId, code: change.code, changedById: change.changedById });
+    }
+    res.json({ success: true, data: await withLegalBasisNames(tenantId, effective), meta: { defaults: DEFAULT_OUTREACH_SETTINGS } });
   })
 );
 
@@ -152,7 +197,8 @@ router.get(
 const AddSuppressionSchema = z
   .object({
     phone: z.string().trim().min(1).max(40),
-    reason: z.enum(SUPPRESSION_REASONS),
+    // DECEASED não entra à mão: só por integração, junto com o bloqueio do contato.
+    reason: z.enum(MANUAL_SUPPRESSION_REASONS),
     source: z.string().trim().min(1).max(500).optional(),
   })
   .strict();
@@ -173,9 +219,19 @@ router.post(
       res.status(400).json({ success: false, error: { code: 'INVALID_PHONE', message: 'Telefone inválido.', details: {} } });
       return;
     }
-    // Opt-out informado pelo operador (ex.: pedido por telefone) também revoga os consentimentos do número.
+    // Retorno para o Margens: pedido de saída ou denúncia registrados aqui (entrada nova; não lança).
+    if (result.created && (body.reason === 'OPT_OUT' || body.reason === 'COMPLAINT')) {
+      await emitContactOptedOut({
+        tenantId: tenantOf(req),
+        reason: body.reason,
+        phone: body.phone,
+        ref: `suppression:${result.entry.id}`,
+      });
+    }
+    // Opt-out ou denúncia informados pelo operador (ex.: pedido por telefone) também revogam os registros de base legal
+    // do número — consentimento e legítimo interesse.
     const consentsRevoked =
-      body.reason === 'OPT_OUT' ? await revokeConsentsForPhone(tenantOf(req), body.phone, new Date()) : 0;
+      body.reason === 'OPT_OUT' || body.reason === 'COMPLAINT' ? await revokeConsentsForPhone(tenantOf(req), body.phone, new Date()) : 0;
     res.status(result.created ? 201 : 200).json({
       success: true,
       data: { ...serializeSuppression(result.entry), created: result.created, consentsRevoked },
@@ -246,7 +302,9 @@ router.delete(
           message:
             entry.reason === 'OPT_OUT'
               ? 'Opt-out só sai da lista com um novo consentimento explícito do contato.'
-              : 'Entradas de listas externas (Não Me Perturbe, estadual) e reclamações não podem ser removidas.',
+              : entry.reason === 'DECEASED'
+                ? 'Bloqueio por óbito não pode ser removido.'
+                : 'Entradas de listas externas (Não Me Perturbe, estadual) e reclamações não podem ser removidas.',
           details: { reason: entry.reason },
         },
       });
@@ -274,14 +332,14 @@ router.get(
     const tenantId = tenantOf(req);
     const contact = await prisma.contact.findFirst({
       where: { id: query.contactId, tenantId },
-      select: { id: true, firstName: true, fullName: true, displayName: true },
+      select: { id: true, firstName: true, fullName: true, displayName: true, primaryPhone: true },
     });
     if (!contact) throw new NotFoundError('Contact', query.contactId);
     if (query.instanceId) {
       const instance = await prisma.whatsAppInstance.findFirst({ where: { id: query.instanceId, tenantId }, select: { id: true } });
       if (!instance) throw new NotFoundError('WhatsAppInstance', query.instanceId);
     }
-    const [settings, consent] = await Promise.all([loadOutreachSettings(tenantId), findActiveConsent(tenantId, contact.id)]);
+    const [settings, consent] = await Promise.all([loadOutreachSettings(tenantId), findActiveConsent(tenantId, contact.id, contact.primaryPhone)]);
     const name = contact.firstName ?? (contact.displayName ?? contact.fullName ?? '').split(/\s+/)[0] ?? '';
     const looksLikePhone = /^\+?\d[\d\s-]{6,}$/.test(name);
     const rendered = renderFirstMessageTemplate(settings.firstMessageTemplate, {

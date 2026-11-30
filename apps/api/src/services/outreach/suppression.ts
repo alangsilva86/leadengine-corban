@@ -11,12 +11,29 @@ export const SUPPRESSION_REASONS = [
   'MANUAL',
   'INVALID_NUMBER',
   'COMPLAINT',
+  'DECEASED',
+] as const satisfies readonly SuppressionReason[];
+
+/**
+ * Motivos que um usuário pode registrar à mão (POST /api/outreach/suppressions). DECEASED fica de fora: só entra
+ * por integração (Margens, `vinculo.suppressed`), junto com o bloqueio do contato, e não sai mais.
+ */
+export const MANUAL_SUPPRESSION_REASONS = [
+  'OPT_OUT',
+  'NAO_ME_PERTURBE',
+  'STATE_LIST',
+  'MANUAL',
+  'INVALID_NUMBER',
+  'COMPLAINT',
 ] as const satisfies readonly SuppressionReason[];
 
 /** Motivos aceitos na importação em lote (listas externas e bloqueio manual). */
 export const IMPORTABLE_SUPPRESSION_REASONS = ['NAO_ME_PERTURBE', 'STATE_LIST', 'MANUAL'] as const satisfies readonly SuppressionReason[];
 
-/** Só estes podem ser removidos pela API; opt-out sai apenas com um novo consentimento explícito. */
+/**
+ * Só estes podem ser removidos pela API; opt-out sai apenas com um novo consentimento explícito e DECEASED (óbito
+ * informado por integração) não sai de forma nenhuma.
+ */
 export const REMOVABLE_SUPPRESSION_REASONS = new Set<SuppressionReason>(['MANUAL', 'INVALID_NUMBER']);
 
 const isUniqueViolation = (error: unknown): boolean =>
@@ -60,11 +77,17 @@ export type AddSuppressionInput = {
 
 export type AddSuppressionResult = { entry: SuppressionEntry; created: boolean };
 
+/** Cliente Prisma ou transação: quem aplica a supressão dentro de uma transação passa o `tx`. */
+export type SuppressionWriter = Pick<Prisma.TransactionClient, 'suppressionEntry' | 'outreachEvent'>;
+
 /**
  * Inclui o telefone na lista (idempotente por tenant + hash + motivo). Grava SUPPRESSION_ADDED só quando cria.
  * Devolve `null` quando o telefone não pode ser normalizado.
  */
-export const addSuppression = async (input: AddSuppressionInput): Promise<AddSuppressionResult | null> => {
+export const addSuppression = async (
+  input: AddSuppressionInput,
+  client: SuppressionWriter = prisma
+): Promise<AddSuppressionResult | null> => {
   const fingerprint = fingerprintPhone(input.phone);
   if (!fingerprint) {
     return null;
@@ -73,14 +96,14 @@ export const addSuppression = async (input: AddSuppressionInput): Promise<AddSup
     tenantId_phoneHash_reason: { tenantId: input.tenantId, phoneHash: fingerprint.hash, reason: input.reason },
   } satisfies Prisma.SuppressionEntryWhereUniqueInput;
 
-  const existing = await prisma.suppressionEntry.findUnique({ where });
+  const existing = await client.suppressionEntry.findUnique({ where });
   if (existing) {
     return { entry: existing, created: false };
   }
 
   let entry: SuppressionEntry;
   try {
-    entry = await prisma.suppressionEntry.create({
+    entry = await client.suppressionEntry.create({
       data: {
         tenantId: input.tenantId,
         phoneHash: fingerprint.hash,
@@ -93,7 +116,7 @@ export const addSuppression = async (input: AddSuppressionInput): Promise<AddSup
     });
   } catch (error) {
     if (isUniqueViolation(error)) {
-      const raced = await prisma.suppressionEntry.findUnique({ where });
+      const raced = await client.suppressionEntry.findUnique({ where });
       if (raced) {
         return { entry: raced, created: false };
       }
@@ -101,14 +124,17 @@ export const addSuppression = async (input: AddSuppressionInput): Promise<AddSup
     throw error;
   }
 
-  await recordOutreachEvent({
-    tenantId: input.tenantId,
-    type: 'SUPPRESSION_ADDED',
-    code: input.reason,
-    contactId: input.contactId ?? null,
-    instanceId: input.instanceId ?? null,
-    details: { suppressionId: entry.id, phoneLast4: entry.phoneLast4, source: entry.source },
-  });
+  await recordOutreachEvent(
+    {
+      tenantId: input.tenantId,
+      type: 'SUPPRESSION_ADDED',
+      code: input.reason,
+      contactId: input.contactId ?? null,
+      instanceId: input.instanceId ?? null,
+      details: { suppressionId: entry.id, phoneLast4: entry.phoneLast4, source: entry.source },
+    },
+    client
+  );
 
   return { entry, created: true };
 };

@@ -118,6 +118,9 @@ services:
       ONBOARDING_INVITE_SMS_SENDER: ${ONBOARDING_INVITE_SMS_SENDER:-Ticketz}
       ONBOARDING_PORTAL_BASE_URL: ${ONBOARDING_PORTAL_BASE_URL:?ONBOARDING_PORTAL_BASE_URL must be set}
       POLL_METADATA_ENCRYPTION_KEY: ${POLL_METADATA_ENCRYPTION_KEY:?POLL_METADATA_ENCRYPTION_KEY must be set}
+      # Opcional: só para a integração com o Margens (cifra os segredos das credenciais; 32 bytes em base64).
+      # Vazio = integração desligada (rotas assinadas respondem 503).
+      INTEGRATION_CREDENTIALS_ENCRYPTION_KEY: ${INTEGRATION_CREDENTIALS_ENCRYPTION_KEY:-}
     ports:
       - "${API_PORT:-4000}:4000"
     volumes:

@@ -148,22 +148,37 @@ describe('consultas por envio (motor de política)', () => {
     expect(dispatch.calls.sort()).toEqual(['message.findFirst', 'suppressionEntry.findMany', 'whatsAppInstance.findFirst'].sort());
   });
 
-  it('primeiro contato: 12 consultas na pré-checagem e 15 no despacho (com a reserva sob lock)', async () => {
+  it('primeiro contato: 14 consultas na pré-checagem e 18 no despacho (com a reserva sob lock)', async () => {
     seed();
     const precheck = await evaluate({ phase: 'precheck' });
     expect(precheck.decision.kind).toBe('FIRST_CONTACT');
-    expect(precheck.calls).toHaveLength(12);
-    // Nenhuma leitura repetida de tenant, instância, contato ou consentimento dentro da mesma avaliação.
-    for (const single of ['tenant.findUnique', 'whatsAppInstance.findFirst', 'contact.findFirst', 'contactConsent.findFirst', 'suppressionEntry.findMany']) {
+    expect(precheck.calls).toHaveLength(14);
+    // Nenhuma leitura repetida de tenant, instância, contato ou consentimento dentro da mesma avaliação. Os
+    // consentimentos ativos vêm numa leitura só (o aceite é escolhido pelo telefone principal, em memória), e o
+    // vencimento do contato vindo do Margens custa UMA leitura de vínculos quando não há nada vencido.
+    for (const single of [
+      'tenant.findUnique',
+      'whatsAppInstance.findFirst',
+      'contact.findFirst',
+      'contactConsent.findMany',
+      'contactVinculo.findMany',
+      'suppressionEntry.findMany',
+    ]) {
       expect(precheck.calls.filter((call) => call === single)).toHaveLength(1);
     }
+    expect(precheck.calls.filter((call) => call === 'contactConsent.findFirst')).toHaveLength(0);
     // Contagem do dia, última vez e taxa de resposta saem de UMA leitura de FIRST_CONTACT_SENT (índice
-    // tenant/instância/tipo/data), não de count + findFirst + findMany.
-    expect(precheck.calls.filter((call) => call === 'outreachEvent.count')).toHaveLength(0);
+    // tenant/instância/tipo/data), não de count + findFirst + findMany. O único count é o do teto do TENANT (soma de
+    // todos os números, índice tenant/tipo/data).
+    expect(precheck.calls.filter((call) => call === 'outreachEvent.count')).toHaveLength(1);
 
     const dispatch = await evaluate({ phase: 'dispatch', contact: prefetchedContact() });
     expect(dispatch.decision).toMatchObject({ kind: 'FIRST_CONTACT', reserved: true });
-    expect(dispatch.calls).toHaveLength(15);
+    // +1 do teto do tenant fora do lock e +1 do lock por tenant na reserva; sob o lock, a leitura de eventos e a das
+    // instâncias que já existiam passaram a servir também ao teto do tenant (não há leitura a mais).
+    expect(dispatch.calls).toHaveLength(18);
+    expect(dispatch.calls.filter((call) => call === 'contactVinculo.findMany')).toHaveLength(1);
+    expect(dispatch.calls.filter((call) => call === '$queryRaw')).toHaveLength(2);
     expect(dispatch.calls.filter((call) => call === 'contact.findFirst')).toHaveLength(0);
   });
 
@@ -177,11 +192,13 @@ describe('consultas por envio (motor de política)', () => {
     expect(precheck.calls.filter((call) => call === 'whatsAppInstance.findFirst')).toHaveLength(2);
   });
 
-  it('reengajamento: 8 consultas por fase (sem orçamento, saúde nem broker)', async () => {
+  it('reengajamento: 9 consultas por fase (sem orçamento, saúde nem broker)', async () => {
     const db = seed();
     addInbound(db, ago(30 * DAY), { ticketId: 'old-ticket' });
     const precheck = await evaluate({ phase: 'precheck' });
     expect(precheck.decision.kind).toBe('REENGAGEMENT');
-    expect(precheck.calls).toHaveLength(8);
+    // 8 de antes + 1 do vencimento do contato vindo do Margens (toda mensagem iniciada pela empresa confere).
+    expect(precheck.calls).toHaveLength(9);
+    expect(precheck.calls.filter((call) => call === 'contactVinculo.findMany')).toHaveLength(1);
   });
 });

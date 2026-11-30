@@ -5,7 +5,10 @@ import {
   LEAD_STAGE_TO_LEGACY_LEAD_STATUS,
   canTransitionLeadStage,
   getLeadStageLabel,
+  parseLeadStage,
+  parseLossReason,
   type LeadStage,
+  type LossReasonCode,
 } from '../../lib/lead-stages';
 import { ConflictError, NotFoundError, ValidationError } from '@ticketz/core';
 import { findTicketById } from '@ticketz/storage';
@@ -14,6 +17,7 @@ import { logger } from '../../config/logger';
 import { emitToTenant } from '../../lib/socket-registry';
 import { buildTicketRealtimeEnvelope, emitTicketRealtimeEnvelope } from '../tickets/shared/realtime';
 import { resolveWhatsAppInstanceId } from '../tickets/shared/whatsapp';
+import { emitLeadStageChanged, emitLossReasonRecorded } from '../integrations/margens/feedback-emitters';
 
 /**
  * Caminho único de escrita da etapa do lead ("funil único do lead").
@@ -22,7 +26,9 @@ import { resolveWhatsAppInstanceId } from '../tickets/shared/whatsapp';
  *   1. valida a transição (`canTransitionLeadStage`);
  *   2. grava `lead.stage` e espelha `lead.status` (LEAD_STAGE_TO_LEGACY_LEAD_STATUS) para integrações;
  *   3. registra uma `LeadActivity` STATUS_CHANGED com from/to/motivo/origem;
- *   4. alinha a etapa de todos os tickets abertos (OPEN/PENDING/ASSIGNED) do contato.
+ *   4. alinha a etapa de todos os tickets abertos (OPEN/PENDING/ASSIGNED) do contato;
+ *   5. se o contato tem vínculo vindo do Margens, grava na fila de retorno `lead.stage_changed` (e `deal.won` /
+ *      `contact.invalid_number` quando é o caso) — na mesma transação, sem nunca derrubá-la.
  * Depois do COMMIT emite `tickets.updated` para cada ticket alinhado e `leads.updated` para o tenant.
  */
 
@@ -39,7 +45,13 @@ export interface SetLeadStageInput {
   contactId?: string | null;
   stage: LeadStage;
   actorId?: string | null;
+  /** Texto livre do motivo/observação: vai para a atividade do lead. */
   reason?: string | null;
+  /**
+   * Motivo de perda (código do contrato ou o rótulo dele; ver `parseLossReason`). Só vale quando `stage` é
+   * `perdido`: é o que fica em `Lead.lostReason`. Sem ele, tenta-se ler o código em `reason`; texto livre vira `outro`.
+   */
+  lossReason?: string | null;
   source: LeadStageChangeSource;
 }
 
@@ -91,10 +103,17 @@ const normalizeReason = (reason: string | null | undefined): string | null => {
   return trimmed.length > 0 ? trimmed.slice(0, 500) : null;
 };
 
+/**
+ * Código gravado em `Lead.lostReason`: o informado em `lossReason`; senão o que der para ler em `reason` (código,
+ * rótulo ou "rótulo — observação"); senão `outro` quando há texto livre; sem nada, `null`.
+ */
+export const resolveLossReason = (lossReason: string | null | undefined, reason: string | null | undefined): LossReasonCode | null =>
+  parseLossReason(lossReason) ?? parseLossReason(reason) ?? (normalizeReason(reason) ? 'outro' : null);
+
 const buildLeadUpdate = (
   from: LeadStage,
   to: LeadStage,
-  reason: string | null,
+  lossReason: LossReasonCode | null,
   now: Date
 ): Prisma.LeadUpdateManyMutationInput => {
   const data: Prisma.LeadUpdateManyMutationInput = {
@@ -109,8 +128,9 @@ const buildLeadUpdate = (
     data.actualCloseDate = null;
   }
 
-  if (to === 'perdido' && reason) {
-    data.lostReason = reason;
+  if (to === 'perdido') {
+    // Sempre o código desta perda (ou nulo): o motivo de uma perda anterior não vale para a nova.
+    data.lostReason = lossReason;
   }
 
   return data;
@@ -122,6 +142,7 @@ export const setLeadStage = async (input: SetLeadStageInput): Promise<SetLeadSta
   const contactId = input.contactId?.trim() || null;
   const actorId = input.actorId ?? null;
   const reason = normalizeReason(input.reason);
+  const lossReason = to === 'perdido' ? resolveLossReason(input.lossReason, reason) : null;
 
   if (!leadId && !contactId) {
     throw new ValidationError('Informe o lead ou o contato para alterar a etapa.');
@@ -151,7 +172,7 @@ export const setLeadStage = async (input: SetLeadStageInput): Promise<SetLeadSta
 
     if (from !== to) {
       const now = new Date();
-      const data = buildLeadUpdate(from, to, reason, now);
+      const data = buildLeadUpdate(from, to, lossReason, now);
       const updated = await tx.lead.updateMany({
         where: { id: lead.id, tenantId, stage: lead.stage },
         data,
@@ -175,6 +196,7 @@ export const setLeadStage = async (input: SetLeadStageInput): Promise<SetLeadSta
             from,
             to,
             reason,
+            lossReason,
             source,
             previousStatus: lead.status,
             status: updatedLead.status,
@@ -203,6 +225,19 @@ export const setLeadStage = async (input: SetLeadStageInput): Promise<SetLeadSta
       });
     }
 
+    // Por último na transação: retorno para o Margens (só contato com vínculo de lá; falha não desfaz a mudança).
+    if (activity) {
+      await emitLeadStageChanged(tx, {
+        tenantId,
+        lead: updatedLead,
+        from,
+        to,
+        lossReason,
+        activityId: activity.id,
+        occurredAt: activity.occurredAt,
+      });
+    }
+
     return {
       lead: updatedLead,
       previousStage: from,
@@ -216,6 +251,73 @@ export const setLeadStage = async (input: SetLeadStageInput): Promise<SetLeadSta
   await broadcastLeadStageChange(tenantId, result, source, actorId);
 
   return result;
+};
+
+/**
+ * O motivo de perda chegou depois da mudança de etapa: o Inbox move o lead para `perdido` e só então fecha a conversa
+ * com o motivo (que antes ficava só como texto no ticket). Grava o código em `Lead.lostReason` quando o lead do
+ * contato está em `perdido` sem código de motivo, e completa o retorno para o Margens. Nunca lança: o fechamento da
+ * conversa já aconteceu.
+ */
+export const recordLossReasonForContact = async ({
+  tenantId,
+  contactId,
+  lossReason: rawLossReason,
+  reason,
+}: {
+  tenantId: string;
+  contactId: string;
+  lossReason?: string | null;
+  reason?: string | null;
+}): Promise<LossReasonCode | null> => {
+  // Aqui o texto livre NÃO vira `outro`: o motivo de fechamento de uma conversa nem sempre fala da perda do lead.
+  const lossReason = parseLossReason(rawLossReason) ?? parseLossReason(reason);
+  if (!lossReason) {
+    return null;
+  }
+  try {
+    return await prisma.$transaction(async (tx) => {
+      const lead = await tx.lead.findFirst({
+        where: { tenantId, contactId, contact: { tenantId } },
+        select: { id: true, stage: true, lostReason: true },
+      });
+      // Só completa o que falta: lead em `perdido` sem código (nulo ou texto livre antigo). Código já gravado fica.
+      const alreadyCoded = lead?.lostReason ? parseLossReason(lead.lostReason) === lead.lostReason : false;
+      if (!lead || lead.stage !== 'perdido' || alreadyCoded) {
+        return null;
+      }
+      const updated = await tx.lead.updateMany({
+        where: { id: lead.id, tenantId, stage: 'perdido', lostReason: lead.lostReason },
+        data: { lostReason: lossReason },
+      });
+      if (updated.count === 0) {
+        return null;
+      }
+      const activity = await tx.leadActivity.findFirst({
+        where: { tenantId, leadId: lead.id, type: 'STATUS_CHANGED' },
+        orderBy: { occurredAt: 'desc' },
+        select: { id: true, metadata: true },
+      });
+      const metadata = activity?.metadata as { from?: unknown; to?: unknown } | null | undefined;
+      const from = metadata?.to === 'perdido' ? (parseLeadStage(metadata.from, { legacy: false }) as LeadStage | null) : null;
+      await emitLossReasonRecorded(tx, {
+        tenantId,
+        contactId,
+        from,
+        lossReason,
+        activityId: activity && metadata?.to === 'perdido' ? activity.id : `lead:${lead.id}`,
+        now: new Date(),
+      });
+      return lossReason;
+    });
+  } catch (error) {
+    logger.error('leadStage.lossReason.recordFailed', {
+      tenantId,
+      contactId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return null;
+  }
 };
 
 const broadcastLeadStageChange = async (

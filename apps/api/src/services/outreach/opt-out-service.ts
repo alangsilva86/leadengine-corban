@@ -4,6 +4,7 @@ import { recordOutreachEvent } from './events';
 import { matchOptOut } from './opt-out';
 import { loadOutreachSettings, type OutreachSettings } from './settings';
 import { addSuppression } from './suppression';
+import { emitContactOptedOut } from '../integrations/margens/feedback-emitters';
 
 /**
  * Opt-out recebido (pipeline inbound, ANTES da resposta automática da IA, que é pulada quando casa):
@@ -84,6 +85,18 @@ export const handleInboundOptOut = async ({
       ...(phone ? {} : { phoneMissing: true }),
     },
   });
+
+  // Retorno para o Margens: pedido de saída NOVO recebido aqui. Supressão que já existia (inclusive a que veio do
+  // próprio Margens) não gera evento — sem eco e sem repetir a cada "SAIR". Não lança.
+  if (created || !phone) {
+    await emitContactOptedOut({
+      tenantId,
+      reason: 'OPT_OUT',
+      contactId,
+      phone,
+      ref: suppression ? `suppression:${suppression.entry.id}` : `message:${messageId}`,
+    });
+  }
 
   // Revoga sempre (mesmo com OPT_OUT já existente): um consentimento registrado depois do opt-out anterior sem a
   // reversão explícita não pode sobreviver a um novo pedido de saída.

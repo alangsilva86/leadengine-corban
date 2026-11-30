@@ -189,7 +189,12 @@ const ensureTenantRecordMock = vi.hoisted(() => vi.fn());
 const outreachMocks = vi.hoisted(() => ({
   handleInboundOptOut: vi.fn(),
   processAiAutoReply: vi.fn(),
+  emitContactReplied: vi.fn(),
   aiEnabled: { value: false },
+}));
+// Retorno para o Margens: o emissor real (que nunca lança) é coberto em margens/__tests__/feedback-emitters.spec.ts.
+vi.mock('../../../../services/integrations/margens/feedback-emitters', () => ({
+  emitContactReplied: (...args: unknown[]) => outreachMocks.emitContactReplied(...args) ?? Promise.resolve(0),
 }));
 vi.mock('../../../../services/outreach/opt-out-service', () => ({
   handleInboundOptOut: (...args: unknown[]) =>
@@ -1392,6 +1397,14 @@ describe('processStandardInboundEvent', () => {
         text,
       })
     );
+    // Toda mensagem recebida avisa o emissor de `contact.replied` (ele decide: só contato com vínculo do Margens e
+    // no máximo um evento a cada 24 h), uma vez, com a mensagem gravada.
+    expect(outreachMocks.emitContactReplied).toHaveBeenCalledTimes(1);
+    expect(outreachMocks.emitContactReplied).toHaveBeenCalledWith({
+      tenantId: instanceRecord.tenantId,
+      contactId: 'contact-optout',
+      messageId: 'timeline-optout',
+    });
     // Sem falha, a chave de dedupe é registrada normalmente depois do opt-out.
     expect([...dedupeCache.keys()].some((key) => key.startsWith(`${instanceRecord.tenantId}:`))).toBe(true);
     if (isOptOut) {
@@ -1604,6 +1617,8 @@ describe('processStandardInboundEvent', () => {
       fullName: '+5511999999999',
       primaryPhone: '+5511999999999',
     });
+    // O evento não traz documento: o telefone não pode virar `Contact.document`.
+    expect(contactCreateCalls[0]?.data).not.toHaveProperty('document');
     expect(createTicketMock).toHaveBeenCalledWith(
       expect.objectContaining({
         subject: '+5511999999999',
@@ -1717,6 +1732,11 @@ describe('processStandardInboundEvent', () => {
       expect(result).toBe(true);
       expect(attemptSpy).toHaveBeenCalledWith(
         expect.objectContaining({ instanceId: 'broker-auto', requestId: 'req-auto-metadata' })
+      );
+      // Sem documento no evento: o valor derivado do telefone vai só como fallback (para reencontrar o contato).
+      expect(ensureContactSpy).toHaveBeenCalledWith(
+        'tenant-autop',
+        expect.objectContaining({ phone: '+5511999999999', document: null, fallbackDocument: '5511999999999' })
       );
       expect(capturedMetadata).toHaveLength(1);
       expect(capturedMetadata[0]).toMatchObject({

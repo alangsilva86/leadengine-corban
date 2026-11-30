@@ -12,6 +12,7 @@ export const OUTREACH_ERROR_STATUS = {
   OUTREACH_DISABLED: 409,
   CONTACT_OPTED_OUT: 409,
   CONTACT_SUPPRESSED: 409,
+  CONTACT_DATA_EXPIRED: 409,
   MISSING_LEGAL_BASIS: 422,
   INSS_CONTACT_RESTRICTED: 422,
   OUTSIDE_CONTACT_HOURS: 409,
@@ -20,6 +21,7 @@ export const OUTREACH_ERROR_STATUS = {
   NUMBER_RESTRICTED: 423,
   NUMBER_TOO_NEW: 409,
   OUTREACH_DAILY_CAP_REACHED: 429,
+  OUTREACH_TENANT_DAILY_CAP_REACHED: 429,
   OUTREACH_PACING: 429,
   FIRST_MESSAGE_NONCOMPLIANT: 422,
   OUTREACH_IDENTITY_REQUIRED: 400,
@@ -35,6 +37,8 @@ export const OUTREACH_ERROR_MESSAGES: Record<OutreachErrorCode, string> = {
   OUTREACH_DISABLED: 'A janela de atendimento do WhatsApp está fechada.',
   CONTACT_OPTED_OUT: 'O contato pediu para não receber mensagens. Só é possível responder se ele voltar a escrever.',
   CONTACT_SUPPRESSED: 'Este número está em uma lista de bloqueio e não pode receber mensagens da empresa.',
+  CONTACT_DATA_EXPIRED:
+    'O telefone deste contato veio do Margens e o prazo de uso venceu: ele foi removido. Peça um novo encaminhamento ou cadastre um telefone informado pelo próprio cliente.',
   MISSING_LEGAL_BASIS:
     'Registre o consentimento do contato (origem, data e texto aceito) antes do primeiro contato.',
   INSS_CONTACT_RESTRICTED:
@@ -46,6 +50,8 @@ export const OUTREACH_ERROR_MESSAGES: Record<OutreachErrorCode, string> = {
   NUMBER_RESTRICTED: 'Este número de WhatsApp está com restrição e não pode enviar esta mensagem agora.',
   NUMBER_TOO_NEW: 'Número conectado há menos de 72 h: por enquanto ele só responde a quem escrever.',
   OUTREACH_DAILY_CAP_REACHED: 'Limite diário de primeiros contatos deste número atingido.',
+  OUTREACH_TENANT_DAILY_CAP_REACHED:
+    'Limite diário de primeiros contatos da empresa atingido (soma de todos os números). Volte a iniciar conversas amanhã.',
   OUTREACH_PACING: 'Aguarde o intervalo mínimo entre primeiros contatos deste número.',
   FIRST_MESSAGE_NONCOMPLIANT:
     'A primeira mensagem precisa identificar a empresa, orientar a responder SAIR e não pode ter links nem anexos.',

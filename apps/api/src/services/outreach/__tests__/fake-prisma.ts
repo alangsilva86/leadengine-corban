@@ -47,6 +47,11 @@ export type FakeDb = {
   consents: Row[];
   suppressions: Row[];
   events: Row[];
+  /** Integração Margens: vínculos do contato e a fila de retorno (integration_feedback_events). */
+  vinculos: Row[];
+  feedbackEvents: Row[];
+  /** Usuários (nome de quem ligou/desligou uma configuração). */
+  users: Row[];
 };
 
 export const createFakeDb = (): FakeDb => ({
@@ -58,9 +63,13 @@ export const createFakeDb = (): FakeDb => ({
   consents: [],
   suppressions: [],
   events: [],
+  vinculos: [],
+  feedbackEvents: [],
+  users: [],
 });
 
-const table = (rows: () => Row[], prefix: string) => ({
+/** `uniqueKey`: colunas do índice único usado por `createMany({ skipDuplicates })` (valor nulo não colide). */
+const table = (rows: () => Row[], prefix: string, uniqueKey: readonly string[] = ['tenantId', 'phoneHash', 'reason']) => ({
   findFirst: async (args: { where?: Row; orderBy?: unknown } = {}) =>
     sortRows(rows().filter((row) => matchesWhere(row, args.where)), args.orderBy)[0] ?? null,
   findUnique: async (args: { where: Row }) => {
@@ -82,9 +91,9 @@ const table = (rows: () => Row[], prefix: string) => ({
   createMany: async (args: { data: Row[]; skipDuplicates?: boolean }) => {
     let count = 0;
     for (const data of args.data) {
-      const duplicate = rows().some(
-        (row) => row.tenantId === data.tenantId && row.phoneHash === data.phoneHash && row.reason === data.reason
-      );
+      const duplicate =
+        uniqueKey.every((column) => data[column] !== null && data[column] !== undefined) &&
+        rows().some((row) => uniqueKey.every((column) => row[column] === data[column]));
       if (duplicate && args.skipDuplicates) continue;
       rows().push({ id: nextId(prefix), createdAt: new Date(), ...data });
       count += 1;
@@ -115,6 +124,7 @@ const table = (rows: () => Row[], prefix: string) => ({
 export const createFakePrisma = (db: FakeDb) => {
   const client: Record<string, unknown> = {
     tenant: table(() => db.tenants, 'tenant'),
+    user: table(() => db.users, 'user'),
     contact: table(() => db.contacts, 'contact'),
     contactPhone: table(() => db.contactPhones, 'contact-phone'),
     whatsAppInstance: table(() => db.instances, 'instance'),
@@ -122,6 +132,8 @@ export const createFakePrisma = (db: FakeDb) => {
     contactConsent: table(() => db.consents, 'consent'),
     suppressionEntry: table(() => db.suppressions, 'suppression'),
     outreachEvent: table(() => db.events, 'event'),
+    contactVinculo: table(() => db.vinculos, 'vinculo'),
+    integrationFeedbackEvent: table(() => db.feedbackEvents, 'feedback', ['tenantId', 'provider', 'type', 'ref']),
     $queryRaw: async () => [{ ok: 1 }],
     $executeRaw: async (strings: TemplateStringsArray, ...values: unknown[]) => {
       const sql = strings.join('?');

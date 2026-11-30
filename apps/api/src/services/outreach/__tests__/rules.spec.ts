@@ -17,6 +17,7 @@ import {
   DEFAULT_OUTREACH_LIMITS,
   mergeOutreachSettings,
   normalizeLimits,
+  OutreachSettingsUpdateSchema,
   parseOutreachSettings,
 } from '../settings';
 import {
@@ -124,6 +125,11 @@ describe('orçamento diário (checagem 10) e saúde (checagem 8)', () => {
     const stricter = normalizeLimits({ dailyCap: 50, rampStart: 500, rampStepPerWeek: -3 });
     expect(stricter).toMatchObject({ dailyCap: 50, rampStart: 20, rampStepPerWeek: 0 });
     expect(normalizeLimits({ dailyCap: 1000 }).dailyCap).toBe(80);
+    // Teto do tenant (soma de todos os números): padrão 80; como os demais limites, só pode ficar mais restritivo.
+    expect(normalizeLimits({}).tenantDailyCap).toBe(80);
+    expect(normalizeLimits({ tenantDailyCap: 1000 }).tenantDailyCap).toBe(80);
+    expect(normalizeLimits({ tenantDailyCap: 40.4 }).tenantDailyCap).toBe(40);
+    expect(normalizeLimits({ tenantDailyCap: 0 }).tenantDailyCap).toBe(1);
     expect(normalizeLimits({ pacingSeconds: 10 }).pacingSeconds).toBe(90);
     expect(normalizeLimits({ pacingSeconds: 300 }).pacingSeconds).toBe(300);
     expect(normalizeLimits({ quotaUsageShare: 0.95 }).quotaUsageShare).toBe(0.8);
@@ -420,6 +426,95 @@ describe('configurações do tenant', () => {
     expect(effective.enabled).toBe(true);
     expect(effective.limits).toMatchObject({ dailyCap: 40, pacingSeconds: 90 });
     expect(stored.limits).toEqual({ dailyCap: 40 });
+  });
+});
+
+describe('configurações do tenant: base legal (legítimo interesse dos leads do Margens)', () => {
+  const at = new Date('2026-11-24T15:00:00.000Z');
+  const later = new Date('2026-11-25T10:00:00.000Z');
+  const REFERENCE = 'Parecer jurídico 2026/11 — abordagem de leads do Margens';
+
+  it('padrão desligado; enabled:true gravado sem referência não vale', () => {
+    expect(parseOutreachSettings({}).legalBasis.legitimateInterest).toEqual({
+      enabled: false,
+      reference: null,
+      enabledAt: null,
+      enabledById: null,
+      disabledAt: null,
+      disabledById: null,
+    });
+    expect(parseOutreachSettings({ outreach: { legalBasis: { legitimateInterest: { enabled: true } } } }).legalBasis.legitimateInterest.enabled).toBe(false);
+    expect(parseOutreachSettings({ outreach: { legalBasis: { legitimateInterest: { enabled: true, reference: '   ' } } } }).legalBasis.legitimateInterest.enabled).toBe(false);
+  });
+
+  it('ligar exige a referência do parecer (VALIDATION_ERROR com o campo); até 300 caracteres; quem/quando não vêm do corpo', () => {
+    for (const update of [{ enabled: true }, { enabled: true, reference: '   ' }, { enabled: true, reference: null }]) {
+      expect(() => mergeOutreachSettings({}, { legalBasis: { legitimateInterest: update } }, { userId: 'admin-1', now: at })).toThrow(
+        expect.objectContaining({
+          code: 'VALIDATION_ERROR',
+          details: expect.objectContaining({
+            reason: 'LEGAL_OPINION_REFERENCE_REQUIRED',
+            errors: [expect.objectContaining({ field: 'legalBasis.legitimateInterest.reference' })],
+          }),
+        })
+      );
+    }
+    expect(OutreachSettingsUpdateSchema.safeParse({ legalBasis: { legitimateInterest: { enabled: true, reference: 'x'.repeat(301) } } }).success).toBe(false);
+    expect(OutreachSettingsUpdateSchema.safeParse({ legalBasis: { legitimateInterest: { enabled: true, reference: 'x'.repeat(300) } } }).success).toBe(true);
+    expect(
+      OutreachSettingsUpdateSchema.safeParse({ legalBasis: { legitimateInterest: { enabled: true, reference: REFERENCE, enabledById: 'outro' } } }).success
+    ).toBe(false);
+  });
+
+  it('ligar, salvar de novo, trocar a referência e desligar: grava quem e quando e diz o que mudou', () => {
+    const enabled = mergeOutreachSettings(
+      { outreach: { enabled: false }, other: true },
+      { legalBasis: { legitimateInterest: { enabled: true, reference: `  ${REFERENCE}  ` } } },
+      { userId: 'admin-1', now: at }
+    );
+    expect(enabled.effective.legalBasis.legitimateInterest).toEqual({
+      enabled: true,
+      reference: REFERENCE,
+      enabledAt: at.toISOString(),
+      enabledById: 'admin-1',
+      disabledAt: null,
+      disabledById: null,
+    });
+    expect(enabled.stored.legalBasis).toEqual({ legitimateInterest: enabled.effective.legalBasis.legitimateInterest });
+    expect(enabled.legalBasisChanges).toEqual([
+      { code: 'LEGITIMATE_INTEREST_ENABLED', reference: REFERENCE, previousReference: null, changedById: 'admin-1', changedAt: at.toISOString() },
+    ]);
+    // A outra parte das configurações não muda o legítimo interesse (e o outreach continua desligado).
+    expect(enabled.effective.enabled).toBe(false);
+
+    const tenantSettings = { outreach: enabled.stored };
+    const same = mergeOutreachSettings(tenantSettings, { legalBasis: { legitimateInterest: { enabled: true, reference: REFERENCE } } }, { userId: 'admin-2', now: later });
+    expect(same.legalBasisChanges).toEqual([]);
+    expect(same.effective.legalBasis.legitimateInterest).toMatchObject({ enabledAt: at.toISOString(), enabledById: 'admin-1' });
+    expect(mergeOutreachSettings(tenantSettings, { limits: { dailyCap: 40 } }, { userId: 'admin-2', now: later }).legalBasisChanges).toEqual([]);
+
+    const renamed = mergeOutreachSettings(tenantSettings, { legalBasis: { legitimateInterest: { reference: 'Parecer 2026/12' } } }, { userId: 'admin-2', now: later });
+    expect(renamed.legalBasisChanges).toEqual([
+      { code: 'LEGITIMATE_INTEREST_REFERENCE_CHANGED', reference: 'Parecer 2026/12', previousReference: REFERENCE, changedById: 'admin-2', changedAt: later.toISOString() },
+    ]);
+    expect(renamed.effective.legalBasis.legitimateInterest).toMatchObject({ enabled: true, enabledById: 'admin-1' });
+    // Ligado, a referência não pode ser apagada.
+    expect(() => mergeOutreachSettings(tenantSettings, { legalBasis: { legitimateInterest: { reference: null } } }, { userId: 'admin-2', now: later })).toThrow(
+      expect.objectContaining({ code: 'VALIDATION_ERROR' })
+    );
+
+    const disabled = mergeOutreachSettings(tenantSettings, { legalBasis: { legitimateInterest: { enabled: false } } }, { userId: 'admin-2', now: later });
+    expect(disabled.effective.legalBasis.legitimateInterest).toEqual({
+      enabled: false,
+      reference: REFERENCE,
+      enabledAt: at.toISOString(),
+      enabledById: 'admin-1',
+      disabledAt: later.toISOString(),
+      disabledById: 'admin-2',
+    });
+    expect(disabled.legalBasisChanges).toEqual([
+      expect.objectContaining({ code: 'LEGITIMATE_INTEREST_DISABLED', changedById: 'admin-2', changedAt: later.toISOString() }),
+    ]);
   });
 });
 

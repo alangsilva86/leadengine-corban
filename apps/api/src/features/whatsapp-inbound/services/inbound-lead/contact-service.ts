@@ -123,7 +123,14 @@ const findContactByPhoneOrDocument = async (
 export type EnsureContactInput = {
   phone?: string | null | undefined;
   name?: string | null | undefined;
+  /** Documento (CPF/CNPJ) informado pelo próprio evento. É o único valor que atualiza `Contact.document`. */
   document?: string | null | undefined;
+  /**
+   * Identificador de fallback (dígitos do telefone, id determinístico da conversa) usado quando o evento não traz
+   * documento. Serve para reencontrar o contato; NUNCA substitui um documento já gravado, e só é gravado em um
+   * contato sem documento e sem telefone — aí ele é a única chave para não duplicar o contato a cada mensagem.
+   */
+  fallbackDocument?: string | null | undefined;
   registrations?: string[] | null | undefined;
   timestamp?: string | null | undefined;
   avatar?: string | null | undefined;
@@ -133,12 +140,16 @@ export const ensureContact = async (
   tenantId: string,
   input: EnsureContactInput
 ): Promise<PrismaContactWithRelations> => {
-  const { phone, name, document, registrations, timestamp, avatar } = input;
+  const { phone, name, registrations, timestamp, avatar } = input;
+  const providedDocument = input.document?.trim() || null;
+  const fallbackDocument = input.fallbackDocument?.trim() || null;
   const interactionDate = timestamp ? new Date(timestamp) : new Date();
   const interactionTimestamp = interactionDate.getTime();
   const interactionIso = interactionDate.toISOString();
 
-  const existing = await findContactByPhoneOrDocument(tenantId, phone ?? null, document ?? null);
+  // A busca continua aceitando o fallback: contatos gravados antes desta correção (e os sem telefone) têm o valor
+  // derivado em `document` e precisam ser reencontrados por ele.
+  const existing = await findContactByPhoneOrDocument(tenantId, phone ?? null, providedDocument ?? fallbackDocument);
   const existingTags = extractTagNames(existing);
   const tags = normalizeTagNames([...existingTags, 'whatsapp', 'inbound']);
 
@@ -188,6 +199,11 @@ export const ensureContact = async (
     ) ?? 'Contato WhatsApp';
 
   const normalizedPhone = phone?.trim() ?? existing?.primaryPhone ?? null;
+
+  // Documento a gravar: o informado pelo evento; ou o fallback, só para contato sem documento E sem telefone.
+  // Um valor derivado do telefone nunca vai para `Contact.document` — antes ele sobrescrevia o documento real.
+  const existingDocument = existing?.document?.trim() || null;
+  const document = providedDocument ?? (!existingDocument && !normalizedPhone ? fallbackDocument : null);
 
   const contactData: Prisma.ContactUpdateInput = {
     fullName: derivedName,

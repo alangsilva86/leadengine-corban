@@ -1,5 +1,5 @@
-import type { ContactConsent, ConsentLegalBasis, ConsentSourceType } from '@prisma/client';
-import { NotFoundError } from '@ticketz/core';
+import type { ContactConsent, ConsentLegalBasis, ConsentSourceType, Prisma } from '@prisma/client';
+import { NotFoundError, ValidationError } from '@ticketz/core';
 import { z } from 'zod';
 
 import { prisma } from '../../lib/prisma';
@@ -57,19 +57,139 @@ export const isValidFirstContactConsent = (consent: ConsentLike | null | undefin
       consent.consentText.trim().length > 0
   );
 
-/** Registro de consentimento (base CONSENT) mais recente e não revogado. */
-export const findActiveConsent = async (tenantId: string, contactId: string): Promise<ContactConsent | null> =>
-  prisma.contactConsent.findFirst({
+/**
+ * O aceite vale para um TELEFONE, não para o contato. Um consentimento com telefone registrado (`phoneHash`) só vale
+ * enquanto esse é o telefone principal do contato — é para o principal que o envio sai. Registro sem telefone
+ * (anterior a esta regra) continua valendo para o contato, como antes.
+ */
+export const isConsentForPhone = (consent: Pick<ContactConsent, 'phoneHash'>, primaryPhone: string | null | undefined): boolean =>
+  !consent.phoneHash || consent.phoneHash === (fingerprintPhone(primaryPhone)?.hash ?? null);
+
+/** Quantos consentimentos ativos a política examina por contato (do mais novo para o mais antigo). */
+export const ACTIVE_CONSENT_SCAN = 20;
+
+/**
+ * Entre os consentimentos ativos do contato (do mais novo para o mais antigo), o mais recente que libera o primeiro
+ * contato PARA O TELEFONE PRINCIPAL ATUAL. `otherPhone` é um aceite válido que existe, mas foi dado para outro
+ * número — serve para explicar a recusa.
+ */
+export const pickFirstContactConsent = <T extends ConsentLike & Pick<ContactConsent, 'phoneHash'>>(
+  consents: readonly T[],
+  primaryPhone: string | null | undefined
+): { consent: T | null; otherPhone: T | null } => {
+  const valid = consents.filter((consent) => isValidFirstContactConsent(consent));
+  return {
+    consent: valid.find((consent) => isConsentForPhone(consent, primaryPhone)) ?? null,
+    otherPhone: valid.find((consent) => !isConsentForPhone(consent, primaryPhone)) ?? null,
+  };
+};
+
+/* ------------------------------------------------------------------------------------------------
+ * Legítimo interesse (leads do Margens)
+ * ---------------------------------------------------------------------------------------------- */
+
+/**
+ * Marca (`consentVersion`) dos registros de legítimo interesse gravados pela integração com o Margens
+ * (services/integrations/margens/legitimate-interest.ts). Só eles contam na checagem 3, e só com a configuração
+ * `legalBasis.legitimateInterest` ligada no tenant: o parecer jurídico cobre a abordagem dos leads que chegam do
+ * Margens. Um registro LEGITIMATE_INTEREST feito à mão pela rota de consentimentos (sempre com `recordedById`) fica só
+ * como documentação.
+ */
+export const MARGENS_LEGITIMATE_INTEREST_VERSION = 'margens:legitimate-interest:v1';
+
+type LegitimateInterestLike = Pick<
+  ContactConsent,
+  'legalBasis' | 'sourceType' | 'consentVersion' | 'recordedById' | 'phoneHash' | 'revokedAt'
+>;
+
+/** Registro de legítimo interesse gravado pela integração, ativo e preso a um telefone. */
+export const isIntegrationLegitimateInterest = (record: LegitimateInterestLike | null | undefined): boolean =>
+  Boolean(
+    record &&
+      !record.revokedAt &&
+      record.legalBasis === 'LEGITIMATE_INTEREST' &&
+      record.sourceType === 'PARTNER' &&
+      record.consentVersion === MARGENS_LEGITIMATE_INTEREST_VERSION &&
+      (record.recordedById ?? null) === null &&
+      typeof record.phoneHash === 'string' &&
+      record.phoneHash.length > 0
+  );
+
+/** Filtro Prisma dos registros que `isIntegrationLegitimateInterest` aceita (sem o telefone). */
+export const integrationLegitimateInterestWhere = (tenantId: string, contactId: string) =>
+  ({
+    tenantId,
+    contactId,
+    revokedAt: null,
+    legalBasis: 'LEGITIMATE_INTEREST',
+    sourceType: 'PARTNER',
+    consentVersion: MARGENS_LEGITIMATE_INTEREST_VERSION,
+    recordedById: null,
+  }) satisfies Prisma.ContactConsentWhereInput;
+
+/**
+ * Mesma regra de telefone do consentimento, sem a exceção dos registros antigos: o registro de legítimo interesse
+ * só vale para o telefone para o qual foi gravado, e só enquanto ele é o telefone principal do contato. `otherPhone`
+ * = há registro válido, mas para outro número (explica a recusa).
+ */
+export const pickFirstContactLegitimateInterest = <T extends LegitimateInterestLike>(
+  records: readonly T[],
+  primaryPhone: string | null | undefined
+): { record: T | null; otherPhone: T | null } => {
+  const valid = records.filter((record) => isIntegrationLegitimateInterest(record));
+  const primaryHash = fingerprintPhone(primaryPhone)?.hash ?? null;
+  return {
+    record: primaryHash ? valid.find((record) => record.phoneHash === primaryHash) ?? null : null,
+    otherPhone: valid.find((record) => record.phoneHash !== primaryHash) ?? null,
+  };
+};
+
+/** Registros de legítimo interesse da integração ativos do contato, do mais novo para o mais antigo. */
+export const listActiveLegitimateInterest = (tenantId: string, contactId: string): Promise<ContactConsent[]> =>
+  prisma.contactConsent.findMany({
+    where: integrationLegitimateInterestWhere(tenantId, contactId),
+    orderBy: { createdAt: 'desc' },
+    take: ACTIVE_CONSENT_SCAN,
+  });
+
+/** Consentimentos ativos (base CONSENT) do contato, do mais novo para o mais antigo. */
+export const listActiveConsents = (tenantId: string, contactId: string): Promise<ContactConsent[]> =>
+  prisma.contactConsent.findMany({
     where: { tenantId, contactId, revokedAt: null, legalBasis: 'CONSENT' },
     orderBy: { createdAt: 'desc' },
+    take: ACTIVE_CONSENT_SCAN,
   });
+
+/**
+ * Consentimento (base CONSENT) mais recente, não revogado e que vale para o telefone principal informado. Sem
+ * `primaryPhone`, o telefone é lido do contato.
+ */
+export const findActiveConsent = async (tenantId: string, contactId: string, primaryPhone?: string | null): Promise<ContactConsent | null> => {
+  const phone =
+    primaryPhone !== undefined
+      ? primaryPhone
+      : (await prisma.contact.findFirst({ where: { id: contactId, tenantId }, select: { primaryPhone: true } }))?.primaryPhone ?? null;
+  const consents = await listActiveConsents(tenantId, contactId);
+  return (consents ?? []).find((consent) => isConsentForPhone(consent, phone)) ?? null;
+};
 
 export const listConsents = async (tenantId: string, contactId: string): Promise<ContactConsent[]> =>
   prisma.contactConsent.findMany({ where: { tenantId, contactId }, orderBy: { createdAt: 'desc' } });
 
-/** Opt-out = revogação do consentimento (LGPD art. 8º, § 5º, e art. 18, IX). */
-export const revokeActiveConsents = async (tenantId: string, contactId: string, at: Date): Promise<number> => {
-  const result = await prisma.contactConsent.updateMany({
+/** Cliente Prisma ou transação: quem revoga dentro de uma transação passa o `tx`. */
+export type ConsentRevoker = Pick<Prisma.TransactionClient, 'contact' | 'contactPhone' | 'contactConsent'>;
+
+/**
+ * Opt-out = revogação do consentimento (LGPD art. 8º, § 5º, e art. 18, IX). Revoga TODAS as bases (consentimento e
+ * legítimo interesse): o pedido de saída é oposição ao tratamento, qualquer que seja a base.
+ */
+export const revokeActiveConsents = async (
+  tenantId: string,
+  contactId: string,
+  at: Date,
+  client: Pick<ConsentRevoker, 'contactConsent'> = prisma
+): Promise<number> => {
+  const result = await client.contactConsent.updateMany({
     where: { tenantId, contactId, revokedAt: null },
     data: { revokedAt: at },
   });
@@ -77,7 +197,7 @@ export const revokeActiveConsents = async (tenantId: string, contactId: string, 
 };
 
 /** Formas comuns em que o mesmo número aparece gravado (com/sem "+", sem DDI, celular antigo sem o nono dígito). */
-const phoneVariants = (digits: string): string[] => {
+export const phoneVariants = (digits: string): string[] => {
   const variants = new Set<string>([digits, `+${digits}`]);
   if (digits.startsWith('55')) {
     const national = digits.slice(2);
@@ -95,17 +215,22 @@ const phoneVariants = (digits: string): string[] => {
  * Opt-out registrado pelo telefone (POST /api/outreach/suppressions com OPT_OUT): revoga os consentimentos ativos
  * de todos os contatos do tenant com esse número (principal ou secundário).
  */
-export const revokeConsentsForPhone = async (tenantId: string, phone: string, at: Date): Promise<number> => {
+export const revokeConsentsForPhone = async (
+  tenantId: string,
+  phone: string,
+  at: Date,
+  client: ConsentRevoker = prisma
+): Promise<number> => {
   const fingerprint = fingerprintPhone(phone);
   if (!fingerprint) return 0;
   const variants = phoneVariants(fingerprint.digits);
   const [contacts, phones] = await Promise.all([
-    prisma.contact.findMany({ where: { tenantId, primaryPhone: { in: variants } }, select: { id: true } }),
-    prisma.contactPhone.findMany({ where: { tenantId, phoneNumber: { in: variants } }, select: { contactId: true } }),
+    client.contact.findMany({ where: { tenantId, primaryPhone: { in: variants } }, select: { id: true } }),
+    client.contactPhone.findMany({ where: { tenantId, phoneNumber: { in: variants } }, select: { contactId: true } }),
   ]);
   const contactIds = [...new Set([...(contacts ?? []).map((row) => row.id), ...(phones ?? []).map((row) => row.contactId)])];
   if (!contactIds.length) return 0;
-  const result = await prisma.contactConsent.updateMany({
+  const result = await client.contactConsent.updateMany({
     where: { tenantId, contactId: { in: contactIds }, revokedAt: null },
     data: { revokedAt: at },
   });
@@ -133,6 +258,16 @@ export const recordConsent = async ({
   });
   if (!contact) {
     throw new NotFoundError('Contact', contactId);
+  }
+
+  // O aceite é dado para um número: o registro guarda o telefone principal do momento. Um aceite (base CONSENT) sem
+  // telefone valeria para qualquer número que o contato viesse a ter — por isso não é aceito.
+  const phone = fingerprintPhone(contact.primaryPhone);
+  if (input.legalBasis === 'CONSENT' && !phone) {
+    throw new ValidationError('Cadastre o telefone do contato antes de registrar o consentimento: o aceite vale para um número.', {
+      reason: 'CONTACT_PHONE_REQUIRED',
+      errors: [{ field: 'contactId', message: 'O contato não tem telefone principal válido.' }],
+    });
   }
 
   // Reverter um opt-out exige confirmação explícita E um consentimento coletado depois do pedido de saída.
@@ -169,6 +304,8 @@ export const recordConsent = async ({
       consentVersion: input.consentVersion ?? null,
       evidenceUrl: input.evidenceUrl ?? null,
       recordedById: recordedById ?? null,
+      phoneHash: phone?.hash ?? null,
+      phoneLast4: phone?.last4 ?? null,
     },
   });
 
@@ -194,7 +331,11 @@ export const recordConsent = async ({
   return { consent, optOutCleared };
 };
 
-export const serializeConsent = (consent: ContactConsent) => ({
+/**
+ * `primaryPhone` = telefone principal atual do contato. Com ele, `validForFirstContact` já considera o número: um
+ * aceite dado para outro telefone aparece na lista, mas não libera o primeiro contato.
+ */
+export const serializeConsent = (consent: ContactConsent, primaryPhone?: string | null) => ({
   id: consent.id,
   contactId: consent.contactId,
   legalBasis: consent.legalBasis,
@@ -208,5 +349,16 @@ export const serializeConsent = (consent: ContactConsent) => ({
   createdAt: consent.createdAt.toISOString(),
   revokedAt: consent.revokedAt ? consent.revokedAt.toISOString() : null,
   active: !consent.revokedAt,
-  validForFirstContact: isValidFirstContactConsent(consent),
+  /** 4 últimos dígitos do telefone para o qual o aceite foi dado (`null` em registros antigos, sem telefone). */
+  phoneLast4: consent.phoneLast4 ?? null,
+  validForCurrentPhone:
+    primaryPhone === undefined
+      ? null
+      : consent.legalBasis === 'LEGITIMATE_INTEREST'
+        ? Boolean(consent.phoneHash) && consent.phoneHash === (fingerprintPhone(primaryPhone)?.hash ?? null)
+        : isConsentForPhone(consent, primaryPhone),
+  /** Só consentimento (base CONSENT). O legítimo interesse depende da configuração do tenant: ver a rota. */
+  validForFirstContact: isValidFirstContactConsent(consent) && (primaryPhone === undefined || isConsentForPhone(consent, primaryPhone)),
+  /** Registro de legítimo interesse gravado pela integração com o Margens (o único que a checagem 3 aceita). */
+  margensLegitimateInterest: isIntegrationLegitimateInterest(consent),
 });

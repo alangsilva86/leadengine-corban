@@ -10,6 +10,9 @@ const mocks = vi.hoisted(() => ({
       count: vi.fn(),
       groupBy: vi.fn(),
     },
+    contactVinculo: {
+      findMany: vi.fn(),
+    },
   },
   setLeadStage: vi.fn(),
 }));
@@ -65,6 +68,7 @@ describe('CRM routes — funil único do lead', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     vi.spyOn(console, 'warn').mockImplementation(() => {});
+    mocks.prisma.contactVinculo.findMany.mockResolvedValue([]);
   });
 
   describe('PATCH /api/crm/leads/:leadId/stage', () => {
@@ -88,8 +92,10 @@ describe('CRM routes — funil único do lead', () => {
           ownerName: 'Agent',
           lastActivityAt: '2027-01-02T10:00:00.000Z',
           source: 'whatsapp',
+          origin: null,
           channel: 'whatsapp',
           potentialValue: 4500,
+          lossReason: null,
           status: 'in_progress',
         },
       });
@@ -99,10 +105,44 @@ describe('CRM routes — funil único do lead', () => {
         stage: 'proposta',
         actorId: 'user-1',
         reason: 'Simulação enviada',
+        lossReason: null,
         source: 'crm',
       });
       // A busca do lead é restrita ao tenant (mesmo escopo das demais rotas do CRM).
       expect(flatten(mocks.prisma.lead.findFirst.mock.calls[0][0])).toContain('"tenantId":"tenant-1"');
+    });
+
+    it.each([
+      ['numero_errado', 'numero_errado'],
+      ['sem_margem', 'sem_margem'],
+      ['falecido', 'falecido'],
+      ['Número errado', 'numero_errado'],
+    ])('accepts the loss reason %s on perdido and passes the contract code %s', async (sent, code) => {
+      mocks.prisma.lead.findFirst
+        .mockResolvedValueOnce({ id: 'lead-1' })
+        .mockResolvedValueOnce({ ...leadRecord(), stage: 'perdido', status: 'LOST', lostReason: code });
+      mocks.setLeadStage.mockResolvedValue({ changed: true });
+
+      const response = await request(buildApp())
+        .patch('/api/crm/leads/lead-1/stage')
+        .send({ stage: 'perdido', lossReason: sent, reason: 'Atendeu outra pessoa' });
+
+      expect(response.status).toBe(200);
+      expect(response.body.data).toMatchObject({ stage: 'perdido', lossReason: code });
+      expect(mocks.setLeadStage).toHaveBeenCalledWith(
+        expect.objectContaining({ stage: 'perdido', lossReason: code, reason: 'Atendeu outra pessoa' })
+      );
+    });
+
+    it('rejects an unknown loss reason with 400 and lists the accepted codes', async () => {
+      const response = await request(buildApp()).patch('/api/crm/leads/lead-1/stage').send({ stage: 'perdido', lossReason: 'mudou_de_ideia' });
+
+      expect(response.status).toBe(400);
+      expect(response.body.error).toMatchObject({ code: 'VALIDATION_ERROR' });
+      expect(response.body.error.details.lossReasons).toEqual(
+        expect.arrayContaining(['sem_interesse', 'numero_errado', 'sem_margem', 'falecido', 'outro'])
+      );
+      expect(mocks.setLeadStage).not.toHaveBeenCalled();
     });
 
     it.each([[{ stage: 'PREPARATION' }], [{ stage: 'etapa-x' }], [{}], [{ stage: 'proposta', reason: 'x'.repeat(501) }]])(
@@ -157,6 +197,52 @@ describe('CRM routes — funil único do lead', () => {
       const where = flatten(mocks.prisma.lead.findMany.mock.calls[0][0].where);
       expect(where).toContain('"stage":{"in":["averbacao","ganho"]}');
       expect(where).not.toContain('"status"');
+    });
+
+    it('marca origin "margens" nos leads cujo contato tem vínculo do Margens, com UMA consulta para a página', async () => {
+      mocks.prisma.lead.findMany.mockResolvedValue([
+        leadRecord({ id: 'lead-1', source: 'PARTNER', contact: { id: 'contact-1', fullName: 'Pessoa Um' } }),
+        leadRecord({ id: 'lead-2', source: 'PARTNER', contact: { id: 'contact-2', fullName: 'Pessoa Dois' } }),
+        leadRecord({ id: 'lead-3', source: 'WHATSAPP', contact: { id: 'contact-3', fullName: 'Pessoa Três' } }),
+      ]);
+      mocks.prisma.lead.count.mockResolvedValue(3);
+      mocks.prisma.contactVinculo.findMany.mockResolvedValue([{ contactId: 'contact-1' }]);
+
+      const response = await request(buildApp()).get('/api/crm/leads');
+
+      expect(response.status).toBe(200);
+      expect(response.body.data.items.map((item: { id: string; source: string; origin: string | null }) => [item.id, item.source, item.origin])).toEqual([
+        ['lead-1', 'partner', 'margens'],
+        // Parceiro que não é o Margens: sem marcador.
+        ['lead-2', 'partner', null],
+        ['lead-3', 'whatsapp', null],
+      ]);
+      // Sem N+1: uma única leitura de vínculos, com todos os contatos da página, o tenant e a origem no filtro.
+      expect(mocks.prisma.contactVinculo.findMany).toHaveBeenCalledTimes(1);
+      expect(mocks.prisma.contactVinculo.findMany.mock.calls[0][0]).toEqual({
+        where: { tenantId: 'tenant-1', source: 'margens', contactId: { in: ['contact-1', 'contact-2', 'contact-3'] } },
+        select: { contactId: true },
+        distinct: ['contactId'],
+      });
+      expect(mocks.prisma.lead.findMany).toHaveBeenCalledTimes(1);
+    });
+
+    it('página vazia não consulta vínculos; o detalhe e a mudança de etapa também trazem origin', async () => {
+      mocks.prisma.lead.findMany.mockResolvedValue([]);
+      mocks.prisma.lead.count.mockResolvedValue(0);
+      const empty = await request(buildApp()).get('/api/crm/leads');
+      expect(empty.body.data.items).toEqual([]);
+      expect(mocks.prisma.contactVinculo.findMany).not.toHaveBeenCalled();
+
+      mocks.prisma.lead.findFirst.mockResolvedValue(leadRecord({ source: 'PARTNER', notes: null }));
+      mocks.prisma.contactVinculo.findMany.mockResolvedValue([{ contactId: 'contact-1' }]);
+      const detail = await request(buildApp()).get('/api/crm/leads/lead-1');
+      expect(detail.body.data).toMatchObject({ id: 'lead-1', source: 'partner', origin: 'margens' });
+
+      mocks.setLeadStage.mockResolvedValue({});
+      const moved = await request(buildApp()).patch('/api/crm/leads/lead-1/stage').send({ stage: 'proposta' });
+      expect(moved.status).toBe(200);
+      expect(moved.body.data.origin).toBe('margens');
     });
 
     it('counts open leads as stage not in (ganho, perdido)', async () => {

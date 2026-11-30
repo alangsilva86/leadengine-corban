@@ -9,6 +9,8 @@ const mocks = vi.hoisted(() => {
     },
     leadActivity: { create: vi.fn() },
     ticket: { findMany: vi.fn(), updateMany: vi.fn() },
+    // Contato sem vínculo do Margens: nada vai para a fila de retorno (coberto em margens/__tests__/feedback-*.spec.ts).
+    contactVinculo: { findMany: vi.fn(async () => []) },
   };
   return {
     tx,
@@ -126,12 +128,16 @@ describe('setLeadStage', () => {
     );
   });
 
-  it('closes the lead on ganho/perdido and stores the lost reason', async () => {
-    await setLeadStage({ tenantId: 'tenant-1', leadId: 'lead-1', stage: 'perdido', reason: 'Sem margem', source: 'inbox' });
+  it('closes the lead on ganho/perdido and stores the loss reason CODE (free text stays in the activity)', async () => {
+    await setLeadStage({ tenantId: 'tenant-1', leadId: 'lead-1', stage: 'perdido', reason: 'Cliente sumiu', lossReason: 'sem_margem', source: 'inbox' });
 
     const { data } = mocks.tx.lead.updateMany.mock.calls[0][0];
-    expect(data).toMatchObject({ stage: 'perdido', status: 'LOST', lostReason: 'Sem margem' });
+    expect(data).toMatchObject({ stage: 'perdido', status: 'LOST', lostReason: 'sem_margem' });
     expect(data.actualCloseDate).toBeInstanceOf(Date);
+    expect(mocks.tx.leadActivity.create.mock.calls[0][0].data).toMatchObject({
+      description: 'Cliente sumiu',
+      metadata: { to: 'perdido', reason: 'Cliente sumiu', lossReason: 'sem_margem' },
+    });
 
     mocks.tx.lead.updateMany.mockClear();
     await setLeadStage({ tenantId: 'tenant-1', leadId: 'lead-1', stage: 'ganho', source: 'crm' });

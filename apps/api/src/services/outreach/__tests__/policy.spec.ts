@@ -13,6 +13,13 @@ vi.mock('../../../config/logger', () => ({ logger: { info: vi.fn(), warn: vi.fn(
 
 import { evaluateSendPolicy, recordOutreachSendFailure, recordOutreachSendOutcome } from '../policy';
 import { OutreachPolicyError } from '../errors';
+import { MARGENS_LEGITIMATE_INTEREST_VERSION, revokeActiveConsents, revokeConsentsForPhone } from '../consent';
+
+const LEGAL_OPINION = 'Parecer jurídico 2026/11 — abordagem de leads do Margens';
+const LEGITIMATE_INTEREST_ON = {
+  ...ENABLED_OUTREACH,
+  legalBasis: { legitimateInterest: { enabled: true, reference: LEGAL_OPINION, enabledAt: '2026-11-20T12:00:00.000Z', enabledById: 'admin-1' } },
+};
 
 const HOUR = 3_600_000;
 const DAY = 86_400_000;
@@ -213,14 +220,101 @@ describe('primeiro contato: checagens 2–12 na ordem', () => {
 
   it('3: exige consentimento ativo com base CONSENT, origem, data e texto (422)', async () => {
     seed({ consent: false });
-    const error = await expectBlocked(evaluate(), 'MISSING_LEGAL_BASIS');
+    const error = await expectBlocked(evaluate(), 'MISSING_LEGAL_BASIS', { legitimateInterestEnabled: false });
     expect(error.status).toBe(422);
+    // Legítimo interesse registrado à mão (não é o registro da integração com o Margens) não libera, nem com a
+    // configuração ligada: ver o bloco "legítimo interesse" abaixo.
     seed({ consent: { legalBasis: 'LEGITIMATE_INTEREST' } });
     await expectBlocked(evaluate(), 'MISSING_LEGAL_BASIS');
+    seed({ outreach: LEGITIMATE_INTEREST_ON, consent: { legalBasis: 'LEGITIMATE_INTEREST', recordedById: 'user-1', phoneHash: hashOf('+5511988887777') } });
+    await expectBlocked(evaluate(), 'MISSING_LEGAL_BASIS', { legitimateInterestEnabled: true });
     seed({ consent: { revokedAt: ago(HOUR) } });
     await expectBlocked(evaluate(), 'MISSING_LEGAL_BASIS');
     seed({ consent: { consentText: '   ' } });
     await expectBlocked(evaluate(), 'MISSING_LEGAL_BASIS');
+  });
+
+  it('3: o aceite vale para o TELEFONE — consentimento com telefone registrado só libera o telefone principal atual', async () => {
+    // Aceite dado para o telefone principal: libera.
+    const db = seed({ consent: { phoneHash: hashOf('+5511988887777'), phoneLast4: '7777' } });
+    await expect(evaluate()).resolves.toMatchObject({ kind: 'FIRST_CONTACT' });
+
+    // O principal mudou (troca pelo CRM, ou o contato de um vínculo venceu e outro número assumiu): não libera mais.
+    db.contacts[0]!.primaryPhone = '+5511977776666';
+    const error = await expectBlocked(evaluate(), 'MISSING_LEGAL_BASIS', { reason: 'CONSENT_FOR_ANOTHER_PHONE', consentPhoneLast4: '7777' });
+    expect(error.status).toBe(422);
+    expect(db.events.at(-1)).toMatchObject({ type: 'BLOCKED', code: 'MISSING_LEGAL_BASIS' });
+    // O aceite não foi revogado nem apagado: só não vale para este número.
+    expect(db.consents[0]).toMatchObject({ revokedAt: null });
+
+    // Voltando ao telefone do aceite, volta a liberar; a mesma pessoa escrita de outra forma é o mesmo telefone.
+    db.contacts[0]!.primaryPhone = '11988887777';
+    await expect(evaluate()).resolves.toMatchObject({ kind: 'FIRST_CONTACT' });
+  });
+
+  it('3: um novo aceite para o telefone atual libera, mesmo havendo aceite mais recente para outro número', async () => {
+    const db = seed({ consent: { phoneHash: hashOf('+5511988887777'), phoneLast4: '7777', createdAt: ago(20 * DAY) } });
+    db.consents.push({
+      id: 'consent-2',
+      tenantId: 't1',
+      contactId: 'c1',
+      legalBasis: 'CONSENT',
+      sourceType: 'DIRECT',
+      source: 'ligação',
+      collectedAt: ago(DAY),
+      consentText: 'Aceito receber contato da ACME pelo WhatsApp.',
+      revokedAt: null,
+      createdAt: ago(DAY),
+      phoneHash: hashOf('+5511966665555'),
+      phoneLast4: '5555',
+    });
+    // Principal = 7777: vale o aceite antigo dado para ele, não o mais novo (de outro número).
+    await expect(evaluate()).resolves.toMatchObject({ kind: 'FIRST_CONTACT' });
+    db.contacts[0]!.primaryPhone = '+5511966665555';
+    await expect(evaluate()).resolves.toMatchObject({ kind: 'FIRST_CONTACT' });
+    db.contacts[0]!.primaryPhone = '+5511955554444';
+    await expectBlocked(evaluate(), 'MISSING_LEGAL_BASIS', { reason: 'CONSENT_FOR_ANOTHER_PHONE' });
+  });
+
+  it('3: consentimento antigo, sem telefone registrado, mantém o comportamento anterior (vale para o contato)', async () => {
+    const db = seed({ consent: { phoneHash: null, phoneLast4: null } });
+    await expect(evaluate()).resolves.toMatchObject({ kind: 'FIRST_CONTACT' });
+    db.contacts[0]!.primaryPhone = '+5511977776666';
+    await expect(evaluate()).resolves.toMatchObject({ kind: 'FIRST_CONTACT' });
+    // Sem nenhum consentimento, a recusa não fala em "outro telefone".
+    seed({ consent: false });
+    const error = await expectBlocked(evaluate(), 'MISSING_LEGAL_BASIS');
+    expect(error.details).not.toHaveProperty('reason');
+  });
+
+  it('0: contato vindo do Margens com o prazo vencido — aplica o vencimento e recusa se o telefone principal saiu (409)', async () => {
+    const db = seed();
+    const expireContactChannels = vi.fn(async () => ({ applied: true, primaryPhoneRemoved: true }));
+    const input = { tenantId: 't1', ticketId: 'ticket-1', contactId: 'c1', instanceId: 'i1', content: { text: GOOD_TEXT, hasMedia: false }, now: new Date() };
+
+    const error = await expectBlocked(evaluateSendPolicy(input, { brokerFetcher: brokerOk, expireContactChannels }), 'CONTACT_DATA_EXPIRED', {
+      reason: 'MARGENS_CONTACT_EXPIRED',
+    });
+    expect(error.status).toBe(409);
+    expect(expireContactChannels).toHaveBeenCalledWith({ tenantId: 't1', contactId: 'c1', now: input.now });
+    expect(db.events.at(-1)).toMatchObject({ type: 'BLOCKED', code: 'CONTACT_DATA_EXPIRED', contactId: 'c1' });
+
+    // Vencimento aplicado sem tirar o principal (telefone com conversa, ou do CRM): o envio segue as demais regras.
+    expireContactChannels.mockResolvedValue({ applied: true, primaryPhoneRemoved: false });
+    await expect(evaluateSendPolicy(input, { brokerFetcher: brokerOk, expireContactChannels })).resolves.toMatchObject({ kind: 'FIRST_CONTACT' });
+  });
+
+  it('0: a resposta dentro da janela de 24 h não passa pelo vencimento (telefone com conversa não vence)', async () => {
+    const db = seed();
+    addInbound(db, ago(2 * HOUR));
+    const expireContactChannels = vi.fn(async () => ({ applied: true, primaryPhoneRemoved: true }));
+    await expect(
+      evaluateSendPolicy(
+        { tenantId: 't1', ticketId: 'ticket-1', contactId: 'c1', instanceId: 'i1', content: { text: GOOD_TEXT, hasMedia: false }, now: new Date() },
+        { brokerFetcher: brokerOk, expireContactChannels }
+      )
+    ).resolves.toMatchObject({ kind: 'REPLY' });
+    expect(expireContactChannels).not.toHaveBeenCalled();
   });
 
   it('4: INSS exige DDB, 180 dias desde a DDB e consentimento DIRECT', async () => {
@@ -465,6 +559,128 @@ describe('reserva atômica na fase de despacho', () => {
   });
 });
 
+describe('teto diário de primeiros contatos do tenant (soma de todos os números)', () => {
+  const addInstance = (db: FakeDb, id: string, outreach: Record<string, unknown> = freshState()) =>
+    db.instances.push({ id, tenantId: 't1', brokerId: `broker-${id}`, metadata: { outreach } });
+  const addContact = (db: FakeDb, id: string) => {
+    db.contacts.push({ ...db.contacts[0]!, id, primaryPhone: `+55119${id.replace(/\D/g, '').padStart(8, '7')}` });
+    db.consents.push({ ...db.consents[0]!, id: `consent-${id}`, contactId: id });
+  };
+  /** Primeiros contatos já enviados hoje por um número (com resposta, para a saúde do número não interferir). */
+  const sentToday = (db: FakeDb, instanceId: string, count: number, startAgo = 3 * HOUR) => {
+    for (let index = 0; index < count; index += 1) {
+      const contactId = `${instanceId}-other-${index}`;
+      addEvent(db, 'FIRST_CONTACT_SENT', ago(startAgo - index * 1_000), { instanceId, contactId });
+      addInbound(db, ago(HOUR), { instanceId, contactId, ticketId: `t-${contactId}` });
+    }
+  };
+  /** Serializa o $transaction como os advisory locks (instância + tenant) fariam. */
+  const serializeTransactions = () => {
+    let chain: Promise<unknown> = Promise.resolve();
+    (state.prisma as Record<string, unknown>).$transaction = (fn: (tx: unknown) => Promise<unknown>) => {
+      const run = chain.then(() => fn(state.prisma));
+      chain = run.catch(() => undefined);
+      return run;
+    };
+  };
+
+  it('padrão 80/dia: vários números não multiplicam o volume — o número com orçamento livre é barrado pelo teto do tenant', async () => {
+    const db = seed();
+    addInstance(db, 'i2');
+    addInstance(db, 'i3');
+    sentToday(db, 'i2', 40);
+    sentToday(db, 'i3', 39);
+    // 79 no tenant, nenhum por i1: passa.
+    await expect(evaluate()).resolves.toMatchObject({ kind: 'FIRST_CONTACT' });
+
+    sentToday(db, 'i3', 1, 2 * HOUR);
+    const error = await expectBlocked(evaluate(), 'OUTREACH_TENANT_DAILY_CAP_REACHED', {
+      limit: 80,
+      used: 80,
+      resetAt: '2026-11-25T03:00:00.000Z',
+    });
+    expect(error.status).toBe(429);
+    // Código próprio registrado em OutreachEvent (não se confunde com o orçamento do número).
+    expect(db.events.filter((event) => event.type === 'BLOCKED')).toEqual([
+      expect.objectContaining({
+        code: 'OUTREACH_TENANT_DAILY_CAP_REACHED',
+        instanceId: 'i1',
+        contactId: 'c1',
+        details: expect.objectContaining({ limit: 80, used: 80, kind: 'FIRST_CONTACT', phase: 'precheck' }),
+      }),
+    ]);
+    // Respostas e reengajamento não entram no teto.
+    addInbound(db, ago(HOUR));
+    await expect(evaluate()).resolves.toMatchObject({ kind: 'REPLY' });
+  });
+
+  it('só conta o dia corrente do próprio tenant, e só FIRST_CONTACT_SENT', async () => {
+    const db = seed({ outreach: { ...ENABLED_OUTREACH, limits: { tenantDailyCap: 3 } } });
+    addInstance(db, 'i2');
+    sentToday(db, 'i2', 2);
+    addEvent(db, 'FIRST_CONTACT_SENT', ago(DAY), { instanceId: 'i2', contactId: 'ontem' });
+    addEvent(db, 'FIRST_CONTACT_SENT', ago(2 * HOUR), { instanceId: 'i9', contactId: 'outro', tenantId: 't2' });
+    addEvent(db, 'REENGAGEMENT_SENT', ago(2 * HOUR), { instanceId: 'i2', contactId: 'reengajado' });
+    addEvent(db, 'BLOCKED', ago(2 * HOUR), { instanceId: 'i2', contactId: 'bloqueado' });
+    await expect(evaluate()).resolves.toMatchObject({ kind: 'FIRST_CONTACT' });
+
+    sentToday(db, 'i2', 1, 2 * HOUR);
+    await expectBlocked(evaluate(), 'OUTREACH_TENANT_DAILY_CAP_REACHED', { limit: 3, used: 3 });
+    // No dia seguinte (fuso do tenant) o teto zera.
+    vi.setSystemTime(new Date('2026-11-25T14:00:00.000Z'));
+    await expect(evaluate()).resolves.toMatchObject({ kind: 'FIRST_CONTACT' });
+  });
+
+  it('o orçamento do número continua valendo e vem antes (checagem 10 → 10b)', async () => {
+    const db = seed({ outreach: { ...ENABLED_OUTREACH, limits: { tenantDailyCap: 20 } }, instanceOutreach: { ...freshState(), firstConnectedAt: ago(5 * DAY).toISOString() } });
+    sentToday(db, 'i1', 20);
+    await expectBlocked(evaluate(), 'OUTREACH_DAILY_CAP_REACHED', { limit: 20, used: 20 });
+  });
+
+  it('despacho: números diferentes disputando a última vaga do tenant — só um passa (mesma atomicidade da reserva por número)', async () => {
+    const db = seed({ outreach: { ...ENABLED_OUTREACH, limits: { tenantDailyCap: 5 } } });
+    addInstance(db, 'i2');
+    addInstance(db, 'i3');
+    addContact(db, 'c2');
+    sentToday(db, 'i3', 4);
+    serializeTransactions();
+
+    const results = await Promise.allSettled([
+      evaluate({ phase: 'dispatch' }),
+      evaluate({ phase: 'dispatch', contactId: 'c2', instanceId: 'i2' }),
+    ]);
+
+    expect(results.filter((result) => result.status === 'fulfilled')).toHaveLength(1);
+    const rejected = results.find((result) => result.status === 'rejected') as PromiseRejectedResult;
+    // Não é ritmo (são números diferentes): é a vaga reservada pelo outro número, ainda no transporte.
+    expect(rejected.reason).toMatchObject({ code: 'OUTREACH_TENANT_DAILY_CAP_REACHED', details: expect.objectContaining({ limit: 5, used: 5 }) });
+    expect(db.events.filter((event) => event.type === 'BLOCKED').map((event) => [event.code, (event.details as { phase: string }).phase])).toEqual([
+      ['OUTREACH_TENANT_DAILY_CAP_REACHED', 'dispatch'],
+    ]);
+  });
+
+  it('despacho: a reserva de outro número conta uma vez só — vira o FIRST_CONTACT_SENT dela, ou deixa de contar se o envio falhou', async () => {
+    const db = seed({ outreach: { ...ENABLED_OUTREACH, limits: { tenantDailyCap: 5 } } });
+    addInstance(db, 'i2');
+    addInstance(db, 'i3');
+    addContact(db, 'c2');
+    sentToday(db, 'i3', 3);
+
+    // i1 reserva a 4ª vaga; o envio ainda está no transporte.
+    await expect(evaluate({ phase: 'dispatch' })).resolves.toMatchObject({ reserved: true });
+    // O transporte aceitou: a reserva vira evento e conta UMA vez (4 de 5) — i2 ainda tem a 5ª vaga.
+    vi.setSystemTime(new Date(NOW.getTime() + 2_000));
+    addEvent(db, 'FIRST_CONTACT_SENT', new Date(), { instanceId: 'i1', contactId: 'c1' });
+    await expect(evaluate({ phase: 'dispatch', contactId: 'c2', instanceId: 'i2' })).resolves.toMatchObject({ reserved: true });
+    // Agora são 4 enviados + a reserva de i2 em andamento: i3 não passa.
+    addContact(db, 'c3');
+    await expectBlocked(evaluate({ phase: 'dispatch', contactId: 'c3', instanceId: 'i3' }), 'OUTREACH_TENANT_DAILY_CAP_REACHED', { used: 5 });
+    // O envio de i2 falhou de vez (nenhum FIRST_CONTACT_SENT): passados 5 min a reserva deixa de segurar a vaga.
+    vi.setSystemTime(new Date(NOW.getTime() + 2_000 + 5 * 60_000));
+    await expect(evaluate({ phase: 'dispatch', contactId: 'c3', instanceId: 'i3' })).resolves.toMatchObject({ reserved: true });
+  });
+});
+
 describe('depois do transporte', () => {
   it('registra FIRST_CONTACT_SENT / REENGAGEMENT_SENT e ignora respostas', async () => {
     const db = seed();
@@ -496,5 +712,160 @@ describe('depois do transporte', () => {
     expect(db.suppressions).toEqual([expect.objectContaining({ reason: 'INVALID_NUMBER', phoneHash: hashOf('+5511988887777'), phoneLast4: '7777' })]);
     await recordOutreachSendFailure({ decision: { ...decision, kind: 'REENGAGEMENT' }, errorCode: 'INVALID_TO' });
     expect(db.suppressions).toHaveLength(1);
+  });
+});
+
+describe('legítimo interesse (leads do Margens) na checagem 3', () => {
+  const PRIMARY = '+5511988887777';
+  /** Registro como o que a integração grava (services/integrations/margens/legitimate-interest.ts). */
+  const legitimateInterest = (overrides: Record<string, unknown> = {}) => ({
+    id: 'li-1',
+    tenantId: 't1',
+    contactId: 'c1',
+    legalBasis: 'LEGITIMATE_INTEREST',
+    sourceType: 'PARTNER',
+    source: 'Margens (legítimo interesse) · vínculo vin_001 · convênio Governo de Teste [conv_go] · margem lida em 24/11/2026',
+    collectedAt: ago(DAY),
+    consentText: 'Base legal: legítimo interesse (LGPD, art. 7º, IX) para o primeiro contato com lead encaminhado pelo Margens.',
+    consentVersion: MARGENS_LEGITIMATE_INTEREST_VERSION,
+    evidenceUrl: null,
+    recordedById: null,
+    phoneHash: hashOf(PRIMARY),
+    phoneLast4: '7777',
+    revokedAt: null,
+    createdAt: ago(DAY),
+    ...overrides,
+  });
+  const seedWith = ({ enabled = true, record = {} as Record<string, unknown> | null, contact = {} as Record<string, unknown> } = {}) => {
+    const db = seed({ outreach: enabled ? LEGITIMATE_INTEREST_ON : ENABLED_OUTREACH, consent: false, contact });
+    if (record) db.consents.push(legitimateInterest(record));
+    return db;
+  };
+
+  it('configuração desligada (padrão): o registro não libera e a recusa orienta a ligar a configuração', async () => {
+    const db = seedWith({ enabled: false });
+    const error = await expectBlocked(evaluate(), 'MISSING_LEGAL_BASIS', { reason: 'LEGITIMATE_INTEREST_DISABLED', legitimateInterestEnabled: false });
+    expect(error.status).toBe(422);
+    expect(error.message).toMatch(/legítimo interesse está desligada/);
+    expect(error.message).toMatch(/administrador/);
+    expect(db.events.at(-1)).toMatchObject({ type: 'BLOCKED', code: 'MISSING_LEGAL_BASIS' });
+  });
+
+  it('configuração ligada + registro preso ao telefone principal: libera o primeiro contato e diz qual base legal', async () => {
+    seedWith();
+    await expect(evaluate()).resolves.toMatchObject({
+      kind: 'FIRST_CONTACT',
+      legalBasis: { basis: 'LEGITIMATE_INTEREST', recordId: 'li-1', reference: LEGAL_OPINION },
+    });
+  });
+
+  it('o registro vale para o TELEFONE: principal trocado não libera; voltando ao telefone, volta a liberar', async () => {
+    const db = seedWith();
+    db.contacts[0]!.primaryPhone = '+5511977776666';
+    await expectBlocked(evaluate(), 'MISSING_LEGAL_BASIS', { reason: 'LEGITIMATE_INTEREST_FOR_ANOTHER_PHONE', legitimateInterestPhoneLast4: '7777' });
+    db.contacts[0]!.primaryPhone = '11988887777';
+    await expect(evaluate()).resolves.toMatchObject({ legalBasis: { basis: 'LEGITIMATE_INTEREST' } });
+    // Contato sem telefone principal: nada a liberar.
+    db.contacts[0]!.primaryPhone = null;
+    await expectBlocked(evaluate(), 'MISSING_LEGAL_BASIS');
+  });
+
+  it.each([
+    ['revogado', { revokedAt: ago(HOUR) }],
+    ['registrado à mão (com usuário)', { recordedById: 'user-1' }],
+    ['sem a marca da integração', { consentVersion: null }],
+    ['origem que não é parceiro', { sourceType: 'DIRECT' }],
+    ['sem telefone registrado', { phoneHash: null, phoneLast4: null }],
+  ])('registro %s não libera', async (_label, overrides) => {
+    seedWith({ record: overrides });
+    await expectBlocked(evaluate(), 'MISSING_LEGAL_BASIS');
+  });
+
+  it('consentimento vale antes do legítimo interesse (e o evento diz CONSENT)', async () => {
+    const db = seedWith();
+    db.consents.push({
+      id: 'consent-9',
+      tenantId: 't1',
+      contactId: 'c1',
+      legalBasis: 'CONSENT',
+      sourceType: 'DIRECT',
+      source: 'ligação',
+      collectedAt: ago(DAY),
+      consentText: 'Aceito receber contato da ACME pelo WhatsApp.',
+      revokedAt: null,
+      createdAt: ago(DAY),
+      phoneHash: hashOf(PRIMARY),
+      phoneLast4: '7777',
+    });
+    await expect(evaluate()).resolves.toMatchObject({ legalBasis: { basis: 'CONSENT', recordId: 'consent-9', reference: null } });
+  });
+
+  it('INSS continua exigindo consentimento DIRECT: o legítimo interesse não basta para beneficiário', async () => {
+    seedWith({ contact: { isInssBeneficiary: true, inssBenefitGrantedAt: ago(400 * DAY) } });
+    await expectBlocked(evaluate(), 'INSS_CONTACT_RESTRICTED', { reason: 'CONSENT_NOT_DIRECT', sourceType: null, legalBasis: 'LEGITIMATE_INTEREST' });
+    seedWith({ contact: { isInssBeneficiary: true, inssBenefitGrantedAt: null } });
+    await expectBlocked(evaluate(), 'INSS_CONTACT_RESTRICTED', { reason: 'MISSING_BENEFIT_GRANT_DATE' });
+  });
+
+  it('as demais checagens continuam iguais e na mesma ordem', async () => {
+    // 1: outreach desligado vem antes de tudo.
+    seed({ outreach: { ...LEGITIMATE_INTEREST_ON, enabled: false }, consent: false }).consents.push(legitimateInterest());
+    await expectBlocked(evaluate(), 'OUTREACH_DISABLED');
+    // 2: supressão/opt-out antes da base legal.
+    let db = seedWith();
+    db.suppressions.push({ id: 's1', tenantId: 't1', phoneHash: hashOf(PRIMARY), reason: 'OPT_OUT', createdAt: ago(DAY), expiresAt: null });
+    await expectBlocked(evaluate(), 'CONTACT_OPTED_OUT');
+    db.suppressions.splice(0, 1, { id: 's2', tenantId: 't1', phoneHash: hashOf(PRIMARY), reason: 'NAO_ME_PERTURBE', createdAt: ago(DAY), expiresAt: null });
+    await expectBlocked(evaluate(), 'CONTACT_SUPPRESSED', { reason: 'NAO_ME_PERTURBE' });
+    db.suppressions.splice(0, 1, { id: 's3', tenantId: 't1', phoneHash: hashOf(PRIMARY), reason: 'DECEASED', createdAt: ago(DAY), expiresAt: null });
+    await expectBlocked(evaluate(), 'CONTACT_SUPPRESSED', { reason: 'DECEASED' });
+    // 5: horário.
+    seedWith();
+    vi.setSystemTime(new Date('2026-11-22T14:00:00.000Z')); // domingo
+    await expectBlocked(evaluate(), 'OUTSIDE_CONTACT_HOURS');
+    vi.setSystemTime(NOW);
+    // 6: frequência.
+    db = seedWith();
+    addEvent(db, 'FIRST_CONTACT_SENT', ago(HOUR));
+    await expectBlocked(evaluate(), 'CONTACT_FOLLOW_UP_TOO_SOON');
+    // 10b: teto do tenant.
+    db = seed({ outreach: { ...LEGITIMATE_INTEREST_ON, limits: { tenantDailyCap: 1 } }, consent: false });
+    db.consents.push(legitimateInterest());
+    addEvent(db, 'FIRST_CONTACT_SENT', ago(HOUR), { instanceId: 'i2', contactId: 'c9' });
+    await expectBlocked(evaluate(), 'OUTREACH_TENANT_DAILY_CAP_REACHED');
+    // 12: conteúdo com identificação da empresa e SAIR.
+    seedWith();
+    await expectBlocked(evaluate({ content: { text: 'Oi, tudo bem? Tenho uma proposta para você.', hasMedia: false } }), 'FIRST_MESSAGE_NONCOMPLIANT');
+  });
+
+  it('o FIRST_CONTACT_SENT registra a base legal e a referência do parecer, sem dado pessoal', async () => {
+    const db = seedWith();
+    const decision = await evaluate({ phase: 'dispatch' });
+    expect(decision).toMatchObject({ reserved: true, legalBasis: { basis: 'LEGITIMATE_INTEREST' } });
+    await recordOutreachSendOutcome({ decision, messageId: 'm1' });
+    const sent = db.events.find((event) => event.type === 'FIRST_CONTACT_SENT')!;
+    expect(sent.details).toEqual({ legalBasis: 'LEGITIMATE_INTEREST', legalBasisRecordId: 'li-1', legalOpinionReference: LEGAL_OPINION });
+    expect(JSON.stringify(sent.details)).not.toMatch(/98888|7777/);
+
+    // Com consentimento: base CONSENT, sem referência de parecer.
+    const consentDb = seed();
+    const consentDecision = await evaluate({ phase: 'dispatch' });
+    await recordOutreachSendOutcome({ decision: consentDecision, messageId: 'm2' });
+    expect(consentDb.events.find((event) => event.type === 'FIRST_CONTACT_SENT')!.details).toEqual({
+      legalBasis: 'CONSENT',
+      legalBasisRecordId: 'consent-1',
+    });
+  });
+
+  it('opt-out (do contato ou do telefone) revoga também o legítimo interesse, e o envio deixa de ser liberado', async () => {
+    let db = seedWith();
+    await revokeActiveConsents('t1', 'c1', NOW);
+    expect(db.consents[0]).toMatchObject({ legalBasis: 'LEGITIMATE_INTEREST', revokedAt: NOW });
+    await expectBlocked(evaluate(), 'MISSING_LEGAL_BASIS');
+
+    db = seedWith();
+    expect(await revokeConsentsForPhone('t1', PRIMARY, NOW)).toBe(1);
+    expect(db.consents[0]).toMatchObject({ revokedAt: NOW });
+    await expectBlocked(evaluate(), 'MISSING_LEGAL_BASIS');
   });
 });

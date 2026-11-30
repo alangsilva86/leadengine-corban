@@ -58,6 +58,16 @@ export const composeDeterministicId = (
   return normalizedParts.join(':');
 };
 
+/**
+ * Documento (CPF/CNPJ) que o próprio evento informou, só dígitos, ou `null`. Mesmo critério de aceite do
+ * `sanitizeDocument` (4+ dígitos), mas SEM os fallbacks: o que sai daqui é documento de verdade e pode ser gravado no
+ * contato; o valor de fallback (telefone, id determinístico) serve só para reencontrar o contato e montar chaves.
+ */
+export const readProvidedDocument = (value?: string | null): string | null => {
+  const digits = typeof value === 'string' ? value.replace(/\D/g, '') : '';
+  return digits.length >= 4 ? digits : null;
+};
+
 export const sanitizeDocument = (
   value?: string | null,
   fallbacks: Array<string | null | undefined> = []

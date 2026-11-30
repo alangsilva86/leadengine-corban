@@ -27,6 +27,9 @@ import { tenantsRouter } from '../routes/tenants';
 import { usersRouter } from '../routes/users';
 import { outreachRouter } from '../routes/outreach';
 import { contactConsentsRouter } from '../routes/contact-consents';
+import { contactVinculosRouter } from '../routes/contact-vinculos';
+import { contactSimulationsRouter, creditSimulationsRouter } from '../routes/credit-simulations';
+import { margensCredentialsRouter, margensIntegrationRouter } from '../routes/integrations/margens';
 import { whatsappDebugRouter } from '../features/debug/routes/whatsapp-debug';
 import { isWhatsappDebugToolsEnabled } from '../config/feature-flags';
 import { errorHandler } from '../middleware/error-handler';
@@ -256,6 +259,10 @@ export const registerRouters = (app: Application, { logger, nodeEnv, debugMessag
 
   app.use('/api/auth', authRouter);
   app.use('/api/integrations', integrationWebhooksRouter);
+  // Margens: credenciais para o ADMIN do tenant (sessão de usuário) e as rotas do contrato, autenticadas pela
+  // assinatura da requisição — o tenant vem da credencial, por isso ficam fora do authMiddleware.
+  app.use('/api/integrations/margens/credentials', authMiddleware, margensCredentialsRouter);
+  app.use('/api/integrations/margens', margensIntegrationRouter);
   app.use('/api/webhooks', webhooksRouter);
   app.use('/api/lead-engine', authMiddleware, requireTenant, leadEngineRouter);
   app.use('/api/ai', authMiddleware, requireTenant, aiRouter);
@@ -283,6 +290,9 @@ export const registerRouters = (app: Application, { logger, nodeEnv, debugMessag
   app.use('/api/tickets', authMiddleware, requireTenant, ticketsRouter);
   app.use('/api/leads', authMiddleware, requireTenant, leadsRouter);
   app.use('/api/contacts', authMiddleware, contactConsentsRouter);
+  app.use('/api/contacts', authMiddleware, contactVinculosRouter);
+  app.use('/api/contacts', authMiddleware, contactSimulationsRouter);
+  app.use('/api/credit-simulations', authMiddleware, creditSimulationsRouter);
   app.use('/api/contacts', authMiddleware, contactsRouter);
   app.use('/api/outreach', authMiddleware, outreachRouter);
   app.use('/api/tasks', authMiddleware, contactTasksRouter);

@@ -29,6 +29,7 @@ import { registerDedupeKey, shouldSkipByDedupe } from '../dedupe';
 import { mapErrorForLog } from '../logging';
 import {
   pickPreferredName,
+  readProvidedDocument,
   readString,
   resolveBrokerIdFromMetadata,
   resolveDeterministicContactIdentifier,
@@ -62,6 +63,7 @@ import { ensureTicketForContact } from './ticket-service';
 import type { MessageType } from '../../../../types/tickets';
 import { processAiAutoReply } from '../../../../services/ai-auto-reply-service';
 import { handleInboundOptOut, type OptOutSendMessage } from '../../../../services/outreach/opt-out-service';
+import { emitContactReplied } from '../../../../services/integrations/margens/feedback-emitters';
 
 const resolveTimelineMessageType = (message: NormalizedInboundMessage): MessageType => {
   switch ((message as any).type) {
@@ -113,6 +115,8 @@ export const processStandardInboundEvent = async (
       readString(eventSessionId) ?? readString(metadataRecord.sessionId) ?? readString((metadataRecord as any).session_id),
     externalId: externalId ?? null,
   });
+  // `document` SEMPRE tem valor: sem documento no evento, cai num fallback derivado do telefone/ids. Serve para a
+  // atribuição de campanha, as chaves de dedupe e o BrokerLead (que exige documento) — não é o documento do contato.
   const document = sanitizeDocument(contact.document, [
     normalizedPhone,
     deterministicIdentifiers.deterministicId,
@@ -120,6 +124,8 @@ export const processStandardInboundEvent = async (
     deterministicIdentifiers.sessionId,
     instanceIdentifier,
   ]);
+  // Documento que o evento de fato informou (ou null): só este pode ser gravado em Contact.document.
+  const providedDocument = readProvidedDocument(contact.document);
   const requestId = readString((metadataRecord as any)['requestId']);
   const resolvedBrokerId = resolveBrokerIdFromMetadata(metadataRecord);
   const metadataTenantRecord = toRecord((metadataRecord as any).tenant);
@@ -484,7 +490,9 @@ export const processStandardInboundEvent = async (
   const contactRecord = await ensureContact(tenantId, {
     phone: normalizedPhone,
     name: leadName,
-    document,
+    document: providedDocument,
+    // Sem documento no evento, o fallback só ajuda a reencontrar o contato; nunca substitui um documento gravado.
+    fallbackDocument: providedDocument ? null : document,
     registrations,
     timestamp,
     avatar: resolvedAvatar ?? null,
@@ -896,6 +904,12 @@ export const processStandardInboundEvent = async (
         metadata: { requestId, ticketId, reason: 'message_persistence_failed' },
       }
     );
+  }
+
+  // Retorno para o Margens: a pessoa respondeu (só contato com vínculo de lá; no máximo um evento por contato a cada
+  // 24 h). Não lança: falha ao gravar o evento não interrompe o inbound.
+  if (persistedMessage && direction === 'INBOUND') {
+    await emitContactReplied({ tenantId, contactId: contactRecord.id, messageId: persistedMessage.id });
   }
 
   // Opt-out ("SAIR", "pare", "não quero"…): supressão + UMA confirmação, ANTES da IA (que é pulada) e ANTES de
