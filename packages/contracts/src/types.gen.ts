@@ -60,7 +60,7 @@ export interface paths {
     get: operations["getOutreachSettings"];
     /**
      * Atualiza as configurações de outreach (somente ADMIN)
-     * @description Atualização parcial. Limites (`limits`) e janelas de horário só podem ficar mais restritivos que os padrões: valores mais permissivos são recortados. Ativar exige `identity.companyName`, `cnpj` e `partnerBank`.
+     * @description Atualização parcial. Limites (`limits`) e janelas de horário só podem ficar mais restritivos que os padrões: valores mais permissivos são recortados. Ativar exige `identity.companyName`, `cnpj` e `partnerBank`. Ligar `legalBasis.legitimateInterest` exige `reference` (referência do parecer jurídico); quem e quando ligou/desligou são gravados pelo servidor e auditados em `outreach_events` (SETTINGS_CHANGED).
      */
     put: operations["updateOutreachSettings"];
   };
@@ -137,9 +137,16 @@ export interface components {
     LeadStage: "novo" | "contato" | "qualificacao" | "proposta" | "documentacao" | "averbacao" | "liquidacao" | "ganho" | "perdido" | "reciclar";
     UpdateLeadStageRequest: {
       stage: components["schemas"]["LeadStage"];
-      /** @description Motivo exibido na timeline do lead (e gravado como `lostReason` em `perdido`). */
+      /** @description Texto livre exibido na timeline do lead. Em `perdido`, sem `lossReason`, o código é lido daqui quando o texto é um código/rótulo conhecido; outro texto vira `outro`. */
       reason?: string | null;
+      /** @description Motivo de perda gravado em `lostReason` quando a etapa é `perdido`. O rótulo do código também é aceito. */
+      lossReason?: components["schemas"]["LossReasonCode"] | null;
     };
+    /**
+     * @description Motivos de perda do lead (os mesmos do contrato com o Margens).
+     * @enum {string}
+     */
+    LossReasonCode: "sem_interesse" | "orcamento" | "concorrencia" | "documentacao" | "numero_errado" | "sem_margem" | "falecido" | "outro";
     /** @description Item de `GET /api/crm/leads`. */
     CrmLeadItem: {
       id: string;
@@ -988,10 +995,10 @@ export interface components {
       };
     };
     /**
-     * @description Bloqueios da política de outreach (docs/outreach-guardrails.md). Não são falhas de conexão nem devem ser repetidos automaticamente. HTTP — 409: OUTREACH_DISABLED, CONTACT_OPTED_OUT (details.reason, details.optedOutAt; no registro de consentimento, reason OPT_OUT_REVERSAL_NOT_ACKNOWLEDGED + requiredField ou CONSENT_PREDATES_OPT_OUT), CONTACT_SUPPRESSED (details.reason = motivo da lista ou CONTACT_BLOCKED), OUTSIDE_CONTACT_HOURS (details.nextWindowAt, details.timeZone, details.closedReason), CONTACT_COOLDOWN (details.until, details.unanswered), NUMBER_TOO_NEW (details.until, details.firstConnectedAt); 422: MISSING_LEGAL_BASIS (details.required[]), INSS_CONTACT_RESTRICTED (details.reason, details.allowedFrom, details.sourceType), FIRST_MESSAGE_NONCOMPLIANT (details.missing[]); 429: CONTACT_FOLLOW_UP_TOO_SOON (details.retryAt, details.unanswered, details.followUpHours = intervalo efetivo do lembrete no tenant), OUTREACH_DAILY_CAP_REACHED (details.limit, details.used, details.resetAt, details.factors[]), OUTREACH_PACING (details.retryAt); 423: NUMBER_RESTRICTED (details.reason, details.until — null = sem previsão; details.hardStop=true no bloqueio total, que vale também para respostas); 400: OUTREACH_IDENTITY_REQUIRED (details.missing[]).
+     * @description Bloqueios da política de outreach (docs/outreach-guardrails.md). Não são falhas de conexão nem devem ser repetidos automaticamente. HTTP — 409: OUTREACH_DISABLED, CONTACT_OPTED_OUT (details.reason, details.optedOutAt; no registro de consentimento, reason OPT_OUT_REVERSAL_NOT_ACKNOWLEDGED + requiredField ou CONSENT_PREDATES_OPT_OUT), CONTACT_SUPPRESSED (details.reason = motivo da lista ou CONTACT_BLOCKED), OUTSIDE_CONTACT_HOURS (details.nextWindowAt, details.timeZone, details.closedReason), CONTACT_COOLDOWN (details.until, details.unanswered), NUMBER_TOO_NEW (details.until, details.firstConnectedAt); 422: MISSING_LEGAL_BASIS (details.required[]), INSS_CONTACT_RESTRICTED (details.reason, details.allowedFrom, details.sourceType), FIRST_MESSAGE_NONCOMPLIANT (details.missing[]); 429: CONTACT_FOLLOW_UP_TOO_SOON (details.retryAt, details.unanswered, details.followUpHours = intervalo efetivo do lembrete no tenant), OUTREACH_DAILY_CAP_REACHED (details.limit, details.used, details.resetAt, details.factors[]), OUTREACH_TENANT_DAILY_CAP_REACHED (teto do tenant, soma de todos os números: details.limit, details.used, details.resetAt), OUTREACH_PACING (details.retryAt); 423: NUMBER_RESTRICTED (details.reason, details.until — null = sem previsão; details.hardStop=true no bloqueio total, que vale também para respostas); 400: OUTREACH_IDENTITY_REQUIRED (details.missing[]).
      * @enum {string}
      */
-    OutreachErrorCode: "OUTREACH_DISABLED" | "CONTACT_OPTED_OUT" | "CONTACT_SUPPRESSED" | "MISSING_LEGAL_BASIS" | "INSS_CONTACT_RESTRICTED" | "OUTSIDE_CONTACT_HOURS" | "CONTACT_FOLLOW_UP_TOO_SOON" | "CONTACT_COOLDOWN" | "NUMBER_RESTRICTED" | "NUMBER_TOO_NEW" | "OUTREACH_DAILY_CAP_REACHED" | "OUTREACH_PACING" | "FIRST_MESSAGE_NONCOMPLIANT" | "OUTREACH_IDENTITY_REQUIRED";
+    OutreachErrorCode: "OUTREACH_DISABLED" | "CONTACT_OPTED_OUT" | "CONTACT_SUPPRESSED" | "MISSING_LEGAL_BASIS" | "INSS_CONTACT_RESTRICTED" | "OUTSIDE_CONTACT_HOURS" | "CONTACT_FOLLOW_UP_TOO_SOON" | "CONTACT_COOLDOWN" | "NUMBER_RESTRICTED" | "NUMBER_TOO_NEW" | "OUTREACH_DAILY_CAP_REACHED" | "OUTREACH_TENANT_DAILY_CAP_REACHED" | "OUTREACH_PACING" | "FIRST_MESSAGE_NONCOMPLIANT" | "OUTREACH_IDENTITY_REQUIRED";
     OutreachErrorResponse: {
       /** @enum {boolean} */
       success: false;
@@ -1017,6 +1024,11 @@ export interface components {
     OutreachLimits: {
       /** @example 80 */
       dailyCap?: number;
+      /**
+       * @description Teto diário de primeiros contatos do tenant, somando todos os números.
+       * @example 80
+       */
+      tenantDailyCap?: number;
       /** @example 20 */
       rampStart?: number;
       /** @example 10 */
@@ -1055,6 +1067,22 @@ export interface components {
       cnpj?: string | null;
       partnerBank?: string | null;
     };
+    /** @description Abordagem por legítimo interesse (LGPD art. 7º, IX) dos leads que chegam do Margens, validada por parecer jurídico da empresa. Desligada por padrão. Ligada, a checagem 3 aceita o registro de legítimo interesse que a integração grava para o telefone principal do contato; as demais checagens não mudam. */
+    OutreachLegitimateInterest: {
+      enabled: boolean;
+      /** @description Referência do parecer jurídico (obrigatória para ligar). */
+      reference: string | null;
+      /** Format: date-time */
+      enabledAt: string | null;
+      enabledById: string | null;
+      /** @description Só na resposta da API (nome do usuário, para a tela). */
+      enabledByName?: string | null;
+      /** Format: date-time */
+      disabledAt: string | null;
+      disabledById: string | null;
+      /** @description Só na resposta da API (nome do usuário, para a tela). */
+      disabledByName?: string | null;
+    };
     OutreachSettings: {
       enabled: boolean;
       identity: components["schemas"]["OutreachIdentity"];
@@ -1069,6 +1097,9 @@ export interface components {
       /** @description Variáveis: {{nome}}, {{agente}}, {{empresa}}, {{cnpj}}, {{banco}}, {{motivo}}, {{origem}}. */
       firstMessageTemplate: string;
       limits: components["schemas"]["OutreachLimits"];
+      legalBasis: {
+        legitimateInterest: components["schemas"]["OutreachLegitimateInterest"];
+      };
     };
     /** @description Atualização parcial de OutreachSettings (mesmos campos, todos opcionais). */
     OutreachSettingsUpdate: {
@@ -1083,6 +1114,12 @@ export interface components {
       optOutConfirmation?: string;
       firstMessageTemplate?: string;
       limits?: components["schemas"]["OutreachLimits"];
+      legalBasis?: {
+        legitimateInterest?: {
+          enabled?: boolean;
+          reference?: string | null;
+        };
+      };
     };
     OutreachSettingsResponse: {
       success: boolean;
@@ -1252,7 +1289,10 @@ export interface components {
       /** Format: date-time */
       revokedAt?: string | null;
       active?: boolean;
+      /** @description Só consentimento (base CONSENT). O legítimo interesse depende da configuração do tenant. */
       validForFirstContact?: boolean;
+      /** @description Registro de legítimo interesse gravado pela integração com o Margens (o único que a checagem 3 aceita). */
+      margensLegitimateInterest?: boolean;
       optOutCleared?: boolean;
     };
     ContactConsentResponse: {
@@ -1265,6 +1305,11 @@ export interface components {
         items?: components["schemas"]["ContactConsent"][];
         activeConsentId?: string | null;
         firstContactAllowedByConsent?: boolean;
+        /** @description A abordagem por legítimo interesse dos leads do Margens está ligada no tenant. */
+        legitimateInterestEnabled?: boolean;
+        /** @description Registro de legítimo interesse da integração para o telefone principal atual. */
+        activeLegitimateInterestId?: string | null;
+        firstContactAllowedByLegitimateInterest?: boolean;
         isInssBeneficiary?: boolean;
         /** Format: date-time */
         inssBenefitGrantedAt?: string | null;
@@ -1744,7 +1789,7 @@ export interface operations {
   };
   /**
    * Atualiza as configurações de outreach (somente ADMIN)
-   * @description Atualização parcial. Limites (`limits`) e janelas de horário só podem ficar mais restritivos que os padrões: valores mais permissivos são recortados. Ativar exige `identity.companyName`, `cnpj` e `partnerBank`.
+   * @description Atualização parcial. Limites (`limits`) e janelas de horário só podem ficar mais restritivos que os padrões: valores mais permissivos são recortados. Ativar exige `identity.companyName`, `cnpj` e `partnerBank`. Ligar `legalBasis.legitimateInterest` exige `reference` (referência do parecer jurídico); quem e quando ligou/desligou são gravados pelo servidor e auditados em `outreach_events` (SETTINGS_CHANGED).
    */
   updateOutreachSettings: {
     requestBody: {
@@ -1759,7 +1804,7 @@ export interface operations {
           "application/json": components["schemas"]["OutreachSettingsResponse"];
         };
       };
-      /** @description Corpo inválido (`VALIDATION_ERROR`) ou identidade incompleta ao ativar (`OUTREACH_IDENTITY_REQUIRED`). */
+      /** @description Corpo inválido (`VALIDATION_ERROR`; ao ligar o legítimo interesse sem referência, `details.reason = LEGAL_OPINION_REFERENCE_REQUIRED`) ou identidade incompleta ao ativar (`OUTREACH_IDENTITY_REQUIRED`). */
       400: {
         content: {
           "application/json": components["schemas"]["OutreachErrorResponse"];

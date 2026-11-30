@@ -566,6 +566,14 @@ export const updateContact = async ({ tenantId, contactId, payload }: UpdateCont
   const prisma = getPrismaClient();
   try {
     const record = await prisma.$transaction(async (tx) => {
+      // Óbito informado por integração: o bloqueio do contato não pode ser desfeito pela interface.
+      if (payload.isBlocked === false) {
+        const current = await tx.contact.findFirst({ where: { id: contactId, tenantId }, select: { deceasedAt: true } });
+        if (current?.deceasedAt) {
+          throw new ConflictError('Contato com óbito registrado não pode ser desbloqueado.', { code: 'CONTACT_DECEASED' });
+        }
+      }
+
       const updated = await tx.contact.update({
         where: { id: contactId, tenantId },
         data: {
@@ -902,6 +910,8 @@ export const mergeContacts = async ({ tenantId, targetId, sourceIds, preserve }:
         where: { tenantId, contactId: { in: uniqueSourceIds } },
         data: { contactId: targetId },
       }),
+      // Vínculos e margens (integração Margens) seguem o contato; sem isto a exclusão das origens os apagaria.
+      tx.contactVinculo.updateMany({ where: sourceScope, data: { contactId: targetId } }),
     ]);
 
     await tx.contact.update({
@@ -911,6 +921,8 @@ export const mergeContacts = async ({ tenantId, targetId, sourceIds, preserve }:
         notes: mergedNotes,
         document: documents[0] ?? null,
         isBlocked: target.isBlocked || sources.some(source => source.isBlocked),
+        // Óbito registrado em qualquer um dos contatos vale para o resultado.
+        deceasedAt: target.deceasedAt ?? sources.find(source => source.deceasedAt)?.deceasedAt ?? null,
       },
     });
 
@@ -963,7 +975,8 @@ export const applyBulkContactsAction = async ({
           where: { id: contact.id, tenantId },
           data: {
             ...(status ? { status: status as $Enums.ContactStatus } : {}),
-            ...(block !== undefined ? { isBlocked: block } : {}),
+            // Contato com óbito registrado continua bloqueado mesmo num desbloqueio em lote.
+            ...(block !== undefined ? { isBlocked: block || Boolean(contact.deceasedAt) } : {}),
           },
         });
 

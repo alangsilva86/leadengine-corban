@@ -1,0 +1,29 @@
+-- outreach_events: índice por tenant + tipo + data, para o teto diário de primeiros contatos do tenant (soma de
+-- todas as instâncias; ver docs/outreach-guardrails.md, regra 10b).
+--
+-- Por que uma migração só para isto: "outreach_events" já existe em produção (desde 20270301) e recebe um evento a
+-- cada envio ou bloqueio de outreach. Um CREATE INDEX comum segura as ESCRITAS da tabela enquanto o índice é
+-- construído; CONCURRENTLY constrói sem bloquear leitura nem escrita.
+--
+-- ESTE ARQUIVO PRECISA TER UM ÚNICO COMANDO, sem BEGIN/COMMIT. O PostgreSQL recusa CREATE INDEX CONCURRENTLY dentro
+-- de transação, e o Prisma envia o arquivo inteiro de uma vez: com dois ou mais comandos o servidor os trata como
+-- uma transação implícita e a migração falha ("cannot run inside a transaction block"). Com um só comando ele roda
+-- fora de transação. Não acrescente nada aqui; outra mudança vai em outra migração.
+--
+-- IF NOT EXISTS: quem já tinha aplicado a versão anterior de 20270306000100 (que criava este índice dentro da
+-- transação) fica como está.
+--
+-- Se a criação falhar no meio (deploy interrompido, deadlock, cancelamento), o PostgreSQL deixa um índice INVÁLIDO
+-- com este nome, que o IF NOT EXISTS pularia numa nova tentativa. Antes de tentar de novo:
+--   1. DROP INDEX CONCURRENTLY IF EXISTS "outreach_events_tenantId_type_createdAt_idx";
+--   2. pnpm --filter @ticketz/storage exec prisma migrate resolve --rolled-back 20270306000200_outreach_events_tenant_type_index
+--   3. rode o deploy das migrações de novo.
+-- Para conferir depois do deploy (tem de devolver `true`):
+--   SELECT indisvalid FROM pg_index WHERE indexrelid = '"outreach_events_tenantId_type_createdAt_idx"'::regclass;
+--
+-- Enquanto o índice não existe nada quebra: a contagem do teto do tenant só fica mais lenta.
+--
+-- Rollback manual (não executado): DROP INDEX CONCURRENTLY IF EXISTS "outreach_events_tenantId_type_createdAt_idx";
+-- e remova a linha desta migração de "_prisma_migrations".
+
+CREATE INDEX CONCURRENTLY IF NOT EXISTS "outreach_events_tenantId_type_createdAt_idx" ON "outreach_events"("tenantId", "type", "createdAt");

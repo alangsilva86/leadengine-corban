@@ -50,6 +50,11 @@ model Tenant {
   contactConsents     ContactConsent[]
   suppressionEntries  SuppressionEntry[]
   outreachEvents      OutreachEvent[]
+  integrationCredentials IntegrationCredential[]
+  contactVinculos        ContactVinculo[]
+  integrationFeedbackEvents IntegrationFeedbackEvent[]
+  creditRateTables          CreditRateTable[]
+  creditSimulations         CreditSimulation[]
 
   @@map("tenants")
 }
@@ -201,6 +206,9 @@ model Contact {
   isInssBeneficiary    Boolean   @default(false)
   /// Data de despacho do benefício (DDB); primeiro contato só ≥ DDB + 180 dias.
   inssBenefitGrantedAt DateTime? @db.Timestamptz(3)
+  /// Óbito informado por uma integração (Margens, `vinculo.suppressed` DECEASED). Com valor, o contato fica
+  /// bloqueado e a API não permite desbloquear.
+  deceasedAt           DateTime? @db.Timestamptz(3)
   timezone          String?
   locale            String?
   birthDate         DateTime?
@@ -228,6 +236,8 @@ model Contact {
   tasks               Task[]
   aiMemories          AiMemory[]
   consents            ContactConsent[]
+  vinculos            ContactVinculo[]
+  creditSimulations   CreditSimulation[]
 
   @@unique([tenantId, primaryPhone])
   @@unique([tenantId, primaryEmail])
@@ -667,7 +677,16 @@ model Lead {
   probability       Int?
   expectedCloseDate DateTime?
   actualCloseDate   DateTime?
+  /// Código do motivo de perda (LossReasonCode do contrato Margens: sem_interesse, numero_errado…). Linhas antigas
+  /// podem ter texto livre.
   lostReason        String?
+  /// Negócio fechado (PATCH /api/leads/:id/deal). Dinheiro em centavos inteiros (nunca Float). É daqui que saem os
+  /// valores do `deal.won` enviado ao Margens.
+  dealProduct          String?
+  dealInstallmentCents Int?
+  dealReleasedCents    Int?
+  dealTermMonths       Int?
+  dealBank             String?
   tags              String[]   @default([])
   customFields      Json       @default("{}")
   lastContactAt     DateTime?
@@ -683,6 +702,7 @@ model Lead {
   assignee         User?             @relation("LeadAssignee", fields: [userId], references: [id], onDelete: SetNull)
   activities       LeadActivity[]
   opportunities    Opportunity[]
+  creditSimulations CreditSimulation[]
 
   @@unique([tenantId, contactId], map: "leads_tenant_contact_unique")
   @@unique([tenantId, id])
@@ -914,6 +934,7 @@ enum ConsentSourceType {
   INBOUND
 }
 
+/// DECEASED: óbito informado por integração (Margens). A API não permite remover entradas com esse motivo.
 enum SuppressionReason {
   OPT_OUT
   NAO_ME_PERTURBE
@@ -921,8 +942,11 @@ enum SuppressionReason {
   MANUAL
   INVALID_NUMBER
   COMPLAINT
+  DECEASED
 }
 
+/// SETTINGS_CHANGED: mudança de configuração de outreach que precisa de trilha (ligar/desligar a abordagem por
+/// legítimo interesse, trocar a referência do parecer).
 enum OutreachEventType {
   FIRST_CONTACT_SENT
   REENGAGEMENT_SENT
@@ -933,6 +957,7 @@ enum OutreachEventType {
   RESTRICTION_DETECTED
   RESTRICTION_CLEARED
   CAP_WARNING
+  SETTINGS_CHANGED
 }
 
 /// Registro de base legal/consentimento (LGPD arts. 7º e 8º). Somente inserção; a revogação preenche revokedAt.
@@ -948,6 +973,11 @@ model ContactConsent {
   consentVersion String?
   evidenceUrl    String?
   recordedById   String?
+  /// Telefone PARA O QUAL o aceite foi dado: sha256 dos dígitos E.164 (o mesmo hash da lista de supressão) e os 4
+  /// últimos dígitos. Com valor, o consentimento só libera o primeiro contato quando esse é o telefone principal
+  /// atual do contato. NULL = registro anterior a esta regra (vale para o contato, como antes).
+  phoneHash      String?
+  phoneLast4     String?
   createdAt      DateTime          @default(now())
   revokedAt      DateTime?
 
@@ -993,7 +1023,143 @@ model OutreachEvent {
 
   @@index([tenantId, instanceId, type, createdAt])
   @@index([tenantId, contactId, createdAt])
+  /// Teto diário de primeiros contatos do tenant (soma de todas as instâncias).
+  @@index([tenantId, type, createdAt])
   @@map("outreach_events")
+}
+
+// ============================================================================
+// Integração Margens (apps/api/src/services/integrations/margens/contract.ts)
+// ============================================================================
+
+/// Credencial de integração por tenant. O tenant de uma requisição assinada vem SEMPRE daqui (keyId), nunca do corpo.
+/// O segredo HMAC fica cifrado (AES-256-GCM, chave em INTEGRATION_CREDENTIALS_ENCRYPTION_KEY) e só é devolvido na criação.
+model IntegrationCredential {
+  id               String    @id @default(cuid())
+  tenantId         String
+  /// Sistema de origem que usa a credencial (hoje só "margens").
+  provider         String    @default("margens")
+  keyId            String    @unique
+  /// v1.<iv>.<tag>.<ciphertext> em base64url (ver secret-box.ts).
+  secretCiphertext String
+  label            String
+  createdById      String?
+  createdAt        DateTime  @default(now())
+  revokedAt        DateTime?
+  revokedById      String?
+  lastUsedAt       DateTime?
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@index([tenantId, provider, createdAt])
+  @@map("integration_credentials")
+}
+
+/// Vínculo funcional (matrícula × convênio) de um contato, recebido de um sistema externo. O CPF completo nunca é
+/// gravado: só a máscara e a `personKey` (HMAC do CPF calculado na origem), que liga os vínculos da mesma pessoa.
+model ContactVinculo {
+  id                 String    @id @default(cuid())
+  tenantId           String
+  contactId          String
+  /// Sistema de origem ("margens").
+  source             String    @default("margens")
+  /// Id opaco e estável do vínculo na origem.
+  externalId         String
+  convenioId         String
+  convenioName       String
+  orgSeen            String
+  matricula          String
+  nameSeen           String
+  cpfMasked          String?
+  personKey          String?
+  bondType           String?
+  situation          String?
+  admissionDate      DateTime? @db.Date
+  lotacao            String?
+  /// Leitura mais recente entre as margens: é a data que define o frescor.
+  observedAt         DateTime  @db.Timestamptz(3)
+  /// Último encaminhamento (`vinculo.handoff`) recebido.
+  handedOffAt        DateTime? @db.Timestamptz(3)
+  /// Proveniência do contato enriquecido: fonte, quando foi obtido, até quando vale e quando venceu de fato.
+  contactsSource     String?
+  contactsEnrichedAt DateTime? @db.Timestamptz(3)
+  contactsExpiresAt  DateTime? @db.Timestamptz(3)
+  contactsExpiredAt  DateTime? @db.Timestamptz(3)
+  /// Marca de supressão vinda da origem ("DO_NOT_CONTACT" | "DECEASED"). Não é desfeita por novos eventos.
+  suppressedAt       DateTime? @db.Timestamptz(3)
+  suppressionReason  String?
+  /// Pedido de nova leitura de margem feito pelo atendente (vira `margin.refresh_requested` na fila de retorno).
+  /// É limpo quando chega um `vinculo.margin_updated` mais novo.
+  refreshRequestedAt DateTime? @db.Timestamptz(3)
+  /// Trilha: quem encaminhou, abordagem e o destino de cada telefone/e-mail recebido (ver provenance.ts).
+  metadata           Json      @default("{}")
+  createdAt          DateTime  @default(now())
+  updatedAt          DateTime  @updatedAt
+
+  tenant  Tenant                 @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  contact Contact                @relation(fields: [contactId], references: [id], onDelete: Cascade)
+  margins ContactVinculoMargin[]
+  creditSimulations CreditSimulation[]
+
+  @@unique([tenantId, source, externalId])
+  @@index([tenantId, personKey])
+  @@index([tenantId, contactId])
+  /// Rotina periódica do vencimento do contato (contact-expiry.ts).
+  @@index([contactsExpiresAt])
+  @@map("contact_vinculos")
+}
+
+/// Margem vigente de um vínculo por produto. Valores em centavos inteiros (nunca Float); NULL = o portal não exibiu.
+model ContactVinculoMargin {
+  id              String   @id @default(cuid())
+  tenantId        String
+  vinculoId       String
+  product         String
+  totalCents      Int?
+  reservedCents   Int?
+  availableCents  Int?
+  availability    String
+  /// Competência AAAA-MM.
+  referencePeriod String?
+  observedAt      DateTime @db.Timestamptz(3)
+  /// scheme://host do portal de origem.
+  sourceOrigin    String
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  vinculo ContactVinculo @relation(fields: [vinculoId], references: [id], onDelete: Cascade)
+
+  @@unique([vinculoId, product])
+  @@index([tenantId, vinculoId])
+  @@map("contact_vinculo_margins")
+}
+
+/// Fila de retorno LeadEngine → Margens (GET /api/integrations/margens/feedback). `seq` é o cursor crescente por
+/// tenant e nasce nulo: a leitura da fila o atribui, sob lock por tenant, só a linhas já confirmadas — por isso uma
+/// linha confirmada fora de ordem nunca fica atrás do cursor de quem já leu. `payload` é o `data` do contrato (com
+/// `vinculoIds`) e não leva nome, CPF nem telefone (no máximo `phoneLast4`).
+model IntegrationFeedbackEvent {
+  /// Id estável do evento (UUID): é o `id` do envelope, pelo qual o Margens deduplica.
+  id         String   @id
+  tenantId   String
+  provider   String   @default("margens")
+  seq        BigInt?
+  type       String
+  payload    Json
+  /// Interno (limite de um `contact.replied` por contato a cada 24 h). Não sai na resposta.
+  contactId  String?
+  /// Interno: referência do fato de origem (mensagem, atividade do lead…) para a emissão ser idempotente.
+  ref        String?
+  /// Quando o fato aconteceu no LeadEngine.
+  occurredAt DateTime @db.Timestamptz(3)
+  createdAt  DateTime @default(now())
+
+  tenant Tenant @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@unique([tenantId, provider, seq])
+  @@unique([tenantId, provider, type, ref])
+  @@index([tenantId, contactId, type, occurredAt])
+  @@map("integration_feedback_events")
 }
 
 // ============================================================================
@@ -1003,6 +1169,75 @@ model OutreachEvent {
 // ============================================================================
 // Enums
 // ============================================================================
+
+/// Tabela de taxa do tenant para a simulação de crédito (mantida pelo ADMIN; sem integração com banco).
+/// Taxa mensal em pontos-base (1,80% a.m. = 180); prazo em meses.
+model CreditRateTable {
+  id             String   @id @default(cuid())
+  tenantId       String
+  name           String
+  bank           String?
+  monthlyRateBps Int
+  minTermMonths  Int
+  maxTermMonths  Int
+  isActive       Boolean  @default(true)
+  createdById    String?
+  updatedById    String?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  tenant      Tenant             @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  simulations CreditSimulation[]
+
+  @@unique([tenantId, name])
+  @@map("credit_rate_tables")
+}
+
+/// Simulação de crédito consignado de um vínculo e de um produto (Tabela Price; ver
+/// packages/contracts/src/credit-simulation.ts). IMUTÁVEL depois de criada: nova simulação = novo registro (um
+/// gatilho no banco recusa UPDATE; só as FKs opcionais podem ser anuladas quando o lead ou a tabela são apagados).
+/// Dinheiro em centavos inteiros (nunca Float). Guarda a margem e a data da leitura usadas.
+model CreditSimulation {
+  id                   String   @id @default(cuid())
+  tenantId             String
+  contactId            String
+  vinculoId            String
+  leadId               String?
+  /// MarginProduct do contrato Margens (nesta versão só PAYROLL_LOAN é simulado).
+  product              String
+  installmentCents     Int
+  termMonths           Int
+  monthlyRateBps       Int
+  releasedCents        Int
+  totalPaidCents       Int
+  totalInterestCents   Int
+  /// Margem livre do produto e a data da leitura no portal usadas nesta simulação.
+  marginAvailableCents Int
+  marginObservedAt     DateTime @db.Timestamptz(3)
+  /// A margem tinha sido lida há mais de 30 dias quando a simulação foi feita.
+  marginStale          Boolean  @default(false)
+  rateTableId          String?
+  /// Cópia do nome da tabela e do banco no momento da simulação (a tabela pode mudar ou ser apagada depois).
+  rateTableName        String?
+  bank                 String?
+  /// Autor: id do usuário (sem FK, como nas demais trilhas) e o nome dele no momento.
+  createdById          String?
+  createdByName        String
+  createdAt            DateTime @default(now())
+
+  tenant    Tenant           @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+  contact   Contact          @relation(fields: [contactId], references: [id], onDelete: Cascade)
+  vinculo   ContactVinculo   @relation(fields: [vinculoId], references: [id], onDelete: Cascade)
+  lead      Lead?            @relation(fields: [leadId], references: [id], onDelete: SetNull)
+  rateTable CreditRateTable? @relation(fields: [rateTableId], references: [id], onDelete: SetNull)
+
+  @@index([tenantId, contactId, createdAt])
+  @@index([tenantId, vinculoId, createdAt])
+  /// Para as FKs opcionais (ON DELETE SET NULL) não varrerem a tabela quando um lead ou uma tabela é apagado.
+  @@index([leadId])
+  @@index([rateTableId])
+  @@map("credit_simulations")
+}
 
 enum ContactStatus {
   ACTIVE

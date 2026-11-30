@@ -505,6 +505,8 @@ paths:
       description: >-
         Atualização parcial. Limites (`limits`) e janelas de horário só podem ficar mais restritivos que os padrões:
         valores mais permissivos são recortados. Ativar exige `identity.companyName`, `cnpj` e `partnerBank`.
+        Ligar `legalBasis.legitimateInterest` exige `reference` (referência do parecer jurídico); quem e quando
+        ligou/desligou são gravados pelo servidor e auditados em `outreach_events` (SETTINGS_CHANGED).
       tags: [outreach]
       requestBody:
         required: true
@@ -520,7 +522,10 @@ paths:
               schema:
                 $ref: '#/components/schemas/OutreachSettingsResponse'
         '400':
-          description: Corpo inválido (`VALIDATION_ERROR`) ou identidade incompleta ao ativar (`OUTREACH_IDENTITY_REQUIRED`).
+          description: >-
+            Corpo inválido (`VALIDATION_ERROR`; ao ligar o legítimo interesse sem referência,
+            `details.reason = LEGAL_OPINION_REFERENCE_REQUIRED`) ou identidade incompleta ao ativar
+            (`OUTREACH_IDENTITY_REQUIRED`).
           content:
             application/json:
               schema:
@@ -904,8 +909,19 @@ components:
           type: string
           maxLength: 500
           nullable: true
-          description: Motivo exibido na timeline do lead (e gravado como `lostReason` em `perdido`).
+          description: >-
+            Texto livre exibido na timeline do lead. Em `perdido`, sem `lossReason`, o código é lido daqui quando o
+            texto é um código/rótulo conhecido; outro texto vira `outro`.
+        lossReason:
+          allOf:
+            - $ref: '#/components/schemas/LossReasonCode'
+          nullable: true
+          description: Motivo de perda gravado em `lostReason` quando a etapa é `perdido`. O rótulo do código também é aceito.
       additionalProperties: false
+    LossReasonCode:
+      type: string
+      description: Motivos de perda do lead (os mesmos do contrato com o Margens).
+      enum: [sem_interesse, orcamento, concorrencia, documentacao, numero_errado, sem_margem, falecido, outro]
     CrmLeadItem:
       type: object
       description: Item de `GET /api/crm/leads`.
@@ -2736,7 +2752,8 @@ components:
         details.sourceType), FIRST_MESSAGE_NONCOMPLIANT (details.missing[]); 429: CONTACT_FOLLOW_UP_TOO_SOON
         (details.retryAt, details.unanswered, details.followUpHours = intervalo efetivo do lembrete no tenant),
         OUTREACH_DAILY_CAP_REACHED (details.limit, details.used,
-        details.resetAt, details.factors[]), OUTREACH_PACING (details.retryAt); 423: NUMBER_RESTRICTED
+        details.resetAt, details.factors[]), OUTREACH_TENANT_DAILY_CAP_REACHED (teto do tenant, soma de todos os
+        números: details.limit, details.used, details.resetAt), OUTREACH_PACING (details.retryAt); 423: NUMBER_RESTRICTED
         (details.reason, details.until — null = sem previsão; details.hardStop=true no bloqueio total, que vale também
         para respostas); 400: OUTREACH_IDENTITY_REQUIRED (details.missing[]).
       enum:
@@ -2751,6 +2768,7 @@ components:
         - NUMBER_RESTRICTED
         - NUMBER_TOO_NEW
         - OUTREACH_DAILY_CAP_REACHED
+        - OUTREACH_TENANT_DAILY_CAP_REACHED
         - OUTREACH_PACING
         - FIRST_MESSAGE_NONCOMPLIANT
         - OUTREACH_IDENTITY_REQUIRED
@@ -2792,6 +2810,10 @@ components:
       properties:
         dailyCap:
           type: number
+          example: 80
+        tenantDailyCap:
+          type: number
+          description: Teto diário de primeiros contatos do tenant, somando todos os números.
           example: 80
         rampStart:
           type: number
@@ -2855,9 +2877,46 @@ components:
           type: string
           nullable: true
       additionalProperties: false
+    OutreachLegitimateInterest:
+      type: object
+      description: >-
+        Abordagem por legítimo interesse (LGPD art. 7º, IX) dos leads que chegam do Margens, validada por parecer
+        jurídico da empresa. Desligada por padrão. Ligada, a checagem 3 aceita o registro de legítimo interesse que a
+        integração grava para o telefone principal do contato; as demais checagens não mudam.
+      required: [enabled, reference, enabledAt, enabledById, disabledAt, disabledById]
+      properties:
+        enabled:
+          type: boolean
+        reference:
+          type: string
+          nullable: true
+          maxLength: 300
+          description: Referência do parecer jurídico (obrigatória para ligar).
+        enabledAt:
+          type: string
+          format: date-time
+          nullable: true
+        enabledById:
+          type: string
+          nullable: true
+        enabledByName:
+          type: string
+          nullable: true
+          description: Só na resposta da API (nome do usuário, para a tela).
+        disabledAt:
+          type: string
+          format: date-time
+          nullable: true
+        disabledById:
+          type: string
+          nullable: true
+        disabledByName:
+          type: string
+          nullable: true
+          description: Só na resposta da API (nome do usuário, para a tela).
     OutreachSettings:
       type: object
-      required: [enabled, identity, timezone, contactHours, extraClosedDates, optOutConfirmation, firstMessageTemplate, limits]
+      required: [enabled, identity, timezone, contactHours, extraClosedDates, optOutConfirmation, firstMessageTemplate, limits, legalBasis]
       properties:
         enabled:
           type: boolean
@@ -2887,6 +2946,12 @@ components:
           description: 'Variáveis: {{nome}}, {{agente}}, {{empresa}}, {{cnpj}}, {{banco}}, {{motivo}}, {{origem}}.'
         limits:
           $ref: '#/components/schemas/OutreachLimits'
+        legalBasis:
+          type: object
+          required: [legitimateInterest]
+          properties:
+            legitimateInterest:
+              $ref: '#/components/schemas/OutreachLegitimateInterest'
     OutreachSettingsUpdate:
       type: object
       description: Atualização parcial de OutreachSettings (mesmos campos, todos opcionais).
@@ -2918,6 +2983,20 @@ components:
           type: string
         limits:
           $ref: '#/components/schemas/OutreachLimits'
+        legalBasis:
+          type: object
+          properties:
+            legitimateInterest:
+              type: object
+              properties:
+                enabled:
+                  type: boolean
+                reference:
+                  type: string
+                  nullable: true
+                  maxLength: 300
+              additionalProperties: false
+          additionalProperties: false
       additionalProperties: false
     OutreachSettingsResponse:
       type: object
@@ -3249,6 +3328,10 @@ components:
           type: boolean
         validForFirstContact:
           type: boolean
+          description: Só consentimento (base CONSENT). O legítimo interesse depende da configuração do tenant.
+        margensLegitimateInterest:
+          type: boolean
+          description: Registro de legítimo interesse gravado pela integração com o Margens (o único que a checagem 3 aceita).
         optOutCleared:
           type: boolean
     ContactConsentResponse:
@@ -3276,6 +3359,15 @@ components:
               type: string
               nullable: true
             firstContactAllowedByConsent:
+              type: boolean
+            legitimateInterestEnabled:
+              type: boolean
+              description: A abordagem por legítimo interesse dos leads do Margens está ligada no tenant.
+            activeLegitimateInterestId:
+              type: string
+              nullable: true
+              description: Registro de legítimo interesse da integração para o telefone principal atual.
+            firstContactAllowedByLegitimateInterest:
               type: boolean
             isInssBeneficiary:
               type: boolean
