@@ -8,7 +8,14 @@ const MAX_RETRY_ATTEMPTS = 3;
 const RETRYABLE_STATUS = new Set([502, 503, 504]);
 const RETRYABLE_CODES = new Set(['BROKER_ERROR', 'BROKER_TIMEOUT', 'RATE_LIMITED']);
 // Recusas definitivas de mídia (API ou broker): repetir o mesmo pedido dá o mesmo resultado; quem atende anexa de novo.
-const NON_RETRYABLE_CODES = new Set(['MEDIA_URL_NOT_ALLOWED', 'MEDIA_TOO_LARGE', 'MEDIA_FETCH_FAILED']);
+// Messenger/Instagram: janela fechada (409) e recusa da Meta (502, com `issue`) também não se resolvem repetindo.
+const NON_RETRYABLE_CODES = new Set([
+  'MEDIA_URL_NOT_ALLOWED',
+  'MEDIA_TOO_LARGE',
+  'MEDIA_FETCH_FAILED',
+  'META_WINDOW_CLOSED',
+  'META_SEND_FAILED',
+]);
 // Bloqueios da Proteção do WhatsApp (OUTSIDE_CONTACT_HOURS, OUTREACH_PACING…) nunca são repetidos:
 // a API recusou de propósito e repetir só piora a reputação do número.
 const isNeverRetried = (code) => isOutreachErrorCode(code) || NON_RETRYABLE_CODES.has(code);

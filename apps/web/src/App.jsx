@@ -28,6 +28,9 @@ const ContactsModule = lazy(() => import('./features/contacts/ContactsModule.jsx
 const CrmModule = lazy(() => import('./features/crm/CrmModule.jsx'));
 const Dashboard = lazy(() => import('./components/Dashboard.jsx'));
 const WhatsAppConnect = lazy(() => import('./features/whatsapp/connect/index'));
+const ChannelsHub = lazy(() => import('./features/meta/hub/ChannelsHub'));
+const MetaChannelsPage = lazy(() => import('./features/meta/pages/MetaChannelsPage'));
+const LeadAdsPage = lazy(() => import('./features/meta/pages/LeadAdsPage'));
 const WhatsAppCampaigns = lazy(() => import('./features/whatsapp/campaigns/index'));
 const ChatCommandCenter = lazy(() => import('./features/chat/containers/ChatCommandCenterContainer.tsx'));
 const Settings = lazy(() => import('./components/Settings.jsx'));
@@ -215,12 +218,23 @@ const router = createBrowserRouter([
           page('inbox', <ChatCommandCenter />),
           page('contacts/*', <ContactsModule />),
           page('crm/*', <CrmModule />),
-          page(
-            'channels',
-            <RequirePage pageId="channels">
-              <WhatsAppConnect />
-            </RequirePage>,
-          ),
+          {
+            // Hub de Canais: WhatsApp (/channels), Facebook e Instagram (/channels/meta), Formulários de anúncio.
+            path: 'channels',
+            element: (
+              <RequirePage pageId="channels">
+                <ChannelsHub />
+              </RequirePage>
+            ),
+            errorElement: <RouteErrorBoundary />,
+            children: [
+              { index: true, element: <WhatsAppConnect />, errorElement: <RouteErrorBoundary /> },
+              { path: 'meta', element: <MetaChannelsPage />, errorElement: <RouteErrorBoundary /> },
+              { path: 'lead-ads', element: <LeadAdsPage />, errorElement: <RouteErrorBoundary /> },
+              { path: 'whatsapp', element: <Navigate to="/channels" replace /> },
+              { path: '*', element: <Navigate to="/channels" replace /> },
+            ],
+          },
           page(
             'routing-rules',
             <RequirePage pageId="campaigns">

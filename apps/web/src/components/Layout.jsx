@@ -55,6 +55,8 @@ const SUBPAGE_LABELS = [
   [/^\/crm\/opportunities/, 'Oportunidades'],
   [/^\/crm\/leads\//, 'Lead'],
   [/^\/contacts\/[^/]+/, 'Detalhes do contato'],
+  [/^\/channels\/meta/, 'Facebook e Instagram'],
+  [/^\/channels\/lead-ads/, 'Formulários de anúncio'],
   [/^\/settings\/company/, 'Empresa'],
   [/^\/settings\/users/, 'Equipe'],
   [/^\/settings\/queues/, 'Filas'],

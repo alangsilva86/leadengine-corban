@@ -70,6 +70,22 @@ describe('useSendMessage', () => {
     expect(caught.payload.error).toMatchObject({ code, details });
   });
 
+  it.each([
+    [409, 'META_WINDOW_CLOSED', {}],
+    [502, 'META_SEND_FAILED', { issue: { code: 'TOKEN_INVALID', title: 'Conexão expirada', action: 'Reconecte a Página.' } }],
+  ])('never retries Messenger/Instagram send errors (%s %s)', async (status, code, details) => {
+    apiPostMock.mockRejectedValue(apiError(status, code, details));
+    const { result } = renderHook(() => useSendMessage({ fallbackTicketId: 't-ig' }), { wrapper });
+
+    let caught = null;
+    await act(async () => {
+      caught = await result.current.mutateAsync({ content: 'Olá' }).catch((error) => error);
+    });
+
+    expect(apiPostMock).toHaveBeenCalledTimes(1);
+    expect(caught.payload.error).toMatchObject({ code, details });
+  });
+
   it('never retries media errors returned in the response body', async () => {
     apiPostMock.mockResolvedValue({ error: { code: 'MEDIA_FETCH_FAILED', status: 424, details: { reason: 'EMPTY_BODY' } } });
     const { result } = renderHook(() => useSendMessage({ fallbackTicketId: 't-1' }), { wrapper });

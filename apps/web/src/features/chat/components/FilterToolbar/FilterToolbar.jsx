@@ -15,6 +15,7 @@ const DEFAULT_FILTERS = {
   productType: null,
   strategy: null,
   stage: null,
+  channel: null,
 };
 
 const ALL_OPTION_VALUE = '__all__';
@@ -43,8 +44,10 @@ const QUICK_FILTER_CHIPS = [
 ];
 
 /** Configuração única dos filtros do popover (antes eram 8 blocos copiados). */
-const buildFilterConfig = ({ instanceOptions, campaignOptions, productTypeOptions, strategyOptions }) => [
+const buildFilterConfig = ({ instanceOptions, campaignOptions, productTypeOptions, strategyOptions, channelOptions }) => [
   { id: 'state', label: 'Status', options: STATE_OPTIONS, required: true },
+  // Só aparece quando a empresa usa Messenger/Instagram (o container manda as opções).
+  { id: 'channel', label: 'Canal', options: channelOptions, allLabel: 'Todos os canais' },
   { id: 'stage', label: 'Etapa do lead', options: STAGE_OPTIONS, allLabel: 'Todas as etapas' },
   { id: 'instanceId', label: 'Número', options: instanceOptions, allLabel: 'Todos os números' },
   { id: 'campaignId', label: 'Regra de roteamento', options: campaignOptions, allLabel: 'Todas as regras' },
@@ -101,15 +104,16 @@ const FilterToolbar = ({
   campaignOptions = [],
   productTypeOptions = [],
   strategyOptions = [],
+  channelOptions = [],
 }) => {
   const [filtersOpen, setFiltersOpen] = useState(false);
 
   const filterConfig = useMemo(
     () =>
-      buildFilterConfig({ instanceOptions, campaignOptions, productTypeOptions, strategyOptions }).filter(
+      buildFilterConfig({ instanceOptions, campaignOptions, productTypeOptions, strategyOptions, channelOptions }).filter(
         (config) => config.required || config.options.length > 0 || filters?.[config.id],
       ),
-    [campaignOptions, filters, instanceOptions, productTypeOptions, strategyOptions],
+    [campaignOptions, channelOptions, filters, instanceOptions, productTypeOptions, strategyOptions],
   );
 
   const activeFilters = useMemo(

@@ -28,6 +28,7 @@ import {
   resolveWaitingState,
   resolveWindowState,
 } from './utils/presentation.js';
+import { resolveMetaChannel, resolveMetaContactHandle, resolveMetaViaLabel } from '../../utils/metaChannel.js';
 
 /**
  * Uma única ação principal, pelo estado da conversa:
@@ -95,6 +96,8 @@ const ConversationHeader = ({
   // Não contatar / óbito (vínculos do Margens): tira ligação, SMS e o atalho de enviar modelo.
   contactRestriction = null,
   contactBlocked = false,
+  // Página/conta do Instagram da conversa (Messenger/Instagram), para o "via @conta".
+  metaAsset = null,
   className,
 }) => {
   const [activeDialog, setActiveDialog] = useState(null);
@@ -118,6 +121,9 @@ const ConversationHeader = ({
   const rawPhone = identity.rawPhone ?? ticket?.contact?.phone ?? ticket?.metadata?.contactPhone ?? null;
   const instanceId = resolveTicketInstanceId(ticket);
   const whatsapp = isWhatsAppTicket(ticket);
+  const metaChannel = resolveMetaChannel(ticket);
+  const metaContactHandle = useMemo(() => resolveMetaContactHandle(ticket), [ticket]);
+  const metaViaLabel = useMemo(() => resolveMetaViaLabel(ticket, metaAsset), [metaAsset, ticket]);
   const contactId = ticket?.contact?.id ?? ticket?.contactId ?? null;
   const shortId = useMemo(() => {
     const identifier = ticket?.id ?? null;
@@ -127,7 +133,9 @@ const ConversationHeader = ({
   }, [ticket?.id]);
 
   const assignee = useMemo(() => resolveTicketAssignee(ticket, currentUser), [currentUser, ticket]);
-  const windowState = useMemo(() => resolveWindowState(ticket, now), [now, ticket]);
+  // A janela de 24 h do WhatsApp (e o atalho "Enviar modelo") não vale no Messenger/Instagram: lá a janela aparece
+  // no composer.
+  const windowState = useMemo(() => (metaChannel ? null : resolveWindowState(ticket, now)), [metaChannel, now, ticket]);
   const waiting = useMemo(() => resolveWaitingState(ticket, now), [now, ticket]);
 
   const phoneAction = usePhoneActions(rawPhone, {
@@ -266,8 +274,9 @@ const ConversationHeader = ({
     windowState,
     stage,
     canAssign: typeof onAssign === 'function',
-    canTakeOver: typeof onTakeOver === 'function',
-    canOpenTemplates: typeof onOpenTemplates === 'function' && !contactBlocked,
+    // Respostas automáticas da IA não rodam no Messenger/Instagram: não há o que "assumir da IA".
+    canTakeOver: typeof onTakeOver === 'function' && !metaChannel,
+    canOpenTemplates: typeof onOpenTemplates === 'function' && !contactBlocked && !metaChannel,
   });
 
   const handlePrimaryAction = useCallback(
@@ -325,6 +334,9 @@ const ConversationHeader = ({
         phone={identity.displayPhone ?? null}
         instanceId={instanceId}
         isWhatsApp={whatsapp}
+        metaChannel={metaChannel}
+        contactHandle={metaContactHandle}
+        viaLabel={metaViaLabel}
         typingLabel={typingLabel}
         onBack={onBack}
       />

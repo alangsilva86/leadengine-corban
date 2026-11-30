@@ -12,7 +12,8 @@ export type NavigationRouteDefinition = {
 
 /**
  * Fonte única das páginas do app. URLs antigas continuam funcionando (ver redirects em App.jsx).
- * Glossário: "Inbox" = conversas de WhatsApp; "Canais" = números conectados; "Empresa" = organização.
+ * Glossário: "Inbox" = conversas (WhatsApp, Messenger e Instagram); "Canais" = WhatsApp, Facebook/Instagram e
+ * formulários de anúncio conectados; "Empresa" = organização.
  */
 export const NAVIGATION_PAGES = {
   inbox: { id: 'inbox', label: 'Inbox', title: 'Inbox', path: '/inbox' },
@@ -45,6 +46,15 @@ export const NAVIGATION_PAGES = {
   },
   whatsapp: { id: 'whatsapp', label: 'Conectar WhatsApp', title: 'Canais', path: '/channels' },
 } as const satisfies Record<string, NavigationRouteDefinition>;
+
+/** Abas do hub de Canais (/channels). A primeira é a página atual do WhatsApp. */
+export const CHANNEL_HUB_TABS = [
+  { id: 'whatsapp', label: 'WhatsApp', path: '/channels' },
+  { id: 'meta', label: 'Facebook e Instagram', path: '/channels/meta' },
+  { id: 'lead-ads', label: 'Formulários de anúncio', path: '/channels/lead-ads' },
+] as const;
+
+export type ChannelHubTabId = (typeof CHANNEL_HUB_TABS)[number]['id'];
 
 export type NavigationPageId = (typeof NAVIGATION_PAGES)[keyof typeof NAVIGATION_PAGES]['id'];
 

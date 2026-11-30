@@ -1,5 +1,5 @@
 import { forwardRef, useCallback, useEffect, useId, useImperativeHandle, useMemo, useRef, useState } from 'react';
-import { AlertCircle, Ban, Bot, FileText, Loader2, Lock, PlugZap, RotateCcw, Send, ShieldAlert, Unplug } from 'lucide-react';
+import { AlertCircle, Ban, Bot, FileText, Loader2, Lock, MessageCircle, MessageSquareOff, PlugZap, RotateCcw, Send, ShieldAlert, Unplug } from 'lucide-react';
 import { Button } from '@/components/ui/button.jsx';
 import { useMediaQuery } from '@/hooks/use-media-query.js';
 import { cn } from '@/lib/utils.js';
@@ -12,7 +12,9 @@ import InstanceSelector from './composer/InstanceSelector.jsx';
 import SlashPalette from './composer/SlashPalette.jsx';
 import TeammatesPresence from './composer/TeammatesPresence.jsx';
 import useComposerState, { ACCEPTED_FILE_TYPES } from './composer/useComposerState.js';
+import MetaWindowIndicator from './meta/MetaWindowIndicator.jsx';
 import { fillTemplatePlaceholders, getFirstName, WINDOW_CLOSED_NOTICE } from './utils/presentation.js';
+import { META_WINDOW_CLOSED, metaWindowClosedText } from '../../utils/metaChannel.js';
 
 const MODES = [
   { value: 'reply', label: 'Responder' },
@@ -63,9 +65,12 @@ const SendNotice = ({ notice }) => {
       </Button>
     );
   } else if (notice.actionLabel && notice.actionHref) {
+    const external = /^https?:\/\//i.test(notice.actionHref);
     action = (
       <Button asChild type="button" size="xs" variant="outline">
-        <a href={notice.actionHref}>{notice.actionLabel}</a>
+        <a href={notice.actionHref} {...(external ? { target: '_blank', rel: 'noreferrer noopener' } : {})}>
+          {notice.actionLabel}
+        </a>
       </Button>
     );
   }
@@ -120,6 +125,11 @@ export const Composer = forwardRef(function Composer(
     notice = null,
     // Contato que não pode receber mensagens (óbito, bloqueio, pedido de não contato): `{ title, description }`.
     contactBlock = null,
+    /**
+     * Conversa do Messenger/Instagram: `{ channel, window, loading, contactPhone, contactId, onCallOnWhatsApp }`.
+     * Esconde o número de WhatsApp e os modelos, mostra a janela de resposta e bloqueia a resposta com a janela fechada.
+     */
+    metaChannel = null,
   },
   ref,
 ) {
@@ -163,7 +173,10 @@ export const Composer = forwardRef(function Composer(
   const isAiGenerating = aiStatus === 'streaming';
   const aiStreamError = aiStatus === 'error' ? aiStreaming?.error ?? null : null;
 
-  const selector = instanceSelector ?? null;
+  const isMetaChannel = Boolean(metaChannel);
+  const metaWindow = metaChannel?.window ?? null;
+  const metaWindowClosed = isMetaChannel && metaWindow?.state === 'closed';
+  const selector = isMetaChannel ? null : instanceSelector ?? null;
   const instanceBlockingSend = Boolean(
     selector?.requireConnected && selector?.hasInstances && selector?.selectedConnected === false,
   );
@@ -189,6 +202,35 @@ export const Composer = forwardRef(function Composer(
             Reabrir
           </Button>
         ) : null,
+      };
+    }
+    if (metaWindowClosed) {
+      // Nesses canais a empresa nunca inicia conversa: só o cliente reabre a janela.
+      const phone = metaChannel?.contactPhone ?? null;
+      const contactId = metaChannel?.contactId ?? null;
+      let whatsAppAction = null;
+      if (phone && typeof metaChannel?.onCallOnWhatsApp === 'function') {
+        whatsAppAction = (
+          <Button type="button" size="sm" variant="outline" onClick={() => metaChannel.onCallOnWhatsApp()}>
+            <MessageCircle aria-hidden />
+            Chamar no WhatsApp
+          </Button>
+        );
+      } else if (phone && contactId) {
+        whatsAppAction = (
+          <Button asChild type="button" size="sm" variant="outline">
+            <a href={`/contacts/${encodeURIComponent(contactId)}`}>
+              <MessageCircle aria-hidden />
+              Chamar no WhatsApp
+            </a>
+          </Button>
+        );
+      }
+      return {
+        icon: MessageSquareOff,
+        title: 'Janela de resposta fechada',
+        description: `${metaWindowClosedText(metaChannel?.channel)} Notas internas continuam liberadas.`,
+        action: whatsAppAction,
       };
     }
     if (aiAutonomous) {
@@ -234,7 +276,19 @@ export const Composer = forwardRef(function Composer(
       };
     }
     return null;
-  }, [aiAutonomous, closed, contactBlock, disabled, disabledReason, instanceBlockingSend, onReopen, onTakeOver, selector]);
+  }, [
+    aiAutonomous,
+    closed,
+    contactBlock,
+    disabled,
+    disabledReason,
+    instanceBlockingSend,
+    metaChannel,
+    metaWindowClosed,
+    onReopen,
+    onTakeOver,
+    selector,
+  ]);
 
   const replyBlocked = !isNote && Boolean(blockedReason);
 
@@ -254,12 +308,15 @@ export const Composer = forwardRef(function Composer(
         text: reply.text,
       }));
     const commands = [
-      { id: 'cmd-templates', type: 'templates', label: 'Modelos de mensagem', keywords: 'modelo template tpl' },
+      // Modelos de mensagem são do WhatsApp; no Messenger/Instagram a resposta é sempre escrita.
+      isMetaChannel ? null : { id: 'cmd-templates', type: 'templates', label: 'Modelos de mensagem', keywords: 'modelo template tpl' },
       { id: 'cmd-note', type: 'note', label: 'Escrever nota interna', keywords: 'nota note interna' },
       { id: 'cmd-create', type: 'create', label: 'Nova resposta rápida', keywords: 'nova criar resposta' },
-    ].filter((command) => !query || normalizeSearch(`${command.label} ${command.keywords}`).includes(query));
+    ]
+      .filter(Boolean)
+      .filter((command) => !query || normalizeSearch(`${command.label} ${command.keywords}`).includes(query));
     return [...replies, ...commands];
-  }, [contactName, paletteQuery, quickReplies]);
+  }, [contactName, isMetaChannel, paletteQuery, quickReplies]);
   const paletteOpen = paletteQuery !== null && !replyBlocked;
 
   useEffect(() => {
@@ -403,6 +460,7 @@ export const Composer = forwardRef(function Composer(
         fileInputRef.current?.click();
       },
       openTemplatePicker: () => {
+        if (isMetaChannel) return;
         setMode('reply');
         setTemplatePickerOpen(true);
       },
@@ -413,7 +471,7 @@ export const Composer = forwardRef(function Composer(
        * está bloqueada para este contato.
        */
       insertReplyText: (text) => {
-        if (typeof text !== 'string' || !text.trim() || contactBlock) return false;
+        if (typeof text !== 'string' || !text.trim() || contactBlock || metaWindowClosed) return false;
         setMode('reply');
         setReplyValue((current) => {
           if (!current.trim() || SLASH_PATTERN.test(current)) return text;
@@ -428,7 +486,7 @@ export const Composer = forwardRef(function Composer(
         setValue((current) => (append ? `${current ?? ''}${nextValue}` : nextValue));
       },
     }),
-    [contactBlock, insertText, setMode, setReplyValue, setValue],
+    [contactBlock, insertText, isMetaChannel, metaWindowClosed, setMode, setReplyValue, setValue],
   );
 
   const placeholder = isNote
@@ -444,15 +502,18 @@ export const Composer = forwardRef(function Composer(
           : 'Escreva uma mensagem — “/” para respostas rápidas';
 
   const aiCanGenerate = typeof aiStreaming?.onGenerate === 'function';
-  const windowClosed = !isNote && windowState?.state === 'closed' && !replyBlocked;
+  // Aviso da janela de 24 h do WhatsApp (com atalho para modelos). No Messenger/Instagram a janela aparece no rodapé.
+  const windowClosed = !isMetaChannel && !isNote && windowState?.state === 'closed' && !replyBlocked;
   const statusError = uploadError ?? attachmentError ?? null;
   const aiMessage = aiStreamError ?? (aiError ? aiError.message ?? 'Não foi possível obter ajuda da IA.' : null);
+  // Com a janela da Meta já fechada no composer, o aviso do envio recusado repetiria a mesma explicação.
+  const visibleNotice = notice && !(notice.code === META_WINDOW_CLOSED && metaWindowClosed) ? notice : null;
   const showSendError = Boolean(sendError) && !notice;
 
   return (
     <div className="@container flex flex-col gap-2">
       <TeammatesPresence typing={teammatesTyping} viewers={teammatesViewing} />
-      {notice ? <SendNotice notice={notice} /> : null}
+      {visibleNotice ? <SendNotice notice={visibleNotice} /> : null}
 
       <div
         className={cn(
@@ -552,7 +613,7 @@ export const Composer = forwardRef(function Composer(
                   }
                   textareaRef.current?.focus();
                 }}
-                onTemplates={() => setTemplatePickerOpen(true)}
+                onTemplates={isMetaChannel ? undefined : () => setTemplatePickerOpen(true)}
               />
               <div className="ml-auto flex items-center gap-1.5">
                 {!isNote && aiCanGenerate ? (
@@ -588,14 +649,18 @@ export const Composer = forwardRef(function Composer(
 
       <div className="flex min-h-5 flex-wrap items-center gap-x-3 gap-y-1 px-1 text-xs text-muted-foreground">
         {!isNote ? (
-          <InstanceSelector selector={selector} open={instanceMenuOpen} onOpenChange={setInstanceMenuOpen} />
+          isMetaChannel ? (
+            <MetaWindowIndicator windowInfo={metaWindow} loading={Boolean(metaChannel?.loading)} />
+          ) : (
+            <InstanceSelector selector={selector} open={instanceMenuOpen} onOpenChange={setInstanceMenuOpen} />
+          )
         ) : (
           <span className="inline-flex items-center gap-1.5">
             <Lock className="size-3" aria-hidden />
             Só a equipe vê esta nota.
           </span>
         )}
-        {!isNote && windowState?.label && (windowState.state === 'open' || windowState.state === 'closing') ? (
+        {!isMetaChannel && !isNote && windowState?.label && (windowState.state === 'open' || windowState.state === 'closing') ? (
           <span className={cn('truncate', windowState.state === 'closing' && 'font-medium text-warning-soft-foreground')}>
             {windowState.label}
           </span>

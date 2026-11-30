@@ -13,6 +13,9 @@ import useWhatsAppAvailability from '../hooks/useWhatsAppAvailability';
 import useOnlineStatus from '../hooks/useOnlineStatus.js';
 import useOptionalAuthUser from '../hooks/useOptionalAuthUser.js';
 import useContactDeepLink from '../hooks/useContactDeepLink.js';
+import useMetaAssets from '../hooks/useMetaAssets.js';
+import { isMetaTicket, resolveMetaChannel } from '../utils/metaChannel.js';
+import { isTicketClosed, isWhatsAppTicket } from '../components/ConversationArea/utils/presentation.js';
 import { useMediaQuery } from '@/hooks/use-media-query.js';
 import emitInboxTelemetry from '../utils/telemetry.js';
 import useTicketStageMutation from '../api/useTicketStageMutation.js';
@@ -32,6 +35,12 @@ import LossReasonDialog from '../components/ConversationArea/LossReasonDialog.js
 import { LOSS_REASONS, LOSS_REASON_HELPERS, isLossReasonCode } from '../components/ConversationArea/lossReasons.js';
 
 const AI_MODE_VALUES = ['assist', 'auto', 'manual'] as const;
+
+const CHANNEL_FILTER_OPTIONS = [
+  { value: 'WHATSAPP', label: 'WhatsApp' },
+  { value: 'MESSENGER', label: 'Messenger' },
+  { value: 'INSTAGRAM', label: 'Instagram' },
+];
 
 type AiMode = (typeof AI_MODE_VALUES)[number];
 
@@ -467,10 +476,66 @@ export const ChatCommandCenterContainer = ({ tenantId: tenantIdProp, currentUser
   }, [isAiModeReady, selectedTicketIdValue, selectedTicketQueueId, setAiModeForTicket]);
 
   const manualConversation = useManualConversationFlow({ controller });
+  const openManualConversationDialog = manualConversation.openDialog;
+  const manualConversationOpen = manualConversation.isDialogOpen;
   // `/inbox?contactId=...` (links "Abrir conversa" do CRM/Contatos).
   const contactLink = useContactDeepLink({ enabled: Boolean(tenantId), onSelectTicket: controller.selectTicket });
   const contactLinkContact = (contactLink.contact ?? null) as { name?: string | null; phone?: string | null } | null;
   const availability = useWhatsAppAvailability({ selectedTicketId: controller.selectedTicketId, isAdmin });
+  const selectedIsMeta = isMetaTicket(selectedTicket);
+  // Páginas/contas do Instagram conectadas: "via @conta", faixa de desconexão e filtro por canal.
+  const metaAssets = useMetaAssets({ enabled: Boolean(tenantId) });
+
+  // "Chamar no WhatsApp" (janela do Messenger/Instagram fechada): abre a conversa de WhatsApp do contato, se já
+  // houver uma aberta na lista; senão, o fluxo de nova conversa com o telefone preenchido; sem esse fluxo, o contato.
+  const [whatsAppPrefillPhone, setWhatsAppPrefillPhone] = useState<string | null>(null);
+  const [whatsAppDialogPending, setWhatsAppDialogPending] = useState(false);
+  // O diálogo só aplica o telefone padrão enquanto está fechado: abre no render seguinte ao preenchimento.
+  useEffect(() => {
+    if (!whatsAppDialogPending) return;
+    setWhatsAppDialogPending(false);
+    openManualConversationDialog?.();
+  }, [openManualConversationDialog, whatsAppDialogPending]);
+
+  useEffect(() => {
+    if (!manualConversationOpen && !whatsAppDialogPending) {
+      setWhatsAppPrefillPhone(null);
+    }
+  }, [manualConversationOpen, whatsAppDialogPending]);
+
+  const handleStartWhatsAppConversation = useCallback(
+    (ticket: any) => {
+      const contactId = ticket?.contact?.id ?? ticket?.contactId ?? null;
+      const phone = typeof ticket?.contact?.phone === 'string' ? ticket.contact.phone.trim() : '';
+      emitInboxTelemetry('chat.meta.call_on_whatsapp', { ticketId: ticket?.id ?? null, contactId });
+
+      const listed = (Array.isArray(controller.allTickets) ? controller.allTickets : controller.tickets ?? []) as any[];
+      const existing = contactId
+        ? listed.find(
+            (entry) =>
+              entry?.id !== ticket?.id &&
+              (entry?.contact?.id ?? entry?.contactId) === contactId &&
+              !isMetaTicket(entry) &&
+              isWhatsAppTicket(entry) &&
+              !isTicketClosed(entry),
+          )
+        : null;
+      if (existing?.id) {
+        controller.selectTicket(existing.id);
+        return;
+      }
+      if (phone && manualConversation.isAvailable) {
+        setWhatsAppPrefillPhone(phone);
+        setWhatsAppDialogPending(true);
+        return;
+      }
+      if (contactId) {
+        window.location.assign(`/contacts/${encodeURIComponent(contactId)}`);
+      }
+    },
+    [controller, manualConversation.isAvailable],
+  );
+
   const fieldUpdaters = useTicketFieldUpdaters({
     controller,
     selectedTicket,
@@ -663,6 +728,7 @@ export const ChatCommandCenterContainer = ({ tenantId: tenantIdProp, currentUser
       try {
         const result = await controller.sendMessageMutation.mutateAsync(mutationPayload);
         if (result?.error) {
+          // Messenger/Instagram e WhatsApp passam pelo mesmo aviso; os códigos META_* têm texto próprio.
           availability.notifyOutboundError(result.error, result.error.message ?? 'Não foi possível enviar a mensagem.');
           return false;
         }
@@ -1028,6 +1094,12 @@ export const ChatCommandCenterContainer = ({ tenantId: tenantIdProp, currentUser
     [controller.selectedTicketId, createNote]
   );
 
+  // Filtro por canal só quando a empresa usa Messenger/Instagram (ativo conectado ou conversa desses canais na lista).
+  const showChannelFilter =
+    metaAssets.hasMessagingAssets ||
+    Boolean(controller.filters?.channel) ||
+    (controller.tickets ?? []).some((ticket: unknown) => resolveMetaChannel(ticket) !== null);
+
   const metrics = controller.metrics;
   const filters = controller.filters;
   const filterOptionSets = useMemo(
@@ -1073,7 +1145,8 @@ export const ChatCommandCenterContainer = ({ tenantId: tenantIdProp, currentUser
     error: manualConversation.error,
     unavailableReason: manualConversation.unavailableReason,
     openDialog: manualConversation.openDialog,
-    defaultPhone: contactLink.status === 'not-found' ? contactLinkContact?.phone ?? '' : '',
+    defaultPhone:
+      whatsAppPrefillPhone ?? (contactLink.status === 'not-found' ? contactLinkContact?.phone ?? '' : ''),
   };
 
   const ticketsQueryState = controller.ticketsQuery ?? {};
@@ -1085,7 +1158,8 @@ export const ChatCommandCenterContainer = ({ tenantId: tenantIdProp, currentUser
       filters?.campaignId ||
       filters?.productType ||
       filters?.strategy ||
-      filters?.stage,
+      filters?.stage ||
+      filters?.channel,
   );
 
   const queueListProps = {
@@ -1119,6 +1193,7 @@ export const ChatCommandCenterContainer = ({ tenantId: tenantIdProp, currentUser
         productType: null,
         strategy: null,
         stage: null,
+        channel: null,
       });
     },
     queueMissing,
@@ -1151,6 +1226,7 @@ export const ChatCommandCenterContainer = ({ tenantId: tenantIdProp, currentUser
     campaignOptions: filterOptionSets.campaignOptions,
     productTypeOptions: filterOptionSets.productTypeOptions,
     strategyOptions: filterOptionSets.strategyOptions,
+    channelOptions: showChannelFilter ? CHANNEL_FILTER_OPTIONS : [],
     onStartManualConversation: manualConversation.isAvailable ? manualConversation.openDialog : undefined,
     manualConversationPending: manualConversation.isPending,
     manualConversationUnavailableReason: manualConversation.unavailableReason,
@@ -1175,8 +1251,11 @@ export const ChatCommandCenterContainer = ({ tenantId: tenantIdProp, currentUser
     typingIndicator: controller.typingIndicator,
     isSending: controller.sendMessageMutation.isPending,
     sendError: controller.sendMessageMutation.error,
-    composerDisabled: availability.composerDisabled,
-    composerDisabledReason: availability.unavailableReason,
+    // "WhatsApp não configurado" não bloqueia conversas do Messenger/Instagram.
+    composerDisabled: selectedIsMeta ? false : availability.composerDisabled,
+    composerDisabledReason: selectedIsMeta ? null : availability.unavailableReason,
+    metaAssets: metaAssets.assetsById,
+    onStartWhatsAppConversation: handleStartWhatsAppConversation,
     composerNotice: availability.notice,
     onContactFieldSave: fieldUpdaters.onContactFieldSave,
     onDealFieldSave: fieldUpdaters.onDealFieldSave,

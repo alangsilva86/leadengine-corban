@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { toast } from 'sonner';
 
 import { resolveWhatsAppErrorCopy } from '../../whatsapp/utils/whatsapp-error-codes.js';
+import { resolveMetaSendError } from '../utils/metaChannel.js';
 
 interface WhatsAppErrorPayloadLike {
   code?: string | null;
@@ -110,6 +111,36 @@ export const useWhatsAppAvailability = ({ selectedTicketId, isAdmin = false }: U
   const notifyOutboundError = useCallback(
     (error: WhatsAppErrorLike | null | undefined, fallbackMessage: string): ComposerNotice => {
       const fallback = fallbackMessage || 'Não foi possível enviar a mensagem.';
+      const timestampNow = new Date().toISOString();
+
+      // Messenger/Instagram: janela fechada (409 META_WINDOW_CLOSED) ou recusa da Meta (502 META_SEND_FAILED + issue).
+      const metaError = resolveMetaSendError(error) as
+        | (ErrorCopy & { tone: 'error' | 'policy'; actionLabel: string | null; actionHref: string | null })
+        | null;
+      if (metaError) {
+        if (metaError.tone === 'policy') {
+          toast.warning(metaError.title ?? 'Envio não permitido agora', { description: metaError.description ?? fallback });
+        } else {
+          toast.error(metaError.title ?? 'Mensagem não enviada', { description: metaError.description ?? fallback });
+        }
+        const banner: ComposerNotice = {
+          code: metaError.code,
+          title: metaError.title,
+          description: metaError.description ?? fallback,
+          detail: null,
+          kind: metaError.kind ?? 'meta',
+          tone: metaError.tone,
+          requestId: pickString(error?.payload?.error?.requestId, error?.payload?.requestId, error?.requestId),
+          action: null,
+          actionLabel: metaError.actionLabel,
+          actionHref: metaError.actionHref,
+          queuedMessageId: null,
+          timestamp: timestampNow,
+        };
+        setNotice(banner);
+        setUnavailability(null);
+        return banner;
+      }
       const rawCode = pickString(error?.payload?.code, error?.payload?.error?.code, error?.error?.code, error?.code);
       const details = pickDetails(error);
       const copy = resolveWhatsAppErrorCopy(rawCode, error?.message ?? fallback, details) as ErrorCopy;

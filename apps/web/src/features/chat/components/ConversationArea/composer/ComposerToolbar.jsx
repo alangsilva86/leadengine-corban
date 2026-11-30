@@ -25,7 +25,7 @@ const ToolbarButton = ({ label, shortcut, children, ...props }) => (
 
 /**
  * Ferramentas do composer, todas com nome acessível:
- * Anexar · Emoji · Respostas rápidas (/) · Modelos.
+ * Anexar · Emoji · Respostas rápidas (/) · Modelos (só quando o canal tem modelos: WhatsApp).
  */
 const ComposerToolbar = ({
   mode = 'reply',
@@ -83,9 +83,11 @@ const ComposerToolbar = ({
           <ToolbarButton label="Respostas rápidas" shortcut="/" onClick={onQuickReplies} disabled={disabled}>
             <Zap aria-hidden />
           </ToolbarButton>
-          <ToolbarButton label="Modelos de mensagem" onClick={onTemplates} disabled={disabled}>
-            <FileText aria-hidden />
-          </ToolbarButton>
+          {onTemplates ? (
+            <ToolbarButton label="Modelos de mensagem" onClick={onTemplates} disabled={disabled}>
+              <FileText aria-hidden />
+            </ToolbarButton>
+          ) : null}
         </>
       ) : null}
     </div>

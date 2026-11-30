@@ -1,6 +1,7 @@
 import { format, isToday, isYesterday, isThisYear } from 'date-fns';
 import { ptBR } from 'date-fns/locale';
 import { Archive, CheckCircle2, CircleDashed, Clock3, HelpCircle, Mail, MessageCircle, Phone, UserCheck } from 'lucide-react';
+import { isMetaTicket } from '../../../utils/metaChannel.js';
 
 /**
  * Fonte única de apresentação do Inbox: tons, canais, status, horários e
@@ -43,6 +44,8 @@ const CHANNEL_PRESENTATION = {
   WHATSAPP: { id: 'whatsapp', label: 'WhatsApp', icon: MessageCircle, tone: 'whatsapp' },
   VOICE: { id: 'voice', label: 'Telefone', icon: Phone, tone: 'neutral' },
   EMAIL: { id: 'email', label: 'E-mail', icon: Mail, tone: 'neutral' },
+  MESSENGER: { id: 'messenger', label: 'Messenger', icon: MessageCircle, tone: 'neutral' },
+  INSTAGRAM: { id: 'instagram', label: 'Instagram', icon: MessageCircle, tone: 'neutral' },
   DEFAULT: { id: 'unknown', label: 'Canal não identificado', icon: MessageCircle, tone: 'neutral' },
 };
 
@@ -63,9 +66,10 @@ export const normalizeChannel = (value) => {
 export const resolveChannelInfo = (channel) =>
   CHANNEL_PRESENTATION[normalizeChannel(channel)] ?? CHANNEL_PRESENTATION.DEFAULT;
 
-/** A conversa nasceu no WhatsApp? (canal do ticket, metadados ou origem). */
+/** A conversa nasceu no WhatsApp? (canal do ticket, metadados ou origem). Messenger/Instagram nunca são. */
 export const isWhatsAppTicket = (ticket) => {
   if (!ticket) return false;
+  if (isMetaTicket(ticket)) return false;
   const candidates = [
     ticket.channel,
     ticket.metadata?.channel,
@@ -86,9 +90,9 @@ const pickString = (...values) => {
   return null;
 };
 
-/** Número (instância) de WhatsApp pelo qual a conversa chegou. */
+/** Número (instância) de WhatsApp pelo qual a conversa chegou. Conversas do Messenger/Instagram não têm número. */
 export const resolveTicketInstanceId = (ticket) => {
-  if (!ticket) return null;
+  if (!ticket || isMetaTicket(ticket)) return null;
   const metadata = ticket.metadata && typeof ticket.metadata === 'object' ? ticket.metadata : {};
   const whatsapp = metadata.whatsapp && typeof metadata.whatsapp === 'object' ? metadata.whatsapp : {};
   return pickString(

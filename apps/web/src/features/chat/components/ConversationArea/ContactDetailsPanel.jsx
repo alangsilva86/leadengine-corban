@@ -22,6 +22,7 @@ import { getTicketIdentity } from '../../utils/ticketIdentity.js';
 import { resolveTicketContext } from './utils/ticketMetadata.js';
 import { resolveChannelInfo, toSentenceCase } from './utils/presentation.js';
 import useInstancePresentation from '../../hooks/useInstancePresentation.js';
+import { InstagramIcon, MessengerIcon } from '@/features/meta/components/brand-icons';
 import LeadStageBadge from '@/features/crm/components/lead-stage/LeadStageBadge';
 import LeadStageMenu, { LeadStageChip } from '@/features/crm/components/lead-stage/LeadStageMenu';
 import LeadStageTrack from '@/features/crm/components/lead-stage/LeadStageTrack';
@@ -33,10 +34,19 @@ const CHANNEL_TONE_CLASSES = {
   whatsapp: 'bg-whatsapp-soft text-whatsapp-soft-foreground',
   voice: 'bg-surface-sunken text-foreground',
   email: 'bg-surface-sunken text-foreground',
+  messenger: 'bg-surface-sunken text-foreground',
+  instagram: 'bg-surface-sunken text-foreground',
   unknown: 'bg-surface-sunken text-muted-foreground',
 };
 
-const CHANNEL_ICONS = { whatsapp: MessageCircle, voice: PhoneIcon, email: Mail, unknown: MessageCircle };
+const CHANNEL_ICONS = {
+  whatsapp: MessageCircle,
+  voice: PhoneIcon,
+  email: Mail,
+  messenger: (props) => <MessengerIcon colored {...props} />,
+  instagram: (props) => <InstagramIcon colored {...props} />,
+  unknown: MessageCircle,
+};
 
 const parseDateValue = (value) => {
   if (!value) return null;
@@ -216,7 +226,8 @@ const ContactSummary = ({ ticket }) => {
   const relativeTime = useMemo(() => formatRelativeLong(lastTimestamp), [lastTimestamp]);
   const directionActor = timeline?.lastDirection ?? null;
 
-  const channel = ticket?.channel ?? ticket?.metadata?.channel ?? ticket?.metadata?.origin ?? null;
+  const channel =
+    ticket?.channel ?? ticket?.metadata?.meta?.channel ?? ticket?.metadata?.channel ?? ticket?.metadata?.origin ?? null;
   const channelInfo = resolveChannelInfo(channel);
   const ChannelIcon = CHANNEL_ICONS[channelInfo.id] ?? MessageCircle;
 

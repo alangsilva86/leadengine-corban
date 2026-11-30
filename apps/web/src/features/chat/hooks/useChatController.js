@@ -26,6 +26,8 @@ const DEFAULT_FILTERS = {
   strategy: null,
   // Etapa do lead (id do contrato `LeadStage`).
   stage: null,
+  // Canal do ticket: 'WHATSAPP' | 'MESSENGER' | 'INSTAGRAM' (GET /api/tickets?channel=).
+  channel: null,
 };
 
 const DEFAULT_MESSAGES_PAGE_SIZE = 40;
@@ -83,6 +85,10 @@ const buildApiFilters = ({ filters, currentUser }) => {
 
   if (filters?.stage) {
     queryFilters.stage = filters.stage;
+  }
+
+  if (filters?.channel) {
+    queryFilters.channel = filters.channel;
   }
 
   return queryFilters;

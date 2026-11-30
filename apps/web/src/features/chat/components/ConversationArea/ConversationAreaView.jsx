@@ -11,6 +11,8 @@ import { usePhoneActions } from '../../hooks/usePhoneActions.js';
 import { getTicketIdentity } from '../../utils/ticketIdentity.js';
 import { useInboxLayout } from '../layout/InboxLayoutContext.js';
 import { NO_INBOUND_NOTICE } from './utils/presentation.js';
+import { AdReferralCard } from './meta/AdReferral.jsx';
+import MetaAssetBanner from './meta/MetaAssetBanner.jsx';
 import ContactMargins from '@/features/margens/components/ContactMargins.jsx';
 import { useContactVinculos } from '@/features/margens/hooks/useContactVinculos.js';
 import { renderSimulationAction } from '@/features/simulations/components/SimulateMarginAction.jsx';
@@ -70,7 +72,7 @@ const ContextPane = ({ title, onClose, children }) => {
   );
 };
 
-export const ConversationAreaView = ({ timeline, composer, header, currentUser = null }) => {
+export const ConversationAreaView = ({ timeline, composer, header, meta = null, currentUser = null }) => {
   const {
     items: timelineItems = [],
     hasMore,
@@ -108,6 +110,7 @@ export const ConversationAreaView = ({ timeline, composer, header, currentUser =
     onReopen,
     aiAutonomous,
     onTakeOver,
+    metaChannel = null,
   } = composer ?? {};
 
   const layout = useInboxLayout();
@@ -234,8 +237,10 @@ export const ConversationAreaView = ({ timeline, composer, header, currentUser =
     />
   );
 
+  const isAdmin = String(currentUser?.role ?? headerProps?.currentUser?.role ?? '').toUpperCase() === 'ADMIN';
+
   const emptyDescription =
-    (windowState ?? composerWindowState)?.state === 'none'
+    !meta && (windowState ?? composerWindowState)?.state === 'none'
       ? NO_INBOUND_NOTICE
       : 'Escreva abaixo para começar a conversa.';
 
@@ -252,6 +257,17 @@ export const ConversationAreaView = ({ timeline, composer, header, currentUser =
           contactRestriction={contactRestriction}
           contactBlocked={Boolean(contactBlock)}
         />
+        {meta ? <MetaAssetBanner asset={meta.asset} channel={meta.channel} isAdmin={isAdmin} /> : null}
+        {meta?.referral ? (
+          <div className="shrink-0 border-b border-border bg-background px-3 py-2 sm:px-6">
+            <AdReferralCard
+              referral={meta.referral}
+              channel={meta.channel}
+              receivedAt={meta.receivedAt}
+              className="mx-auto w-full max-w-3xl"
+            />
+          </div>
+        ) : null}
 
         <div className="relative min-h-0 flex-1">
           <div
@@ -316,6 +332,7 @@ export const ConversationAreaView = ({ timeline, composer, header, currentUser =
               aiAutonomous={aiAutonomous}
               onTakeOver={onTakeOver}
               contactBlock={contactBlock}
+              metaChannel={metaChannel}
             />
           </div>
         </footer>

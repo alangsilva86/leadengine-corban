@@ -4,13 +4,14 @@ import useConversationExperience from './hooks/useConversationExperience.js';
 import ConversationAreaView from './ConversationAreaView.jsx';
 
 const ConversationAreaContent = (props) => {
-  const { timeline, composer, header } = useConversationExperience(props);
+  const { timeline, composer, header, meta } = useConversationExperience(props);
 
   return (
     <ConversationAreaView
       timeline={timeline}
       composer={composer}
       header={header}
+      meta={meta}
       currentUser={props.currentUser ?? null}
     />
   );

@@ -13,6 +13,15 @@ import { useComposerMetrics } from './useComposerMetrics.js';
 import useWhatsAppInstances from '@/features/whatsapp/hooks/useWhatsAppInstances.jsx';
 import { getTicketIdentity } from '../../../utils/ticketIdentity.js';
 import { isTicketClosed, resolveTicketInstanceId, resolveWindowState } from '../utils/presentation.js';
+import useMetaTicketWindow from '../../../api/useMetaTicketWindow.js';
+import {
+  META_WINDOW_CLOSED,
+  describeMetaWindow,
+  getTicketMeta,
+  resolveMetaChannel,
+  resolveReferral,
+  toInboxWindowState,
+} from '../../../utils/metaChannel.js';
 
 const isRecord = (value) => Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 
@@ -67,8 +76,15 @@ export const useConversationExperience = ({
   onReopen,
   onBack,
   composerNotice: composerNoticeProp = null,
+  // Ativos da Meta conectados (por id), para "via @conta" e a faixa de desconexão.
+  metaAssets = null,
+  // "Chamar no WhatsApp" quando a janela do Messenger/Instagram fechou: (ticket) => void.
+  onStartWhatsAppConversation,
 }) => {
-  const disabled = Boolean(composerDisabled);
+  const metaChannel = resolveMetaChannel(ticket);
+  const isMeta = metaChannel !== null;
+  // O bloqueio "WhatsApp não configurado" não vale para Messenger/Instagram.
+  const disabled = Boolean(composerDisabled) && !isMeta;
 
   const ticketId = ticket?.id ?? null;
   const tenantId = ticket?.tenantId ?? null;
@@ -102,12 +118,39 @@ export const useConversationExperience = ({
   const ticketRef = useRef(null);
 
   useEffect(() => {
-    if (requestedInstancesRef.current) {
+    if (requestedInstancesRef.current || isMeta) {
       return;
     }
     requestedInstancesRef.current = true;
     loadInstances({ forceRefresh: false }).catch(() => {});
-  }, [loadInstances]);
+  }, [isMeta, loadInstances]);
+
+  // Janela de resposta do Messenger/Instagram (consulta só nessas conversas).
+  const metaWindowQuery = useMetaTicketWindow({
+    ticketId,
+    enabled: isMeta,
+    lastInboundAt: ticket?.timeline?.lastInboundAt ?? null,
+  });
+  const metaWindow = useMemo(
+    () => (isMeta ? describeMetaWindow(metaWindowQuery.data, { now: metaWindowQuery.now, channel: metaChannel }) : null),
+    [isMeta, metaChannel, metaWindowQuery.data, metaWindowQuery.now],
+  );
+  const refreshMetaWindow = metaWindowQuery.refresh;
+
+  // Envio recusado com 409 META_WINDOW_CLOSED: a janela mudou desde a última consulta.
+  const noticeCode = composerNoticeProp?.code ?? null;
+  const noticeTimestamp = composerNoticeProp?.timestamp ?? null;
+  useEffect(() => {
+    if (isMeta && noticeCode === META_WINDOW_CLOSED) {
+      void refreshMetaWindow();
+    }
+  }, [isMeta, noticeCode, noticeTimestamp, refreshMetaWindow]);
+
+  const metaAsset = useMemo(() => {
+    const assetId = getTicketMeta(ticket)?.assetId ?? null;
+    if (!isMeta || !assetId || !metaAssets || typeof metaAssets !== 'object') return null;
+    return metaAssets[assetId] ?? null;
+  }, [isMeta, metaAssets, ticket]);
 
   const defaultInstanceId = useMemo(() => resolveTicketInstanceId(ticket), [ticket]);
 
@@ -389,6 +432,10 @@ export const useConversationExperience = ({
     (payload) => {
       const basePayload =
         payload && typeof payload === 'object' ? { ...payload } : {};
+      // Messenger/Instagram: a API envia pela Página/conta do ticket; não há número de WhatsApp.
+      if (isMeta) {
+        return onSendMessage?.(basePayload);
+      }
       const resolvedInstanceId =
         selectedInstanceOption?.id ?? defaultInstanceId ?? null;
       const resolvedInstanceLabel =
@@ -412,9 +459,9 @@ export const useConversationExperience = ({
       return onSendMessage?.(basePayload);
     },
     [
-      aiReplyStream,
       defaultInstanceId,
       defaultInstanceOption,
+      isMeta,
       onSendMessage,
       selectedInstanceOption,
     ],
@@ -576,7 +623,11 @@ export const useConversationExperience = ({
   }, [aiReplyStream.status]);
 
   const contactIdentity = useMemo(() => getTicketIdentity(ticket), [ticket]);
-  const windowState = useMemo(() => resolveWindowState(ticket), [ticket]);
+  // Messenger/Instagram: a janela vem da API da Meta (não do `ticket.window` do WhatsApp).
+  const windowState = useMemo(
+    () => (isMeta ? toInboxWindowState(metaWindow) : resolveWindowState(ticket)),
+    [isMeta, metaWindow, ticket],
+  );
   const ticketClosed = isTicketClosed(ticket);
 
   const headerProps = useMemo(
@@ -618,8 +669,10 @@ export const useConversationExperience = ({
       onAiModeChange,
       onTakeOver,
       onGiveBackToAi,
+      metaAsset,
     }),
     [
+      metaAsset,
       aiAssistant,
       aiConfidence,
       composerHeight,
@@ -685,7 +738,8 @@ export const useConversationExperience = ({
       windowState,
       closed: ticketClosed,
       onReopen,
-      aiAutonomous: normalizedAiMode === 'auto' && typeof onTakeOver === 'function',
+      // Respostas automáticas da IA não rodam no Messenger/Instagram.
+      aiAutonomous: !isMeta && normalizedAiMode === 'auto' && typeof onTakeOver === 'function',
       onTakeOver,
       onTyping: broadcastTyping,
       teammatesTyping: typingAgents,
@@ -704,8 +758,27 @@ export const useConversationExperience = ({
         onCancel: handleCancelAiReply,
         reset: aiReplyStream.reset,
       },
-      instanceSelector: composerInstanceSelector,
+      instanceSelector: isMeta ? null : composerInstanceSelector,
+      metaChannel: isMeta
+        ? {
+            channel: metaChannel,
+            window: metaWindow,
+            loading: metaWindowQuery.isLoading,
+            contactPhone: ticket?.contact?.phone ?? null,
+            contactId: ticket?.contact?.id ?? ticket?.contactId ?? null,
+            onCallOnWhatsApp:
+              typeof onStartWhatsAppConversation === 'function' ? () => onStartWhatsAppConversation(ticket) : null,
+          }
+        : null,
     },
+    meta: isMeta
+      ? {
+          channel: metaChannel,
+          asset: metaAsset,
+          referral: resolveReferral(ticket),
+          receivedAt: ticket?.createdAt ?? null,
+        }
+      : null,
     header: {
       props: headerProps,
     },

@@ -6,6 +6,8 @@ import { cn } from '@/lib/utils.js';
 import { getTicketIdentity } from '../../utils/ticketIdentity.js';
 import { useDraftPreview } from '../../hooks/useComposerDraft.js';
 import InstanceBadge from '../Shared/InstanceBadge.jsx';
+import ChannelBadge from '../Shared/ChannelBadge.jsx';
+import { CHANNEL_LABELS, resolveMetaChannel, resolveMetaContactHandle, resolveTicketChannel } from '../../utils/metaChannel.js';
 import { getTicketLeadStagePresentation } from '../../utils/leadStage.js';
 import {
   formatListTimestamp,
@@ -18,7 +20,7 @@ import {
 } from '../ConversationArea/utils/presentation.js';
 import { getPersonInitials } from '@/lib/initials';
 
-const ContactAvatar = ({ name, whatsapp }) => (
+const ContactAvatar = ({ name, channel }) => (
   <span className="relative inline-flex size-9 shrink-0">
     <span
       aria-hidden
@@ -26,12 +28,7 @@ const ContactAvatar = ({ name, whatsapp }) => (
     >
       {getPersonInitials(name, '') || <User className="size-4" />}
     </span>
-    {whatsapp ? (
-      <span
-        aria-hidden
-        className="absolute -bottom-0.5 -right-0.5 size-3 rounded-full border-2 border-surface bg-whatsapp"
-      />
-    ) : null}
+    <ChannelBadge channel={channel} borderClassName="border-surface" />
   </span>
 );
 
@@ -59,9 +56,9 @@ const AssigneeAvatar = ({ assignee }) => {
 
 /**
  * Item da lista de conversas (~72px):
- * 1. avatar (ponto do WhatsApp) · nome (negrito se não lida) · horário
+ * 1. avatar (selo do canal: WhatsApp, Messenger ou Instagram) · nome (negrito se não lida) · horário
  * 2. ✓✓ se a última foi enviada · prévia ou "Rascunho: …" · contador de não lidas
- * 3. número · etapa do lead (ponto no tom da etapa) · "Aguardando há 2 h" · responsável
+ * 3. número (ou canal da Meta) · etapa do lead (ponto no tom da etapa) · "Aguardando há 2 h" · responsável
  * O checkbox de seleção é irmão do botão (nunca aninhado) e aparece no hover/foco
  * ou quando já existe seleção.
  */
@@ -94,12 +91,18 @@ const QueueListItem = ({
   const waiting = resolveWaitingState(ticket, now);
   const assignee = resolveTicketAssignee(ticket, currentUser);
   const preview = resolveTicketPreview(ticket);
-  const whatsapp = isWhatsAppTicket(ticket);
+  const metaChannel = resolveMetaChannel(ticket);
+  const channel = resolveTicketChannel(ticket, { isWhatsApp: isWhatsAppTicket(ticket) });
+  // Messenger/Instagram não têm número de WhatsApp: a linha de baixo mostra o canal (e o @ do cliente no Instagram).
+  const metaSourceLabel = metaChannel
+    ? [CHANNEL_LABELS[metaChannel], resolveMetaContactHandle(ticket)].filter(Boolean).join(' · ')
+    : null;
   // "/" sozinho (paleta de respostas rápidas) não conta como rascunho.
   const draftText = /^\/\S*$/.test(draft.trim()) ? '' : draft.trim();
 
   const accessibleSummary = [
     displayName,
+    metaChannel ? `pelo ${CHANNEL_LABELS[metaChannel]}` : null,
     isUnread ? `${unread} ${unread === 1 ? 'mensagem não lida' : 'mensagens não lidas'}` : null,
     draftText ? `rascunho: ${draftText.slice(0, 80)}` : preview ? preview.slice(0, 80) : null,
     stageInfo ? `etapa ${stageInfo.label}` : null,
@@ -141,7 +144,7 @@ const QueueListItem = ({
         )}
       >
         {selected ? <span aria-hidden className="absolute inset-y-0 left-0 w-0.5 bg-primary" /> : null}
-        <ContactAvatar name={displayName} whatsapp={whatsapp} />
+        <ContactAvatar name={displayName} channel={channel} />
         <span className="flex min-w-0 flex-1 flex-col gap-0.5" aria-hidden>
           <span className="flex min-w-0 items-baseline gap-2">
             <span
@@ -194,10 +197,14 @@ const QueueListItem = ({
                 withTooltip={false}
                 className="min-w-0 shrink-[4] text-xs font-normal"
               />
+            ) : metaSourceLabel ? (
+              <span className="min-w-0 shrink-[4] truncate" data-testid="queue-item-channel">
+                {metaSourceLabel}
+              </span>
             ) : null}
             {stageInfo ? (
               <>
-                {instanceId ? <span aria-hidden className="shrink-0 text-subtle-foreground">·</span> : null}
+                {instanceId || metaSourceLabel ? <span aria-hidden className="shrink-0 text-subtle-foreground">·</span> : null}
                 <span className="inline-flex min-w-0 shrink-[2] items-center gap-1" data-stage={stageInfo.id}>
                   <span aria-hidden className={cn('size-1.5 shrink-0 rounded-full', stageInfo.classes.dot)} />
                   <span className="truncate">{stageInfo.label}</span>
@@ -206,7 +213,7 @@ const QueueListItem = ({
             ) : null}
             {waiting ? (
               <>
-                {instanceId || stageInfo ? <span aria-hidden className="shrink-0 text-subtle-foreground">·</span> : null}
+                {instanceId || metaSourceLabel || stageInfo ? <span aria-hidden className="shrink-0 text-subtle-foreground">·</span> : null}
                 <span
                   className={cn('min-w-0 shrink-0 truncate', waiting.overdue && 'font-medium text-warning-soft-foreground')}
                   title={waiting.label}

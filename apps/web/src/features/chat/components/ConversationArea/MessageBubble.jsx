@@ -13,6 +13,7 @@ import { AlertCircle, Check, CheckCheck, Clock3, Download, FileText, Loader2, Ma
 
 import { usePollMessage } from '../../hooks/usePollMessage.js';
 import { formatMessageTime } from './utils/presentation.js';
+import { AdReferralMarker } from './meta/AdReferral.jsx';
 
 const PollVoteBubble = lazy(() => import('./PollVoteBubble.jsx'));
 const ContactBubble = lazy(() => import('./ContactBubble.jsx'));
@@ -67,6 +68,11 @@ export const MessageBubble = ({
     isContinuation ? 'mt-0.5' : isFirst ? 'mt-0' : 'mt-3',
   );
   const metadata = (message.metadata && typeof message.metadata === 'object' ? message.metadata : {}) ?? {};
+  // Messenger/Instagram: a mensagem que o cliente mandou ao clicar no anúncio.
+  const adReferral =
+    metadata.meta && typeof metadata.meta === 'object' && metadata.meta.referral && typeof metadata.meta.referral === 'object'
+      ? metadata.meta.referral
+      : null;
   const mediaPending =
     metadata.media_pending === true ||
     (typeof metadata.mediaStatus === 'string' && metadata.mediaStatus.toLowerCase() === 'pending');
@@ -467,6 +473,7 @@ export const MessageBubble = ({
       {showAuthor ? (
         <span className="px-1 text-xs font-medium text-muted-foreground">{authorLabel}</span>
       ) : null}
+      {adReferral ? <AdReferralMarker referral={adReferral} /> : null}
       <div className={bubbleClass}>
         <div className="break-words whitespace-pre-wrap text-sm leading-snug">{renderBody()}</div>
         <div className="-mb-0.5 mt-0.5 flex items-center justify-end gap-1 text-[11px] leading-4 text-muted-foreground">
