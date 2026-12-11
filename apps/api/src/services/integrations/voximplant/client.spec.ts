@@ -149,9 +149,37 @@ describe('Voximplant Kit API', () => {
     const client = new VoximplantClient(credentials, send);
     const { items } = await client.campaigns({ family: 'automated' });
     expect(items.map((item) => [item.id, item.actions])).toEqual([[30, ['start']], [31, []]]);
-    send.mockResolvedValueOnce(ok([{ id: 30, title: 'Nova', status: 'draft' }])).mockResolvedValueOnce(ok(true));
-    await expect(client.changeCampaign('automated', 30, 'start', 'draft')).resolves.toEqual({ status: null });
-    expect(String(send.mock.calls.at(-1)![0])).toContain('/api/v2/outbound/startCampaign');
+    // Como o painel: acha a lista, prepara (liga a lista à campanha), inicia e lê o estado.
+    send.mockResolvedValueOnce(ok([{ id: 30, title: 'Nova', status: 'draft' }]))
+      .mockResolvedValueOnce(ok({ id: 555, properties: '[]' }))
+      .mockResolvedValueOnce(ok({ campaign: { id: 30, status: 'draft', call_list_id: 555 }, status_data: { status: 'ok', errors: [] } }))
+      .mockResolvedValueOnce(ok(true))
+      .mockResolvedValueOnce(ok({ id: 30, status: 'started' }));
+    await expect(client.changeCampaign('automated', 30, 'start', 'draft')).resolves.toEqual({ status: 'started' });
+    const paths = send.mock.calls.slice(-4).map(([url]) => new URL(String(url)).pathname);
+    expect(paths).toEqual(['/api/v2/outbound/getMainList', '/api/v2/outbound/initPreparationProcess', '/api/v2/outbound/startCampaign', '/api/v2/outbound/getCampaign']);
+  });
+
+  it('modelo antigo: não inicia quando o preparo aponta número sem transferência (781)', async () => {
+    const send = vi.fn<typeof fetch>().mockResolvedValueOnce(ok({
+      campaign: { id: 30, status: 'draft', call_list_id: null },
+      status_data: { status: 'error', errors: [{ message: 'Phone number without redirection', code: 781, level: 'ERROR' }] },
+    }));
+    const client = new VoximplantClient(credentials, send);
+    await expect(client.startLegacyCampaign(30, 555)).rejects.toMatchObject({
+      code: 'VOX_CAMPAIGN_NOT_READY', message: expect.stringContaining('transferência'),
+      details: { voxCode: 781, voxMessage: 'Phone number without redirection' },
+    });
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(String(send.mock.calls[0]![0])).toContain('/api/v2/outbound/initPreparationProcess');
+  });
+
+  it('recusa sem tradução mostra o motivo da Vox', async () => {
+    const send = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({ success: false, result: { error: 'Campaign has no call list', code: 999 } }));
+    const client = new VoximplantClient(credentials, send);
+    await expect(client.deleteLegacyCampaign(30)).rejects.toMatchObject({
+      code: 'VOX_REJECTED', message: 'A Vox não aceitou a operação: Campaign has no call list (código 999).',
+    });
   });
 
   it('rejects ambiguous provider results and avoids leaking provider details', async () => {

@@ -49,13 +49,15 @@ export function voxDate(value: Date, timeZone: string) {
 
 const failed = (step: string, campaignId: number | null, cause: unknown, kept: boolean) => {
   const base = cause instanceof HandledError ? cause : null;
+  // Mantém o motivo da Vox (código e texto) para a tela e o log.
+  const vox = base?.details && typeof base.details === 'object' ? base.details as { voxCode?: unknown; voxMessage?: unknown } : {};
   return new HandledError({
     status: base?.status ?? 502,
     code: base?.code ?? 'VOX_CAMPAIGN_CREATE_FAILED',
     message: kept
       ? `${base?.message ?? 'A Vox não concluiu a operação.'} A campanha ficou salva como rascunho na Vox.`
       : base?.message ?? 'A Vox não conseguiu criar a campanha. Nada foi criado; tente novamente.',
-    details: { step, campaignId: kept ? campaignId : null },
+    details: { step, campaignId: kept ? campaignId : null, voxCode: vox.voxCode ?? null, voxMessage: vox.voxMessage ?? null },
   });
 };
 
@@ -122,9 +124,15 @@ export async function createVoxCampaign(client: VoximplantClient, tenantId: stri
     await client.setLegacyMatchedProperties(listId, properties);
 
     let status = created.status;
-    if (draft.launch.mode !== 'draft') {
+    const warnings: string[] = [];
+    if (draft.launch.mode === 'draft') {
+      // Rascunho não inicia, mas o preparo (que não disca) já avisa o que impediria iniciar depois.
+      step = 'prepare';
+      const problems = await client.prepareLegacyCampaign(campaignId, listId).catch(() => []);
+      warnings.push(...problems.map((problem) => problem.message));
+    } else {
       step = 'launch';
-      ({ status } = await client.startLegacyCampaign(campaignId));
+      ({ status } = await client.startLegacyCampaign(campaignId, listId));
     }
 
     await prisma.voximplantCampaign.upsert({
@@ -132,9 +140,15 @@ export async function createVoxCampaign(client: VoximplantClient, tenantId: stri
       create: { tenantId, family: 'automated', id: campaignId, title: draft.title, status },
       update: { title: draft.title, status },
     }).catch(() => undefined);
-    return { campaign: { id: campaignId, family: 'automated' as const, status }, audience: audience.counts, skippedVariables: skipped };
+    return { campaign: { id: campaignId, family: 'automated' as const, status }, audience: audience.counts, skippedVariables: skipped, warnings };
   } catch (error) {
     const kept = campaignId !== null && step === 'launch';
+    const reason = error instanceof HandledError && error.details && typeof error.details === 'object'
+      ? error.details as { voxCode?: unknown; voxMessage?: unknown } : {};
+    logger.warn('integrations.voximplant.campaign.create_failed', {
+      tenantId, step, campaignId, kept, code: error instanceof HandledError ? error.code : null,
+      voxCode: reason.voxCode ?? null, voxMessage: reason.voxMessage ?? null,
+    });
     if (campaignId !== null && !kept) {
       await client.deleteLegacyCampaign(campaignId).catch((cleanupError: unknown) => {
         logger.warn('integrations.voximplant.campaign.cleanup_failed', {

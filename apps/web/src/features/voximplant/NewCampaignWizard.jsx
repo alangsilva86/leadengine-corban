@@ -396,11 +396,21 @@ export function NewCampaignWizard({ open, onOpenChange, connection, tenantKey, o
       if (skipped.length) {
         toast.warning(`O roteiro não usa ${skipped.join(', ')}: ${skipped.length === 1 ? 'essa coluna foi ignorada' : 'essas colunas foram ignoradas'}.`);
       }
+      // Rascunho: a Vox já confere o que impediria iniciar depois (ex.: número sem transferência).
+      for (const warning of result?.warnings ?? []) toast.warning(warning, { duration: 15_000 });
       void queryClient.invalidateQueries({ queryKey: ['voximplant', tenantKey, 'campaigns'] });
       void queryClient.invalidateQueries({ queryKey: ['voximplant', tenantKey, 'resources'] });
       onOpenChange(false);
       reset();
     } catch (error) {
+      // A campanha ficou como rascunho na Vox: fecha para não criar outra a cada tentativa; inicia-se pela lista.
+      if (error?.payload?.error?.details?.campaignId) {
+        toast.error(`${getFriendlyErrorMessage(error)} Depois de corrigir, inicie o rascunho pela lista de campanhas.`, { duration: 20_000 });
+        void queryClient.invalidateQueries({ queryKey: ['voximplant', tenantKey, 'campaigns'] });
+        onOpenChange(false);
+        reset();
+        return;
+      }
       setSubmitError(getFriendlyErrorMessage(error));
     } finally {
       submitting.current = false;

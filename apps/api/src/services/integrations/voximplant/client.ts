@@ -69,15 +69,37 @@ const KNOWN_REJECTIONS: Record<number, [code: string, message: string]> = {
   773: ['NOT_FOUND', 'A Vox não encontrou a campanha.'],
 };
 
+/**
+ * Problemas que o preparo da lista (outbound/initPreparationProcess) aponta e que impedem iniciar a campanha. Os textos
+ * seguem as traduções do próprio painel da Kit.
+ */
+const PREPARATION_PROBLEMS: Record<number, string> = {
+  781: 'O número que faz as ligações não tem transferência configurada na Vox (para onde vai quem liga de volta). '
+    + 'Na Kit, em Números, ligue esse número a um roteiro ou a um número de transferência e inicie a campanha de novo.',
+  782: 'As colunas da lista não batem com as variáveis do roteiro.',
+};
+
+const preparationRecord = z.object({
+  campaign: legacyCampaignShape().nullish(),
+  status_data: z.object({
+    status: z.string().nullish(),
+    errors: z.array(z.object({ code: z.number().int().nullish(), message: z.string().nullish(), level: z.string().nullish() }).passthrough()).nullish(),
+  }).passthrough().nullish(),
+}).passthrough();
+
 function rejection(result: unknown) {
   const parsed = failureResult.safeParse(result);
   const voxCode = parsed.success ? parsed.data.code : undefined;
   const known = voxCode === undefined ? undefined : KNOWN_REJECTIONS[voxCode];
   if (known) return new HandledError({ status: 409, code: `VOX_${known[0]}`, message: known[1], details: { voxCode } });
+  const voxMessage = parsed.success ? parsed.data.error?.slice(0, 200) ?? null : null;
+  // Sem tradução, mostra o motivo da Vox (em inglês) para o usuário e o suporte saberem o que corrigir.
   return new HandledError({
     status: 409, code: 'VOX_REJECTED',
-    message: 'A Vox não aceitou a operação. Confira os dados e tente novamente.',
-    details: { voxCode: voxCode ?? null, voxMessage: parsed.success ? parsed.data.error?.slice(0, 200) ?? null : null },
+    message: voxMessage
+      ? `A Vox não aceitou a operação: ${voxMessage}${voxCode === undefined ? '' : ` (código ${voxCode})`}.`
+      : 'A Vox não aceitou a operação. Confira os dados e tente novamente.',
+    details: { voxCode: voxCode ?? null, voxMessage },
   });
 }
 
@@ -119,11 +141,14 @@ const campaignView = (family: CampaignFamily, campaign: z.infer<typeof campaignR
   actions: availableActions(family, campaign.status),
 });
 
-const legacyCampaignRecord = z.object({
-  id: z.number().int().positive(),
-  status: z.string(),
-  timezone: z.string().nullish(),
-}).passthrough();
+function legacyCampaignShape() {
+  return z.object({
+    id: z.number().int().positive(),
+    status: z.string(),
+    timezone: z.string().nullish(),
+  }).passthrough();
+}
+const legacyCampaignRecord = legacyCampaignShape();
 
 /** Coluna da lista do modelo antigo: índice da coluna (fromXLS) ou valor fixo para todos (o fuso, em `UTC`). */
 export type LegacyProperty = { key: string; value: number | string; fromXLS: boolean; label: string; skip: boolean };
@@ -170,8 +195,8 @@ const accountRecord = z.object({
   }),
 });
 
-export function voxError(status: number, code: string, message: string) {
-  return new HandledError({ status, code: `VOX_${code}`, message });
+export function voxError(status: number, code: string, message: string, details?: Record<string, unknown>) {
+  return new HandledError({ status, code: `VOX_${code}`, message, ...(details ? { details } : {}) });
 }
 
 const invalidResponse = () => voxError(502, 'INVALID_RESPONSE', 'A Vox retornou uma resposta inesperada.');
@@ -412,9 +437,9 @@ export class VoximplantClient {
     }
     if (family === 'automated') {
       // Iniciar só existe para rascunho (availableActions): uma campanha antiga concluída nunca é reiniciada daqui.
-      const path = { start: '/api/v2/outbound/startCampaign', pause: '/api/v3/outbound/pauseCampaign', resume: '/api/v2/outbound/resumeCampaign' }[action];
-      // Pausar e retomar respondem `true`; a resposta de iniciar no modelo antigo ainda não foi vista na conta real.
-      await this.request(path, action === 'start' ? z.unknown() : z.literal(true), fields, { timeoutMs: 30_000 });
+      if (action === 'start') return this.startLegacyCampaign(id);
+      const path = { pause: '/api/v3/outbound/pauseCampaign', resume: '/api/v2/outbound/resumeCampaign' }[action];
+      await this.request(path, z.literal(true), fields, { timeoutMs: 30_000 });
     } else {
       await this.request('/api/v3/agentCampaigns/setCampaignStatus', z.literal(true), {
         ...fields, status: action === 'pause' ? 'paused' : 'ongoing',
@@ -566,7 +591,35 @@ export class VoximplantClient {
     }, { timeoutMs: 30_000 });
   }
 
-  async startLegacyCampaign(campaignId: number) {
+  /**
+   * Preparo da lista, como o painel da Kit faz antes de iniciar: valida a campanha (número, colunas) e liga a lista a
+   * ela (`call_list_id`). Sem isso a Vox recusa iniciar. Não disca. Devolve os problemas apontados (vazio = pronta).
+   */
+  async prepareLegacyCampaign(campaignId: number, listId?: number) {
+    let campaignListId = listId;
+    if (campaignListId === undefined) {
+      const { data } = await this.request('/api/v2/outbound/getMainList', z.object({ id: z.number().int().positive() }).passthrough(), {
+        campaign_id: String(campaignId),
+      });
+      campaignListId = data.id;
+    }
+    const { data } = await this.request('/api/v2/outbound/initPreparationProcess', preparationRecord, {
+      campaign_list_id: String(campaignListId),
+    }, { timeoutMs: 30_000 });
+    return (data.status_data?.errors ?? []).map((error) => ({
+      voxCode: error.code ?? null,
+      voxMessage: error.message?.slice(0, 200) ?? null,
+      message: (error.code ? PREPARATION_PROBLEMS[error.code] : undefined)
+        ?? `A Vox apontou um problema na campanha: ${error.message ?? 'sem descrição'}${error.code ? ` (código ${error.code})` : ''}.`,
+    }));
+  }
+
+  /** Prepara a lista e inicia. Problema no preparo vira erro com a explicação (a campanha continua em rascunho). */
+  async startLegacyCampaign(campaignId: number, listId?: number) {
+    const [problem] = await this.prepareLegacyCampaign(campaignId, listId);
+    if (problem) {
+      throw voxError(409, 'CAMPAIGN_NOT_READY', problem.message, { voxCode: problem.voxCode, voxMessage: problem.voxMessage });
+    }
     await this.request('/api/v2/outbound/startCampaign', z.unknown(), { id: String(campaignId) }, { timeoutMs: 30_000 });
     const { data } = await this.request('/api/v2/outbound/getCampaign', legacyCampaignRecord, { id: String(campaignId) });
     return { status: data.status };

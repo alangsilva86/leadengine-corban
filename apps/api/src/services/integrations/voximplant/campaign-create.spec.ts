@@ -58,6 +58,7 @@ function fakeClient(overrides: Partial<Record<string, unknown>> = {}) {
     uploadLegacyCallList: vi.fn(async () => ({ listId: 77 })),
     legacyMatchData: vi.fn(async () => ({ headers: ['phone', 'first_name', 'saque', 'saque_extenso'], keys: ['phone', 'first_name', 'convenio', 'UTC'] })),
     setLegacyMatchedProperties: vi.fn(async () => undefined),
+    prepareLegacyCampaign: vi.fn(async () => [] as Array<{ message: string }>),
     startLegacyCampaign: vi.fn(async () => ({ status: 'started' })),
     deleteLegacyCampaign: vi.fn(async () => undefined),
     ...overrides,
@@ -147,6 +148,7 @@ describe('criação da campanha na Vox', () => {
       campaign: { id: 901, family: 'automated', status: 'started' },
       audience: expect.objectContaining({ eligible: 3 }),
       skippedVariables: ['saque'],
+      warnings: [],
     });
     expect(client.createLegacyCampaign).toHaveBeenCalledWith({
       title: 'Paraipaba dezembro', scenario_id: '3051', phone_number_id: '385', max_lines: '2', max_attempts: '3', interval: '120',
@@ -164,7 +166,7 @@ describe('criação da campanha na Vox', () => {
       { key: '', value: 3, fromXLS: true, label: '', skip: true },
       { key: 'UTC', value: 'America/Sao_Paulo', fromXLS: false, label: '', skip: false },
     ]);
-    expect(client.startLegacyCampaign).toHaveBeenCalledWith(901);
+    expect(client.startLegacyCampaign).toHaveBeenCalledWith(901, 77);
     expect(db.campaignUpserts).toEqual([expect.objectContaining({ where: { tenantId_family_id: { tenantId: 't1', family: 'automated', id: 901 } } })]);
   });
 
@@ -178,7 +180,7 @@ describe('criação da campanha na Vox', () => {
     await createVoxCampaign(paulista as never, 't1', draft({ launch: { mode: 'schedule', at: '2026-12-12T13:00:00.000Z' } }), NOW);
     expect(paulista.createLegacyCampaign).toHaveBeenCalledWith(expect.objectContaining({ date_start: '2026-12-12 13:00:00' }));
     expect(paulista.updateLegacyCampaign).toHaveBeenCalledWith(902, expect.objectContaining({ date_start: '2026-12-12 10:00:00' }));
-    expect(paulista.startLegacyCampaign).toHaveBeenCalledWith(902);
+    expect(paulista.startLegacyCampaign).toHaveBeenCalledWith(902, 77);
     expect(voxDate(new Date('2026-12-12T13:00:00Z'), 'Fuso/Invalido')).toBe('2026-12-12 13:00:00');
   });
 
@@ -193,11 +195,26 @@ describe('criação da campanha na Vox', () => {
     expect(failing.deleteLegacyCampaign).toHaveBeenCalledWith(901);
   });
 
-  it('mantém o rascunho e avisa quando a Vox recusa o início', async () => {
-    const client = fakeClient({ startLegacyCampaign: vi.fn(async () => { throw new HandledError({ status: 409, code: 'VOX_REJECTED', message: 'A Vox não aceitou.' }); }) });
+  it('mantém o rascunho e repassa o motivo quando a Vox recusa o início', async () => {
+    const client = fakeClient({ startLegacyCampaign: vi.fn(async () => {
+      throw new HandledError({
+        status: 409, code: 'VOX_CAMPAIGN_NOT_READY', message: 'O número que faz as ligações não tem transferência configurada na Vox.',
+        details: { voxCode: 781, voxMessage: 'Phone number without redirection' },
+      });
+    }) });
     await expect(createVoxCampaign(client as never, 't1', draft(), NOW)).rejects.toMatchObject({
-      code: 'VOX_REJECTED', message: expect.stringContaining('rascunho'), details: { step: 'launch', campaignId: 901 },
+      code: 'VOX_CAMPAIGN_NOT_READY',
+      message: 'O número que faz as ligações não tem transferência configurada na Vox. A campanha ficou salva como rascunho na Vox.',
+      details: { step: 'launch', campaignId: 901, voxCode: 781, voxMessage: 'Phone number without redirection' },
     });
     expect(client.deleteLegacyCampaign).not.toHaveBeenCalled();
+  });
+
+  it('rascunho já avisa o que impediria iniciar, sem discar', async () => {
+    const client = fakeClient({ prepareLegacyCampaign: vi.fn(async () => [{ message: 'Número sem transferência.' }]) });
+    const result = await createVoxCampaign(client as never, 't1', draft({ launch: { mode: 'draft' } }), NOW);
+    expect(result.warnings).toEqual(['Número sem transferência.']);
+    expect(client.prepareLegacyCampaign).toHaveBeenCalledWith(901, 77);
+    expect(client.startLegacyCampaign).not.toHaveBeenCalled();
   });
 });

@@ -91,7 +91,17 @@ apagada (`outbound/deleteCampaign { id }`); se falha o início, ela fica como ra
    coluna `{ key, value: <índice>, fromXLS: true, label: "", skip }` (`key` = `phone` ou variável do roteiro; coluna que o
    roteiro não usa vai com `skip: true` e a resposta lista em `skippedVariables`), mais
    `{ key: "UTC", value: "America/Sao_Paulo", fromXLS: false }`.
-5. `outbound/startCampaign { id }`, quando "iniciar agora" ou "agendar" (com `date_start` no futuro, ela espera a data).
+5. `outbound/initPreparationProcess { campaign_list_id }` → `{ campaign, status_data: { status, errors: [{ code, message, level }] } }`:
+   o preparo que o painel faz antes de iniciar. Confere a campanha e **liga a lista a ela** (`call_list_id`); não disca.
+   Com erro em `status_data.errors` a lista não é ligada e a Vox recusa iniciar. Visto na conta real (11/12):
+   `781 Phone number without redirection` ("a campanha tem um número sem transferência"): o número que liga precisa
+   ter, na Kit, um roteiro ou número de transferência para quem liga de volta. Em rascunho o LeadEngine só prepara e
+   devolve os problemas como avisos.
+6. `outbound/startCampaign { id }`, quando "iniciar agora" ou "agendar" (com `date_start` no futuro, ela espera a data).
+   Iniciar um rascunho pela lista de campanhas faz `getMainList { campaign_id }` → preparo → `startCampaign`.
+
+Recusa da Vox sem tradução aparece com o texto dela (`A Vox não aceitou a operação: <motivo> (código N)`), e a falha
+na criação fica no log `integrations.voximplant.campaign.create_failed` com `step`, `voxCode` e `voxMessage`.
    Rascunho para aqui. Na lista de campanhas, um rascunho antigo tem a ação "iniciar" (só rascunho: campanha concluída
    nunca é reiniciada pelo LeadEngine).
 
@@ -103,7 +113,7 @@ a leitura de `date_start` e a exibição das estatísticas. Parâmetros `timezon
 a API reenvia `date_start` no fuso devolvido pela Vox quando ele não é UTC.
 
 Testado na conta real (rascunhos #3903–#3905, apagados): passos 1 a 4 e a ação "iniciar" aparecendo para o rascunho.
-**Não testado** (discaria): o passo 5 e o formato da resposta de `startCampaign`.
+**Não testado** (discaria): o passo 6 e o formato da resposta de `startCampaign`. O passo 5 foi testado (só prepara).
 
 O discador novo (v3) continua documentado abaixo para quando a conta tiver linhas livres nele: `campaigns/create` →
 `uploadContacts` → `getMatchData` → `setMatchedProperties` → `start`/`schedule` → `publishList` (é a publicação que põe os

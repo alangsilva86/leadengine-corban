@@ -12,7 +12,8 @@ const api = vi.hoisted(() => ({
   createCampaign: vi.fn(),
 }));
 vi.mock('../vox-api', () => api);
-vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
+const toast = vi.hoisted(() => ({ success: vi.fn(), error: vi.fn(), warning: vi.fn() }));
+vi.mock('sonner', () => ({ toast }));
 
 import { NewCampaignWizard } from '../NewCampaignWizard.jsx';
 
@@ -143,6 +144,37 @@ describe('NewCampaignWizard', () => {
     await waitFor(() => expect(api.previewAudience.mock.calls.at(-1)[0]).toEqual({
       revision: 'rev-1', source: { type: 'crm', stages: ['proposta'], convenios: ['Paraipaba'] },
     }));
+  });
+
+  it('quando a Vox recusa iniciar e guarda o rascunho, fecha e explica (não cria outro a cada tentativa)', async () => {
+    const user = userEvent.setup();
+    api.readResources.mockResolvedValue(resources());
+    api.readScenario.mockResolvedValue({ id: 2427, variables: ['first_name'], steps: [] });
+    api.previewAudience.mockResolvedValue({ counts: { total: 2, eligible: 2, excluded: {} }, variables: ['phone', 'first_name'], sample: [] });
+    api.createCampaign.mockRejectedValue(Object.assign(new Error('recusa'), {
+      status: 409,
+      payload: { error: {
+        code: 'VOX_CAMPAIGN_NOT_READY',
+        message: 'O número que faz as ligações não tem transferência configurada na Vox. A campanha ficou salva como rascunho na Vox.',
+        details: { step: 'launch', campaignId: 3906, voxCode: 781 },
+      } },
+    }));
+    const { onOpenChange } = renderWizard();
+
+    await user.type(await screen.findByLabelText('Nome da campanha'), 'Leads novos');
+    await user.selectOptions(screen.getByLabelText('Roteiro da ligação'), '2427');
+    await user.selectOptions(screen.getByLabelText('Número que vai ligar'), '385');
+    await user.click(screen.getByRole('button', { name: 'Continuar' }));
+    await user.click(screen.getByRole('button', { name: /Leads do LeadEngine/ }));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Continuar' })).toBeEnabled());
+    await user.click(screen.getByRole('button', { name: 'Continuar' }));
+    await user.click(screen.getByRole('button', { name: 'Continuar' }));
+    await user.click(screen.getByLabelText(/Iniciar agora/));
+    await user.click(screen.getByRole('button', { name: 'Criar e iniciar ligações' }));
+
+    await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
+    expect(toast.error).toHaveBeenCalledWith(expect.stringContaining('inicie o rascunho pela lista de campanhas'), expect.anything());
+    expect(api.createCampaign).toHaveBeenCalledTimes(1);
   });
 
   it('não bloqueia pelas linhas "livres" do discador novo, só quando a conta não tem linhas', async () => {
