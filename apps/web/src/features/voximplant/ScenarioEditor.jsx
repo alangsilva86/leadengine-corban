@@ -62,7 +62,9 @@ function originalValue(step, field) {
   return step.fields[field];
 }
 
-const isConflict = (error) => error?.status === 409;
+// Só o conflito de versão pede para recarregar. As outras recusas (inclusive as da própria Vox, que também chegam
+// como 409) mostram o motivo que a API devolveu.
+const isConflict = (error) => error?.payload?.error?.code === 'VOX_SCENARIO_CHANGED';
 
 function VariableTextarea({ id, label, value, onChange, variables, limit, disabled, description }) {
   const ref = useRef(null);

@@ -112,12 +112,25 @@ describe('ScenarioEditor', () => {
   it('pede para recarregar quando a Vox recusa por conflito', async () => {
     const user = userEvent.setup();
     api.readScenario.mockResolvedValue(view);
-    api.saveScenarioDraft.mockRejectedValue(Object.assign(new Error('conflito'), { status: 409 }));
+    api.saveScenarioDraft.mockRejectedValue(Object.assign(new Error('conflito'), { status: 409, payload: { error: { code: 'VOX_SCENARIO_CHANGED' } } }));
     renderEditor();
     const [ask] = await screen.findAllByLabelText('O que a ligação fala');
     await user.type(ask, '!');
     await user.click(screen.getByRole('button', { name: 'Salvar rascunho' }));
     expect(await screen.findByRole('button', { name: 'Recarregar roteiro' })).toBeInTheDocument();
+  });
+
+  it('quando a Vox recusa publicar, mostra o motivo dela em vez de pedir para recarregar', async () => {
+    const user = userEvent.setup();
+    api.readScenario.mockResolvedValue({ ...view, hasUnpublishedChanges: true });
+    api.publishScenario.mockRejectedValue(Object.assign(new Error('A Vox não aceitou a operação: Scenario has errors (código 601).'), {
+      status: 409, payload: { error: { code: 'VOX_REJECTED', message: 'A Vox não aceitou a operação: Scenario has errors (código 601).' } },
+    }));
+    renderEditor();
+    await user.click(await screen.findByRole('button', { name: 'Publicar' }));
+    await user.click(await screen.findByRole('button', { name: 'Publicar mesmo assim' }));
+    expect(await screen.findByText(/A Vox não aceitou a operação: Scenario has errors/)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Recarregar roteiro' })).not.toBeInTheDocument();
   });
 
   it('é só leitura para quem não é administrador', async () => {

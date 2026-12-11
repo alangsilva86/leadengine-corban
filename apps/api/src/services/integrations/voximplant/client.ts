@@ -1,5 +1,6 @@
 import { z } from 'zod';
 
+import { logger } from '../../../config/logger';
 import { HandledError } from '../../../utils/http-validation';
 import { callStage } from './stage';
 
@@ -87,6 +88,18 @@ const preparationRecord = z.object({
     errors: z.array(z.object({ code: z.number().int().nullish(), message: z.string().nullish(), level: z.string().nullish() }).passthrough()).nullish(),
   }).passthrough().nullish(),
 }).passthrough();
+
+/** Registra a recusa com o método da Vox e o motivo que ela deu (texto da Vox, sem dados da requisição). */
+function logged<T extends { code?: string; details?: unknown }>(error: T, method: string, httpStatus: number, payload?: unknown): T {
+  const details = (error.details ?? {}) as { voxCode?: unknown; voxMessage?: unknown };
+  // Erro HTTP fora do formato habitual: a Vox costuma mandar o motivo em `message`.
+  const raw = (payload as { message?: unknown } | null | undefined)?.message;
+  logger.warn('integrations.voximplant.refused', {
+    method, httpStatus, code: error.code ?? null, voxCode: details.voxCode ?? null,
+    voxMessage: details.voxMessage ?? (typeof raw === 'string' ? raw.slice(0, 200) : null),
+  });
+  return error;
+}
 
 function rejection(result: unknown) {
   const parsed = failureResult.safeParse(result);
@@ -381,13 +394,13 @@ export class VoximplantClient {
     if (!response.ok) {
       // Recusa de negócio (ex.: 422 "Exceeded the maximum number of lines") vem com o motivo no corpo.
       if (envelope.success && !envelope.data.success && response.status !== 401 && response.status !== 403) {
-        throw rejection(envelope.data.result);
+        throw logged(rejection(envelope.data.result), path, response.status);
       }
-      throw responseError(response.status);
+      throw logged(responseError(response.status), path, response.status, payload);
     }
 
     if (!envelope.success) throw invalidResponse();
-    if (!envelope.data.success) throw rejection(envelope.data.result);
+    if (!envelope.data.success) throw logged(rejection(envelope.data.result), path, response.status);
     const result = schema.safeParse(envelope.data.result);
     if (!result.success) throw invalidResponse();
     return { data: result.data, meta: envelope.data._meta };
