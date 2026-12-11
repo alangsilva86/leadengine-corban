@@ -273,7 +273,8 @@ export function NewCampaignWizard({ open, onOpenChange, connection, tenantKey, o
   });
 
   const lines = resources.data?.lines;
-  const available = lines?.available ?? 0;
+  // O modelo antigo (o que a conta usa) limita só pelo total de linhas da conta, não pelas "livres" do discador novo.
+  const available = lines?.max ?? 0;
   useEffect(() => {
     if (lines && form.maxLines === null) update({ maxLines: Math.max(1, Math.min(available, 5)) });
   }, [lines, available, form.maxLines]);
@@ -355,7 +356,7 @@ export function NewCampaignWizard({ open, onOpenChange, connection, tenantKey, o
       return null;
     },
     () => {
-      if (available < 1) return 'Não há linhas livres na conta.';
+      if (available < 1) return 'A conta da Vox não tem linhas de ligação.';
       if (!Number.isInteger(form.maxLines) || form.maxLines < 1 || form.maxLines > available) return `Escolha de 1 a ${available} linhas.`;
       if (!form.start || !form.end || form.start >= form.end) return 'O horário final precisa ser depois do inicial.';
       return null;
@@ -389,6 +390,10 @@ export function NewCampaignWizard({ open, onOpenChange, connection, tenantKey, o
       toast.success(form.launchMode === 'now'
         ? `Campanha criada. ${number.format(calls)} contatos na fila de ligação.`
         : form.launchMode === 'schedule' ? 'Campanha criada e agendada.' : 'Rascunho criado na Vox.');
+      const skipped = result?.skippedVariables ?? [];
+      if (skipped.length) {
+        toast.warning(`O roteiro não usa ${skipped.join(', ')}: ${skipped.length === 1 ? 'essa coluna foi ignorada' : 'essas colunas foram ignoradas'}.`);
+      }
       void queryClient.invalidateQueries({ queryKey: ['voximplant', tenantKey, 'campaigns'] });
       void queryClient.invalidateQueries({ queryKey: ['voximplant', tenantKey, 'resources'] });
       onOpenChange(false);
@@ -420,7 +425,7 @@ export function NewCampaignWizard({ open, onOpenChange, connection, tenantKey, o
           {lines && available < 1 && (
             <div role="alert" className="flex gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2.5 text-sm text-amber-900 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-200">
               <AlertTriangle aria-hidden="true" className="mt-0.5 size-4 shrink-0" />
-              <span>Todas as {number.format(lines.max)} linhas da conta estão em uso por outra campanha. Pause ou conclua uma campanha para liberar linhas.</span>
+              <span>A conta da Vox não tem linhas de ligação contratadas.</span>
             </div>
           )}
 
@@ -527,7 +532,7 @@ export function NewCampaignWizard({ open, onOpenChange, connection, tenantKey, o
 
           {resources.isSuccess && step === 2 && (
             <div className="space-y-5">
-              <Field label="Ligações ao mesmo tempo" htmlFor="vox-wizard-lines" hint={`${number.format(available)} de ${number.format(lines?.max ?? 0)} linhas livres na conta.`}>
+              <Field label="Ligações ao mesmo tempo" htmlFor="vox-wizard-lines" hint={`A conta tem ${number.format(available)} ${available === 1 ? 'linha' : 'linhas'}. Campanhas rodando juntas dividem essas linhas.`}>
                 <div className="flex items-center gap-3">
                   <input id="vox-wizard-lines" type="range" min={1} max={Math.max(1, available)} step={1} value={form.maxLines ?? 1} disabled={available < 1} className="w-full max-w-xs" onChange={(event) => update({ maxLines: Number(event.target.value) })} />
                   <span className="w-8 text-right font-medium tabular-nums">{available < 1 ? 0 : form.maxLines}</span>

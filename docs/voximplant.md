@@ -20,14 +20,15 @@ com `access_token` no corpo (form-urlencoded, ou multipart para arquivos).
 | Números | `phone/searchNumbers` (v3) | `id`, `phone_number`, `can_be_used` |
 | Histórico | `history/searchCalls` (v4) | 50 por página, cursor; datas em UTC |
 
-**Linhas.** Cada campanha reserva `max_lines` linhas da conta enquanto não termina. Com
-`available_lines_count = 0` a Vox recusa criar campanha, mesmo rascunho (`code 614`, "Exceeded the maximum number
-of lines"; com `max_lines=0`, "Max Lines must be no less than 1"). A tela mostra as linhas livres antes do usuário
-preencher o formulário.
+**Linhas: os dois modelos contam diferente** (visto no código do painel da Kit e na conta real em 11/12/2026):
 
-Observado em 11/12/2026: depois de todas as 60 campanhas legadas ficarem `completed` (a última, #3902, com
-`max_lines=5` e `permanent=true`), a conta continuou com `available_lines_count = 0` de 5 por pelo menos 20 min.
-Campanhas legadas "permanentes" parecem não devolver as linhas ao terminar; quem libera é a Vox (painel ou suporte).
+- **Discador novo (v3, `campaigns/*`)**: só cria com linha em `available_lines_count`; com 0 recusa até rascunho
+  (`code 614`, "Exceeded the maximum number of lines"). Nesta conta o contador fica em 0 mesmo com todas as campanhas
+  concluídas: todas as campanhas antigas são `permanent=true` (o painel antigo sempre cria assim), e a soma das linhas
+  delas (147) passa do total da conta (5).
+- **Modelo antigo (`outbound/*`)**: o formulário limita `max_lines` só por `max_lines_count` (o total da conta) e a
+  API cria com `available_lines_count = 0`. É o que a conta usa (todas as campanhas são desse modelo), e é onde o
+  LeadEngine cria.
 
 ## 2. Roteiros (cenários)
 
@@ -57,29 +58,40 @@ reescreve o corpo como JSON válido preservando as outras chaves que puderem ser
 
 ## 3. Criar campanha
 
-Sequência no servidor (`POST /campaigns`), sempre na ordem. Se um passo até o 4 falha, a campanha criada é apagada
-(`campaigns/delete`); se falha o início ou a publicação, a campanha fica como rascunho na Vox. Nos dois casos a
-resposta diz o passo (`details.step`) e o id (`details.campaignId`):
+Modelo antigo (`outbound`, v2), na ordem do painel da Kit. Se um passo antes de iniciar falha, a campanha criada é
+apagada (`outbound/deleteCampaign { id }`); se falha o início, ela fica como rascunho. A resposta de erro diz o passo
+(`details.step`) e o id (`details.campaignId`).
 
-1. `campaigns/create` (v3), campos form-urlencoded:
-   `title`, `type=automated`, `scenario_id`, `max_lines` (≥ 1, ≤ linhas livres), `max_attempts=140`,
-   `region=south_america`, `task_priority_strategy=repeated_attempts`,
-   `dialing_strategy=[{"id":<uuid>,"key":"phone1","name":"Telefone","dial_up_time_sec":40,"interval_min":[<min>…],"max_attempts":<n>}]`,
-   `working_time=["HH:MM","HH:MM"]`, `phone_numbers={"phone_number_ids":[<id>]}`, `supervisors=[]`, `dnc_list_ids=[]`,
-   e `planned_date_start` quando agendada.
-2. `campaigns/uploadContacts` (multipart: `file` = CSV gerado pela API, `id` = campanha) → `result.id` = lista.
-3. `campaigns/getMatchData { campaign_list_id }` → colunas.
-4. `campaigns/setMatchedProperties { campaign_list_id, properties: JSON [{ key, label, value: <índice da coluna>, skip:false }] }`
-   com `key` = `phone1` (telefone), `timezone`, ou o nome da variável do roteiro.
-5. `campaigns/start { id }` ou `campaigns/schedule { id }`; ou nada (fica rascunho e a lista não é publicada).
-6. `campaigns/publishList` (multipart `campaign_id`, `campaign_list_ids=[<lista>]`). É a publicação que põe os
-   contatos para discar, e o painel da Kit faz nessa ordem (iniciar → publicar). Ao iniciar depois um rascunho pela
-   lista de campanhas, o LeadEngine publica as listas em rascunho (`campaigns/searchLists`, status `draft`).
+1. `outbound/createCampaign` (form-urlencoded): `title`, `permanent=1`, `scenario_id`, `phone_number_id`,
+   `max_lines` (≤ total da conta), `max_attempts` (tentativas por contato), `interval` (minutos entre tentativas),
+   `time_start`/`time_end` (`HH:MM:SS`), `region_enabled=0` e, só quando agendada, `date_start` (`yyyy-MM-dd HH:mm:ss`).
+   Sem `date_start` a campanha roda assim que iniciada, até acabar a lista. Volta `status: draft`.
+2. `outbound/uploadCallList` (multipart: `file`, `type=1`, `campaign_id`) → `result.id` = lista. **Só aceita .xls/.xlsx**
+   ("Only files with these extensions are allowed: xls, xlsx."); a API gera o XLSX sem dependência (`xlsx.ts`), com todas
+   as células como texto.
+3. `outbound/getMatchData { campaign_list_id }` → `data` (linhas do arquivo, a primeira é o cabeçalho) e `json` (as chaves
+   que o roteiro aceita, com `phone` e `UTC`). Enquanto processa o arquivo responde `code 453`: espera 5 s e repete.
+4. `outbound/setMatchedProperties { hide_header: 0, campaign_list_id, properties }`, `properties` = JSON com uma entrada por
+   coluna `{ key, value: <índice>, fromXLS: true, label: "", skip }` (`key` = `phone` ou variável do roteiro; coluna que o
+   roteiro não usa vai com `skip: true` e a resposta lista em `skippedVariables`), mais
+   `{ key: "UTC", value: "America/Sao_Paulo", fromXLS: false }`.
+5. `outbound/startCampaign { id }`, quando "iniciar agora" ou "agendar" (com `date_start` no futuro, ela espera a data).
+   Rascunho para aqui. Na lista de campanhas, um rascunho antigo tem a ação "iniciar" (só rascunho: campanha concluída
+   nunca é reiniciada pelo LeadEngine).
 
-Não testado na conta real (seria discar): os passos 5 e 6 e o formato de `planned_date_start`. Os passos 1 a 4 estão
-bloqueados enquanto a conta não tiver linha livre.
+**Horário e fuso.** A janela `time_start`–`time_end` vale no horário local de cada contato, calculado pela coluna `UTC` da
+lista (texto do próprio painel: "The system uses local time of each callee… When disabled, the campaign calls customers
+24/7"). Por isso todo contato vai com `UTC = America/Sao_Paulo`. O fuso da campanha vem do perfil do usuário dono do
+token (o usuário de API da conta está em `UTC`; as campanhas feitas no painel ficam em `America/Sao_Paulo`): ele só muda
+a leitura de `date_start` e a exibição das estatísticas. Parâmetros `timezone`/`utc`/`time_zone` no create são ignorados;
+a API reenvia `date_start` no fuso devolvido pela Vox quando ele não é UTC.
 
-O CSV gerado tem `phone` (só dígitos, com 55), `timezone` (`America/Sao_Paulo`) e uma coluna por variável.
+Testado na conta real (rascunhos #3903–#3905, apagados): passos 1 a 4 e a ação "iniciar" aparecendo para o rascunho.
+**Não testado** (discaria): o passo 5 e o formato da resposta de `startCampaign`.
+
+O discador novo (v3) continua documentado abaixo para quando a conta tiver linhas livres nele: `campaigns/create` →
+`uploadContacts` → `getMatchData` → `setMatchedProperties` → `start`/`schedule` → `publishList` (é a publicação que põe os
+contatos para discar; ao iniciar um rascunho v3 pela lista, o LeadEngine publica as listas em rascunho).
 
 ### Contatos
 

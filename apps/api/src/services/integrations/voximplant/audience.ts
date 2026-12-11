@@ -58,7 +58,7 @@ export type AudienceSource = z.infer<typeof audienceSourceSchema>;
 const CRM_VARIABLES = ['first_name', 'nome', 'convenio', 'matricula', 'saque', 'margem'];
 
 const brl = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' });
-const cents = (value: number | null | undefined) => (typeof value === 'number' ? brl.format(value / 100).replace(/ /g, ' ') : '');
+const cents = (value: number | null | undefined) => (typeof value === 'number' ? brl.format(value / 100).replace(/\u00a0/g, ' ') : '');
 const firstName = (fullName: string) => {
   const word = fullName.trim().split(/\s+/)[0] ?? '';
   return word ? word.charAt(0).toLocaleUpperCase('pt-BR') + word.slice(1).toLocaleLowerCase('pt-BR') : '';
@@ -243,10 +243,10 @@ export function audienceSample(result: AudienceResult) {
 }
 
 /** CSV enviado à Vox: phone; timezone; variáveis. */
-export function audienceCsv(result: AudienceResult): { csv: string; columns: string[] } {
-  const columns = ['phone', 'timezone', ...result.variables];
-  const escape = (value: string) => (/[;"\r\n]/.test(value) ? `"${value.replaceAll('"', '""')}"` : value);
-  const lines = result.contacts.map((contact) => [contact.phone, TIME_ZONE, ...result.variables.map((name) => contact.variables[name] ?? '')]
-    .map(escape).join(';'));
-  return { csv: `${columns.join(';')}\n${lines.join('\n')}\n`, columns };
+/** Tabela enviada à Vox (primeira linha = cabeçalho): telefone e uma coluna por variável. O fuso vai no mapeamento. */
+export function audienceTable(result: AudienceResult): string[][] {
+  return [
+    ['phone', ...result.variables],
+    ...result.contacts.map((contact) => [contact.phone, ...result.variables.map((name) => contact.variables[name] ?? '')]),
+  ];
 }

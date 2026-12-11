@@ -29,8 +29,8 @@ vi.mock('../../outreach/settings', () => ({
 }));
 vi.mock('../../../config/logger', () => ({ logger: { info: vi.fn(), warn: vi.fn() } }));
 
-import { audienceCsv, resolveAudience } from './audience';
-import { createVoxCampaign, type CampaignDraft } from './campaign-create';
+import { audienceTable, resolveAudience } from './audience';
+import { createVoxCampaign, voxDate, type CampaignDraft } from './campaign-create';
 
 const NOW = new Date('2026-12-11T15:00:00Z');
 const hash = (phone: string) => fingerprintPhone(phone)!.hash;
@@ -51,14 +51,15 @@ const rowsSource = {
 
 function fakeClient(overrides: Partial<Record<string, unknown>> = {}) {
   return {
-    getAccount: vi.fn(async () => ({ currency: 'USD', balance: 10, lines: { max: 5, available: 5 } })),
-    createCampaign: vi.fn(async () => ({ id: 901, status: 'draft' })),
-    uploadContacts: vi.fn(async () => ({ listId: 77 })),
-    matchData: vi.fn(async () => ({ headers: ['phone', 'timezone', 'first_name', 'saque'] })),
-    setMatchedProperties: vi.fn(async () => undefined),
-    launchCampaign: vi.fn(async () => ({ status: 'ongoing' })),
-    publishList: vi.fn(async () => undefined),
-    deleteCampaign: vi.fn(async () => undefined),
+    // Como na conta real: 5 linhas e nenhuma "livre" para o discador novo; o modelo antigo cria mesmo assim.
+    getAccount: vi.fn(async () => ({ currency: 'USD', balance: 10, lines: { max: 5, available: 0 } })),
+    createLegacyCampaign: vi.fn(async () => ({ id: 901, status: 'draft', timezone: 'UTC' })),
+    updateLegacyCampaign: vi.fn(async () => undefined),
+    uploadLegacyCallList: vi.fn(async () => ({ listId: 77 })),
+    legacyMatchData: vi.fn(async () => ({ headers: ['phone', 'first_name', 'saque'], keys: ['phone', 'first_name', 'convenio', 'UTC'] })),
+    setLegacyMatchedProperties: vi.fn(async () => undefined),
+    startLegacyCampaign: vi.fn(async () => ({ status: 'started' })),
+    deleteLegacyCampaign: vi.fn(async () => undefined),
     ...overrides,
   };
 }
@@ -79,17 +80,17 @@ describe('público da campanha', () => {
     vi.clearAllMocks();
   });
 
-  it('planilha: normaliza telefones, conta cada exclusão e gera o CSV da Vox', async () => {
+  it('planilha: normaliza telefones, conta cada exclusão e monta a tabela enviada à Vox', async () => {
     const result = await resolveAudience('t1', rowsSource, NOW);
     expect(result.counts).toEqual({
       total: 6, eligible: 2, excluded: { DUPLICATE: 1, NO_PHONE: 1, INVALID_PHONE: 1, OPT_OUT: 1 },
     });
     expect(result.contacts.map((contact) => contact.phone)).toEqual(['5585991016749', '5521977776666']);
-    expect(audienceCsv(result).csv).toBe(
-      'phone;timezone;first_name;saque\n'
-      + '5585991016749;America/Sao_Paulo;Ana;R$ 3.317,30\n'
-      + '5521977776666;America/Sao_Paulo;"Bruno; ""Jr""";R$ 10,00\n',
-    );
+    expect(audienceTable(result)).toEqual([
+      ['phone', 'first_name', 'saque'],
+      ['5585991016749', 'Ana', 'R$ 3.317,30'],
+      ['5521977776666', 'Bruno; "Jr"', 'R$ 10,00'],
+    ]);
   });
 
   it('leads do CRM: aplica base legal, INSS, bloqueio e falecimento, e monta as variáveis do Margens', async () => {
@@ -136,50 +137,63 @@ describe('criação da campanha na Vox', () => {
     vi.clearAllMocks();
   });
 
-  it('cria, envia os contatos, mapeia as colunas e só publica a lista depois de iniciar', async () => {
+  it('cria no modelo antigo mesmo sem linha "livre", envia a planilha, mapeia telefone, variáveis e fuso, e inicia', async () => {
     const client = fakeClient();
     const result = await createVoxCampaign(client as never, 't1', draft(), NOW);
 
-    expect(result).toEqual({ campaign: { id: 901, status: 'ongoing' }, audience: expect.objectContaining({ eligible: 3 }) });
-    const [fields] = client.createCampaign.mock.calls[0] as unknown as [Record<string, string>];
-    expect(fields).toMatchObject({
-      title: 'Paraipaba dezembro', type: 'automated', scenario_id: '3051', max_lines: '2', region: 'south_america',
-      working_time: '["09:00","18:00"]', phone_numbers: '{"phone_number_ids":[385]}',
+    expect(result).toEqual({
+      campaign: { id: 901, family: 'automated', status: 'started' },
+      audience: expect.objectContaining({ eligible: 3 }),
+      skippedVariables: ['saque'],
     });
-    expect(JSON.parse(fields.dialing_strategy!)).toEqual([expect.objectContaining({ key: 'phone1', max_attempts: 3, interval_min: [120, 120] })]);
-    expect(client.setMatchedProperties).toHaveBeenCalledWith(77, [
-      { key: 'phone1', label: 'Telefone', value: 0 }, { key: 'timezone', label: 'timezone', value: 1 },
-      { key: 'first_name', label: 'first_name', value: 2 }, { key: 'saque', label: 'saque', value: 3 },
+    expect(client.createLegacyCampaign).toHaveBeenCalledWith({
+      title: 'Paraipaba dezembro', scenario_id: '3051', phone_number_id: '385', max_lines: '2', max_attempts: '3', interval: '120',
+      time_start: '09:00:00', time_end: '18:00:00', region_enabled: '0',
+    });
+    const [campaignId, xlsx] = client.uploadLegacyCallList.mock.calls[0] as unknown as [number, Buffer];
+    expect(campaignId).toBe(901);
+    expect(Buffer.from(xlsx).subarray(0, 2).toString()).toBe('PK');
+    // "saque" não é variável do roteiro: a coluna vai, mas fica ignorada, e a resposta avisa.
+    expect(client.setLegacyMatchedProperties).toHaveBeenCalledWith(77, [
+      { key: 'phone', value: 0, fromXLS: true, label: '', skip: false },
+      { key: 'first_name', value: 1, fromXLS: true, label: '', skip: false },
+      { key: '', value: 2, fromXLS: true, label: '', skip: true },
+      { key: 'UTC', value: 'America/Sao_Paulo', fromXLS: false, label: '', skip: false },
     ]);
-    const order = (fn: { mock: { invocationCallOrder: number[] } }) => fn.mock.invocationCallOrder[0]!;
-    expect(order(client.launchCampaign)).toBeLessThan(order(client.publishList));
-    expect(client.launchCampaign).toHaveBeenCalledWith(901, 'start');
-    expect(db.campaignUpserts).toHaveLength(1);
+    expect(client.startLegacyCampaign).toHaveBeenCalledWith(901);
+    expect(db.campaignUpserts).toEqual([expect.objectContaining({ where: { tenantId_family_id: { tenantId: 't1', family: 'automated', id: 901 } } })]);
   });
 
-  it('rascunho não inicia nem publica a lista', async () => {
+  it('rascunho não inicia; agendada manda a data de início no fuso da campanha', async () => {
     const client = fakeClient();
     await createVoxCampaign(client as never, 't1', draft({ launch: { mode: 'draft' } }), NOW);
-    expect(client.launchCampaign).not.toHaveBeenCalled();
-    expect(client.publishList).not.toHaveBeenCalled();
+    expect(client.startLegacyCampaign).not.toHaveBeenCalled();
+    expect(client.updateLegacyCampaign).not.toHaveBeenCalled();
+
+    const paulista = fakeClient({ createLegacyCampaign: vi.fn(async () => ({ id: 902, status: 'draft', timezone: 'America/Sao_Paulo' })) });
+    await createVoxCampaign(paulista as never, 't1', draft({ launch: { mode: 'schedule', at: '2026-12-12T13:00:00.000Z' } }), NOW);
+    expect(paulista.createLegacyCampaign).toHaveBeenCalledWith(expect.objectContaining({ date_start: '2026-12-12 13:00:00' }));
+    expect(paulista.updateLegacyCampaign).toHaveBeenCalledWith(902, expect.objectContaining({ date_start: '2026-12-12 10:00:00' }));
+    expect(paulista.startLegacyCampaign).toHaveBeenCalledWith(902);
+    expect(voxDate(new Date('2026-12-12T13:00:00Z'), 'Fuso/Invalido')).toBe('2026-12-12 13:00:00');
   });
 
-  it('recusa antes de criar quando faltam linhas, e apaga o rascunho se o envio de contatos falhar', async () => {
-    const busy = fakeClient({ getAccount: vi.fn(async () => ({ currency: 'USD', balance: 1, lines: { max: 5, available: 0 } })) });
-    await expect(createVoxCampaign(busy as never, 't1', draft(), NOW)).rejects.toMatchObject({ code: 'VOX_NO_LINES' });
-    expect(busy.createCampaign).not.toHaveBeenCalled();
+  it('recusa mais linhas do que a conta tem, e apaga a campanha se o envio de contatos falhar', async () => {
+    const small = fakeClient({ getAccount: vi.fn(async () => ({ currency: 'USD', balance: 1, lines: { max: 1, available: 0 } })) });
+    await expect(createVoxCampaign(small as never, 't1', draft(), NOW)).rejects.toMatchObject({ code: 'VOX_TOO_MANY_LINES' });
+    expect(small.createLegacyCampaign).not.toHaveBeenCalled();
 
-    const failing = fakeClient({ uploadContacts: vi.fn(async () => { throw new HandledError({ status: 504, code: 'VOX_TIMEOUT', message: 'demorou' }); }) });
+    const failing = fakeClient({ uploadLegacyCallList: vi.fn(async () => { throw new HandledError({ status: 504, code: 'VOX_TIMEOUT', message: 'demorou' }); }) });
     await expect(createVoxCampaign(failing as never, 't1', draft(), NOW))
       .rejects.toMatchObject({ code: 'VOX_TIMEOUT', details: { step: 'contacts', campaignId: null } });
-    expect(failing.deleteCampaign).toHaveBeenCalledWith(901);
+    expect(failing.deleteLegacyCampaign).toHaveBeenCalledWith(901);
   });
 
   it('mantém o rascunho e avisa quando a Vox recusa o início', async () => {
-    const client = fakeClient({ launchCampaign: vi.fn(async () => { throw new HandledError({ status: 409, code: 'VOX_REJECTED', message: 'A Vox não aceitou.' }); }) });
+    const client = fakeClient({ startLegacyCampaign: vi.fn(async () => { throw new HandledError({ status: 409, code: 'VOX_REJECTED', message: 'A Vox não aceitou.' }); }) });
     await expect(createVoxCampaign(client as never, 't1', draft(), NOW)).rejects.toMatchObject({
       code: 'VOX_REJECTED', message: expect.stringContaining('rascunho'), details: { step: 'launch', campaignId: 901 },
     });
-    expect(client.deleteCampaign).not.toHaveBeenCalled();
+    expect(client.deleteLegacyCampaign).not.toHaveBeenCalled();
   });
 });

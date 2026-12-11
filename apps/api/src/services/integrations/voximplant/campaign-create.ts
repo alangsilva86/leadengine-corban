@@ -1,17 +1,20 @@
-import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 
 import { logger } from '../../../config/logger';
 import { prisma } from '../../../lib/prisma';
 import { HandledError } from '../../../utils/http-validation';
-import { audienceCsv, audienceSourceSchema, resolveAudience } from './audience';
-import type { VoximplantClient } from './client';
+import { audienceSourceSchema, audienceTable, resolveAudience, TIME_ZONE } from './audience';
+import type { LegacyProperty, VoximplantClient } from './client';
+import { buildXlsx } from './xlsx';
 
 /**
- * Criação de campanha no discador atual da Vox (v3), na ordem do próprio painel da Kit:
- *   create → uploadContacts → getMatchData → setMatchedProperties → (start | schedule) → publishList.
- * A lista só é publicada depois de iniciar/agendar: publicar é o que coloca os contatos para discar.
- * Falha antes de iniciar apaga o rascunho (não sobra campanha vazia na Vox); falha ao iniciar deixa o rascunho.
+ * Criação de campanha no modelo antigo da Vox (outbound), o que a conta usa e o painel da Kit deixa criar:
+ *   createCampaign → uploadCallList (.xlsx) → getMatchData → setMatchedProperties → startCampaign.
+ * O discador novo (v3) recusa criar enquanto `available_lines_count` for 0, e nesta conta ele fica em 0 por causa das
+ * campanhas antigas permanentes; o modelo antigo limita só pelo total de linhas.
+ * A janela de horário vale no horário local de cada contato, dado pela coluna `UTC` (sem ela a Vox liga 24h): por isso
+ * todo contato recebe UTC = America/Sao_Paulo. O fuso da campanha (o do usuário de API) só muda as datas de início.
+ * Falha antes de iniciar apaga a campanha (não sobra campanha vazia na Vox); falha ao iniciar deixa o rascunho.
  */
 
 const time = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'Use o formato HH:MM.');
@@ -33,7 +36,16 @@ export const campaignDraftSchema = z.object({
 });
 export type CampaignDraft = z.infer<typeof campaignDraftSchema>;
 
-const voxDate = (value: Date) => value.toISOString().slice(0, 19).replace('T', ' ');
+/** "yyyy-MM-dd HH:mm:ss" no fuso da campanha (as datas do modelo antigo são locais à campanha). */
+export function voxDate(value: Date, timeZone: string) {
+  try {
+    return new Intl.DateTimeFormat('sv-SE', {
+      timeZone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
+    }).format(value);
+  } catch {
+    return value.toISOString().slice(0, 19).replace('T', ' ');
+  }
+}
 
 const failed = (step: string, campaignId: number | null, cause: unknown, kept: boolean) => {
   const base = cause instanceof HandledError ? cause : null;
@@ -53,12 +65,10 @@ export async function createVoxCampaign(client: VoximplantClient, tenantId: stri
   }
 
   const { lines } = await client.getAccount();
-  if (lines.available < draft.maxLines) {
+  if (draft.maxLines > lines.max) {
     throw new HandledError({
-      status: 409, code: 'VOX_NO_LINES',
-      message: lines.available === 0
-        ? `Todas as ${lines.max} linhas da conta estão em uso. Pause ou conclua uma campanha para liberar linhas.`
-        : `Só há ${lines.available} de ${lines.max} linhas livres. Diminua as ligações simultâneas.`,
+      status: 409, code: 'VOX_TOO_MANY_LINES',
+      message: `A conta tem ${lines.max} ${lines.max === 1 ? 'linha' : 'linhas'}. Escolha no máximo ${lines.max} ligações ao mesmo tempo.`,
       details: { lines },
     });
   }
@@ -70,61 +80,62 @@ export async function createVoxCampaign(client: VoximplantClient, tenantId: stri
     });
   }
 
+  const startAt = draft.launch.mode === 'schedule' ? new Date(draft.launch.at) : null;
+  const fields = (timeZone: string): Record<string, string> => ({
+    title: draft.title,
+    scenario_id: String(draft.scenarioId),
+    phone_number_id: String(draft.phoneNumberId),
+    max_lines: String(draft.maxLines),
+    max_attempts: String(draft.attempts.max),
+    interval: String(draft.attempts.intervalMinutes),
+    time_start: `${draft.workingTime.start}:00`,
+    time_end: `${draft.workingTime.end}:00`,
+    region_enabled: '0',
+    ...(startAt ? { date_start: voxDate(startAt, timeZone) } : {}),
+  });
+
   let campaignId: number | null = null;
   let step = 'create';
   try {
-    const created = await client.createCampaign({
-      title: draft.title,
-      type: 'automated',
-      scenario_id: String(draft.scenarioId),
-      max_lines: String(draft.maxLines),
-      max_attempts: '140',
-      region: 'south_america',
-      task_priority_strategy: 'repeated_attempts',
-      dialing_strategy: JSON.stringify([{
-        id: randomUUID(), key: 'phone1', name: 'Telefone', dial_up_time_sec: 40,
-        interval_min: Array.from({ length: draft.attempts.max - 1 }, () => draft.attempts.intervalMinutes),
-        max_attempts: draft.attempts.max,
-      }]),
-      working_time: JSON.stringify([draft.workingTime.start, draft.workingTime.end]),
-      phone_numbers: JSON.stringify({ phone_number_ids: [draft.phoneNumberId] }),
-      supervisors: '[]',
-      dnc_list_ids: '[]',
-      ...(draft.launch.mode === 'schedule' ? { planned_date_start: voxDate(new Date(draft.launch.at)) } : {}),
-    });
+    const created = await client.createLegacyCampaign(fields('UTC'));
     campaignId = created.id;
+    // O fuso da campanha vem do perfil do usuário de API; só se for outro, reenvia a data de início nesse fuso.
+    if (startAt && created.timezone !== 'UTC') await client.updateLegacyCampaign(campaignId, fields(created.timezone));
 
     step = 'contacts';
-    const { csv, columns } = audienceCsv(audience);
-    const { listId } = await client.uploadContacts(campaignId, csv);
-    const { headers } = await client.matchData(listId);
-    const index = (name: string) => {
-      const position = headers.findIndex((header) => header.trim().toLowerCase() === name.toLowerCase());
-      if (position < 0) throw new HandledError({ status: 502, code: 'VOX_INVALID_RESPONSE', message: 'A Vox não reconheceu as colunas da lista.' });
-      return position;
-    };
-    await client.setMatchedProperties(listId, columns.map((column) => ({
-      key: column === 'phone' ? 'phone1' : column, label: column === 'phone' ? 'Telefone' : column, value: index(column),
-    })));
+    const table = audienceTable(audience);
+    const { listId } = await client.uploadLegacyCallList(campaignId, buildXlsx(table));
+    const { headers, keys } = await client.legacyMatchData(listId);
+    const accepted = new Set(keys);
+    const skipped: string[] = [];
+    const properties: LegacyProperty[] = headers.map((header, index) => {
+      const key = header.trim();
+      if (key === 'phone' || accepted.has(key)) return { key, value: index, fromXLS: true, label: '', skip: false };
+      if (key) skipped.push(key);
+      return { key: '', value: index, fromXLS: true, label: '', skip: true };
+    });
+    if (!properties.some((property) => property.key === 'phone')) {
+      throw new HandledError({ status: 502, code: 'VOX_INVALID_RESPONSE', message: 'A Vox não reconheceu a coluna de telefone da lista.' });
+    }
+    properties.push({ key: 'UTC', value: TIME_ZONE, fromXLS: false, label: '', skip: false });
+    await client.setLegacyMatchedProperties(listId, properties);
 
     let status = created.status;
     if (draft.launch.mode !== 'draft') {
       step = 'launch';
-      ({ status } = await client.launchCampaign(campaignId, draft.launch.mode === 'now' ? 'start' : 'schedule'));
-      step = 'publish';
-      await client.publishList(campaignId, listId);
+      ({ status } = await client.startLegacyCampaign(campaignId));
     }
 
     await prisma.voximplantCampaign.upsert({
-      where: { tenantId_family_id: { tenantId, family: 'dialer', id: campaignId } },
-      create: { tenantId, family: 'dialer', id: campaignId, title: draft.title, status },
+      where: { tenantId_family_id: { tenantId, family: 'automated', id: campaignId } },
+      create: { tenantId, family: 'automated', id: campaignId, title: draft.title, status },
       update: { title: draft.title, status },
     }).catch(() => undefined);
-    return { campaign: { id: campaignId, status }, audience: audience.counts };
+    return { campaign: { id: campaignId, family: 'automated' as const, status }, audience: audience.counts, skippedVariables: skipped };
   } catch (error) {
-    const kept = campaignId !== null && (step === 'launch' || step === 'publish');
+    const kept = campaignId !== null && step === 'launch';
     if (campaignId !== null && !kept) {
-      await client.deleteCampaign(campaignId).catch((cleanupError: unknown) => {
+      await client.deleteLegacyCampaign(campaignId).catch((cleanupError: unknown) => {
         logger.warn('integrations.voximplant.campaign.cleanup_failed', {
           tenantId, campaignId, errorName: cleanupError instanceof Error ? cleanupError.name : typeof cleanupError,
         });

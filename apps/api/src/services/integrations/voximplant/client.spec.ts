@@ -120,8 +120,38 @@ describe('Voximplant Kit API', () => {
     const send = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json(
       { success: false, result: { error: 'Exceeded the maximum number of lines', code: 614 } }, { status: 422 },
     ));
-    await expect(new VoximplantClient(credentials, send).createCampaign({ title: 'x' }))
+    await expect(new VoximplantClient(credentials, send).createLegacyCampaign({ title: 'x' }))
       .rejects.toMatchObject({ status: 409, code: 'VOX_NO_LINES', details: { voxCode: 614 } });
+  });
+
+  it('modelo antigo: envia a planilha como .xlsx e espera a Vox terminar de ler o arquivo (453)', async () => {
+    const send = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(ok({ id: 929921, campaign_id: 3903, type: 1, properties: '[]' }))
+      .mockResolvedValueOnce(Response.json({ success: false, result: { error: 'processing', code: 453 } }))
+      .mockResolvedValueOnce(ok({ data: [['phone', 'first_name'], ['5500000000001', 'Teste']], json: ['phone', 'first_name', 'UTC'] }));
+    const client = new VoximplantClient(credentials, send);
+    await expect(client.uploadLegacyCallList(3903, new Uint8Array([80, 75]))).resolves.toEqual({ listId: 929921 });
+    const [url, options] = send.mock.calls[0]!;
+    expect(String(url)).toContain('/api/v2/outbound/uploadCallList?domain=vox-example');
+    const form = options?.body as FormData;
+    expect(form.get('campaign_id')).toBe('3903');
+    expect(form.get('type')).toBe('1');
+    expect((form.get('file') as File).name).toBe('contatos.xlsx');
+
+    const wait = vi.fn(async () => undefined);
+    await expect(client.legacyMatchData(929921, wait)).resolves.toEqual({ headers: ['phone', 'first_name'], keys: ['phone', 'first_name', 'UTC'] });
+    expect(wait).toHaveBeenCalledTimes(1);
+  });
+
+  it('modelo antigo: só oferece iniciar para rascunho', async () => {
+    const send = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(ok([{ id: 30, title: 'Nova', status: 'draft' }, { id: 31, title: 'Antiga', status: 'completed' }]));
+    const client = new VoximplantClient(credentials, send);
+    const { items } = await client.campaigns({ family: 'automated' });
+    expect(items.map((item) => [item.id, item.actions])).toEqual([[30, ['start']], [31, []]]);
+    send.mockResolvedValueOnce(ok([{ id: 30, title: 'Nova', status: 'draft' }])).mockResolvedValueOnce(ok(true));
+    await expect(client.changeCampaign('automated', 30, 'start', 'draft')).resolves.toEqual({ status: null });
+    expect(String(send.mock.calls.at(-1)![0])).toContain('/api/v2/outbound/startCampaign');
   });
 
   it('rejects ambiguous provider results and avoids leaking provider details', async () => {

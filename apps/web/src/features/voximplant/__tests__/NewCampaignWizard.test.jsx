@@ -85,7 +85,7 @@ describe('NewCampaignWizard', () => {
     await waitFor(() => expect(screen.getByRole('button', { name: 'Continuar' })).toBeEnabled());
     await user.click(screen.getByRole('button', { name: 'Continuar' }));
 
-    expect(screen.getByText('3 de 5 linhas livres na conta.')).toBeInTheDocument();
+    expect(screen.getByText('A conta tem 5 linhas. Campanhas rodando juntas dividem essas linhas.')).toBeInTheDocument();
     await user.selectOptions(screen.getByLabelText('Tentativas por contato'), '3');
     await user.click(screen.getByRole('button', { name: '2 horas' }));
     await user.click(screen.getByRole('button', { name: 'Continuar' }));
@@ -100,7 +100,7 @@ describe('NewCampaignWizard', () => {
       title: 'Saque Paraipaba',
       scenarioId: 2427,
       phoneNumberId: 385,
-      maxLines: 3,
+      maxLines: 5,
       workingTime: { start: '09:00', end: '18:00' },
       attempts: { max: 3, intervalMinutes: 120 },
       launch: { mode: 'now' },
@@ -145,9 +145,15 @@ describe('NewCampaignWizard', () => {
     }));
   });
 
-  it('bloqueia a criação quando não há linhas livres na conta', async () => {
+  it('não bloqueia pelas linhas "livres" do discador novo, só quando a conta não tem linhas', async () => {
     api.readResources.mockResolvedValue(resources(0));
     renderWizard();
-    expect(await screen.findByText('Todas as 5 linhas da conta estão em uso por outra campanha. Pause ou conclua uma campanha para liberar linhas.')).toBeInTheDocument();
+    expect(await screen.findByLabelText('Nome da campanha')).toBeInTheDocument();
+    expect(screen.queryByText('A conta da Vox não tem linhas de ligação contratadas.')).not.toBeInTheDocument();
+    cleanup();
+
+    api.readResources.mockResolvedValue({ ...resources(0), lines: { max: 0, available: 0 } });
+    renderWizard();
+    expect(await screen.findByText('A conta da Vox não tem linhas de ligação contratadas.')).toBeInTheDocument();
   });
 });

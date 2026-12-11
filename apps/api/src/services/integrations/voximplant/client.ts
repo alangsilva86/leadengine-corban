@@ -106,8 +106,7 @@ function availableActions(family: CampaignFamily, status: string): CampaignActio
     return status === 'scheduled' && family === 'dialer' ? ['start', 'pause'] : ['pause'];
   }
   if (status === 'paused') return ['resume'];
-  if (family === 'dialer' && status === 'draft') return ['start'];
-  if (family === 'agent' && status === 'draft') return ['start'];
+  if (status === 'draft') return ['start'];
   return [];
 }
 
@@ -119,6 +118,15 @@ const campaignView = (family: CampaignFamily, campaign: z.infer<typeof campaignR
   kind: campaign.type ?? (family === 'agent' ? 'operator' : 'automated'),
   actions: availableActions(family, campaign.status),
 });
+
+const legacyCampaignRecord = z.object({
+  id: z.number().int().positive(),
+  status: z.string(),
+  timezone: z.string().nullish(),
+}).passthrough();
+
+/** Coluna da lista do modelo antigo: índice da coluna (fromXLS) ou valor fixo para todos (o fuso, em `UTC`). */
+export type LegacyProperty = { key: string; value: number | string; fromXLS: boolean; label: string; skip: boolean };
 
 const phoneRecord = z.object({
   id: z.number().int().positive(),
@@ -318,7 +326,7 @@ export class VoximplantClient {
     if (files) {
       const form = new FormData();
       for (const [key, value] of Object.entries({ ...fields, access_token: token })) form.append(key, value);
-      for (const [key, file] of Object.entries(files)) form.append(key, file, key === 'file' ? 'contatos.csv' : key);
+      for (const [key, file] of Object.entries(files)) form.append(key, file, file instanceof File ? file.name : key);
       body = form;
     } else {
       body = new URLSearchParams({ ...fields, access_token: token });
@@ -403,8 +411,10 @@ export class VoximplantClient {
       return { status: data.status };
     }
     if (family === 'automated') {
-      const path = action === 'pause' ? '/api/v3/outbound/pauseCampaign' : '/api/v2/outbound/resumeCampaign';
-      await this.request(path, z.literal(true), fields);
+      // Iniciar só existe para rascunho (availableActions): uma campanha antiga concluída nunca é reiniciada daqui.
+      const path = { start: '/api/v2/outbound/startCampaign', pause: '/api/v3/outbound/pauseCampaign', resume: '/api/v2/outbound/resumeCampaign' }[action];
+      // Pausar e retomar respondem `true`; a resposta de iniciar no modelo antigo ainda não foi vista na conta real.
+      await this.request(path, action === 'start' ? z.unknown() : z.literal(true), fields, { timeoutMs: 30_000 });
     } else {
       await this.request('/api/v3/agentCampaigns/setCampaignStatus', z.literal(true), {
         ...fields, status: action === 'pause' ? 'paused' : 'ongoing',
@@ -500,50 +510,63 @@ export class VoximplantClient {
     return { id: data.id };
   }
 
-  /* ------------------------------------------------------------------ Campanha nova (discador v3) */
-
-  async createCampaign(fields: Record<string, string>) {
-    const { data } = await this.request('/api/v3/campaigns/create', campaignRecord, fields, { timeoutMs: 15_000 });
-    return { id: data.id, status: data.status };
-  }
-
-  async uploadContacts(campaignId: number, csv: string) {
-    const { data } = await this.request('/api/v3/campaigns/uploadContacts', z.object({ id: z.number().int().positive() }).passthrough(),
-      { id: String(campaignId) }, { files: { file: new Blob([csv], { type: 'text/csv' }) }, timeoutMs: 60_000 });
-    return { listId: data.id };
-  }
-
-  async matchData(listId: number) {
-    const { data } = await this.request('/api/v3/campaigns/getMatchData', z.object({ headers: z.array(z.string()) }).passthrough(),
-      { campaign_list_id: String(listId) }, { timeoutMs: 30_000 });
-    return { headers: data.headers };
-  }
-
-  async setMatchedProperties(listId: number, properties: Array<{ key: string; label: string; value: number }>) {
-    await this.request('/api/v3/campaigns/setMatchedProperties', z.unknown(), {
-      campaign_list_id: String(listId),
-      properties: JSON.stringify(properties.map((property) => ({ ...property, skip: false }))),
-    }, { timeoutMs: 30_000 });
-  }
-
-  async publishList(campaignId: number, listId: number) {
-    await this.request('/api/v3/campaigns/publishList', z.unknown(), {
-      campaign_id: String(campaignId), campaign_list_ids: JSON.stringify([listId]),
-    }, { files: {}, timeoutMs: 30_000 });
-  }
-
+  /** Listas ainda não publicadas de uma campanha do discador novo (publicadas ao iniciar). */
   async draftListIds(campaignId: number) {
     const { data } = await this.request('/api/v3/campaigns/searchLists', z.array(z.object({ id: z.number().int(), status: z.string() }).passthrough()),
       { campaign_id: String(campaignId) });
     return data.filter((list) => list.status === 'draft').map((list) => list.id);
   }
 
-  async deleteCampaign(campaignId: number) {
-    await this.request('/api/v3/campaigns/delete', z.unknown(), { id: String(campaignId) }, { timeoutMs: 15_000 });
+  /* ------------------------------------------------------------------ Criar campanha (modelo antigo, outbound) */
+  // É o modelo que a conta usa: o discador novo (v3) só cria com linha livre em available_lines_count, que fica em 0
+  // enquanto houver campanhas antigas permanentes; o antigo limita só pelo total de linhas da conta.
+
+  async createLegacyCampaign(fields: Record<string, string>) {
+    const { data } = await this.request('/api/v2/outbound/createCampaign', legacyCampaignRecord, { permanent: '1', ...fields }, { timeoutMs: 15_000 });
+    return { id: data.id, status: data.status, timezone: data.timezone ?? 'UTC' };
   }
 
-  async launchCampaign(campaignId: number, mode: 'start' | 'schedule') {
-    const { data } = await this.request(`/api/v3/campaigns/${mode}`, campaignRecord, { id: String(campaignId) }, { timeoutMs: 15_000 });
+  async updateLegacyCampaign(campaignId: number, fields: Record<string, string>) {
+    await this.request('/api/v2/outbound/updateCampaign', legacyCampaignRecord, { id: String(campaignId), permanent: '1', ...fields }, { timeoutMs: 15_000 });
+  }
+
+  /** O modelo antigo só aceita .xls/.xlsx. */
+  async uploadLegacyCallList(campaignId: number, xlsx: Uint8Array) {
+    const file = new File([Uint8Array.from(xlsx)], 'contatos.xlsx', { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+    const { data } = await this.request('/api/v2/outbound/uploadCallList', z.object({ id: z.number().int().positive() }).passthrough(),
+      { type: '1', campaign_id: String(campaignId) }, { files: { file }, timeoutMs: 60_000 });
+    return { listId: data.id };
+  }
+
+  /** Cabeçalho lido pela Vox e as chaves que o roteiro aceita. Enquanto a Vox processa o arquivo, responde 453. */
+  async legacyMatchData(listId: number, wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))) {
+    for (let attempt = 1; ; attempt += 1) {
+      try {
+        const { data } = await this.request('/api/v2/outbound/getMatchData',
+          z.object({ data: z.array(z.array(z.unknown())), json: z.array(z.string()) }).passthrough(),
+          { campaign_list_id: String(listId) }, { timeoutMs: 30_000 });
+        return { headers: (data.data[0] ?? []).map((cell) => String(cell ?? '')), keys: data.json };
+      } catch (error) {
+        const processing = error instanceof HandledError && (error.details as { voxCode?: number } | undefined)?.voxCode === 453;
+        if (!processing || attempt >= 6) throw error;
+        await wait(5_000);
+      }
+    }
+  }
+
+  async setLegacyMatchedProperties(listId: number, properties: LegacyProperty[]) {
+    await this.request('/api/v2/outbound/setMatchedProperties', z.unknown(), {
+      hide_header: '0', campaign_list_id: String(listId), properties: JSON.stringify(properties),
+    }, { timeoutMs: 30_000 });
+  }
+
+  async startLegacyCampaign(campaignId: number) {
+    await this.request('/api/v2/outbound/startCampaign', z.unknown(), { id: String(campaignId) }, { timeoutMs: 30_000 });
+    const { data } = await this.request('/api/v2/outbound/getCampaign', legacyCampaignRecord, { id: String(campaignId) });
     return { status: data.status };
+  }
+
+  async deleteLegacyCampaign(campaignId: number) {
+    await this.request('/api/v2/outbound/deleteCampaign', z.unknown(), { id: String(campaignId) }, { timeoutMs: 15_000 });
   }
 }
