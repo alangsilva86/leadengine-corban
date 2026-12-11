@@ -77,6 +77,7 @@ export interface UseWhatsAppNumbersResult {
   hasConnectedNumber: boolean;
   /** A sessão tem empresa definida: é o que libera a criação de números. */
   canCreate: boolean;
+  canManageWebhook: boolean;
   busyNumberId: string | null;
   refresh: () => Promise<unknown>;
   createNumber: (input: { name: string; id?: string }) => Promise<any>;
@@ -91,7 +92,7 @@ export interface UseWhatsAppNumbersResult {
  * Não gera QR em segundo plano: o QR só é pedido quando o usuário abre "Conectar número".
  */
 const useWhatsAppNumbers = (): UseWhatsAppNumbersResult => {
-  const { tenantId } = useAuth();
+  const { tenantId, user } = useAuth();
   const wa = useWhatsAppInstances({ autoGenerateQr: false });
   const qrState = useInstancesStore((state: any) => state.qrState);
   const secondsLeft = useInstancesStore((state: any) => state.secondsLeft);
@@ -170,6 +171,7 @@ const useWhatsAppNumbers = (): UseWhatsAppNumbersResult => {
     counts,
     hasConnectedNumber: counts.connected > 0,
     canCreate: Boolean(tenantId),
+    canManageWebhook: user?.role === 'ADMIN',
     busyNumberId: wa.deletingInstanceId ?? null,
     refresh,
     createNumber,

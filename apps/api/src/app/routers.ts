@@ -18,6 +18,7 @@ import { contactTasksRouter } from '../routes/contact-tasks';
 import { ticketMessagesRouter } from '../routes/messages.ticket';
 import { contactMessagesRouter } from '../routes/messages.contact';
 import { whatsappMessagesRouter } from '../routes/integrations/whatsapp.messages';
+import { whatsappWebhookRouter } from '../routes/integrations/whatsapp.webhook';
 import { voximplantRouter } from '../routes/integrations/voximplant';
 import { whatsappUploadsRouter } from '../routes/whatsapp.uploads';
 import { integrationsRouter } from '../routes/integrations';
@@ -260,6 +261,7 @@ export const registerRouters = (app: Application, { logger, nodeEnv, debugMessag
   );
 
   app.use('/api/auth', authRouter);
+  app.use('/api/integrations/whatsapp/instances', whatsappWebhookRouter);
   app.use('/api/integrations/voximplant', authMiddleware, voximplantRouter);
   app.use('/api/integrations', integrationWebhooksRouter);
   // Margens: credenciais para o ADMIN do tenant (sessão de usuário) e as rotas do contrato, autenticadas pela

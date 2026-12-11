@@ -976,10 +976,54 @@ model WhatsAppInstance {
   metadata    Json?
 
   campaigns Campaign[]
+  webhookCredential WhatsAppWebhookCredential?
 
   @@unique([tenantId, brokerId])
   @@index([tenantId])
   @@map("whatsapp_instances")
+}
+
+model WhatsAppWebhookCredential {
+  id          String           @id @default(uuid())
+  instanceId  String           @unique
+  phoneNumber String
+  tokenHash   String
+  createdAt   DateTime         @default(now())
+  instance    WhatsAppInstance @relation(fields: [instanceId], references: [id], onDelete: Cascade)
+  outbox      WhatsAppWebhookOutbox[]
+
+  @@map("whatsapp_webhook_credentials")
+}
+
+/// Mensagem pedida pela URA (webhook) que não pôde sair na hora por ritmo, horário, teto diário ou número
+/// desconectado. Espera a vez em ordem de prioridade e passa de novo pela política de outreach ao sair.
+/// Revogar o token apaga a fila dele.
+model WhatsAppWebhookOutbox {
+  id            String   @id @default(uuid())
+  tenantId      String
+  instanceId    String
+  credentialId  String
+  /// Chave de idempotência do envio (hash da instância + eventId da URA).
+  eventKey      String
+  to            String
+  text          String
+  /// 2 = alta (o cliente aceitou na ligação), 1 = normal, 0 = baixa.
+  priority      Int      @default(1)
+  /// PENDING | SENT | FAILED | EXPIRED
+  status        String   @default("PENDING")
+  attempts      Int      @default(0)
+  nextAttemptAt DateTime
+  /// Depois deste instante a mensagem perde o sentido ("tentei falar agora há pouco") e não sai mais.
+  expiresAt     DateTime
+  lastErrorCode String?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+  credential    WhatsAppWebhookCredential @relation(fields: [credentialId], references: [id], onDelete: Cascade)
+
+  @@unique([instanceId, eventKey])
+  @@index([status, nextAttemptAt])
+  @@index([instanceId, status, priority, createdAt])
+  @@map("whatsapp_webhook_outbox")
 }
 
 model WhatsAppSession {

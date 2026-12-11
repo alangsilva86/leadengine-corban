@@ -1,6 +1,6 @@
 import { Link } from 'react-router-dom';
 import { isDiagnosticsEnabled } from '@/lib/features.js';
-import { Activity, Info, MoreHorizontal, PlugZap, RefreshCw, Trash2, Unplug } from 'lucide-react';
+import { Activity, Info, MoreHorizontal, PlugZap, RefreshCw, Trash2, Unplug, Webhook } from 'lucide-react';
 
 import { Button } from '@/components/ui/button.jsx';
 import {
@@ -14,7 +14,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@/components/ui/tooltip
 
 import type { WhatsAppNumber } from '../../hooks/useWhatsAppNumbers';
 
-export type NumberAction = 'details' | 'connect' | 'disconnect' | 'delete';
+export type NumberAction = 'details' | 'connect' | 'disconnect' | 'delete' | 'webhook';
 
 export const diagnosticsHref = (number: WhatsAppNumber) =>
   `/settings/diagnostics?instance=${encodeURIComponent(number.id)}`;
@@ -23,10 +23,11 @@ interface NumberActionsMenuProps {
   number: WhatsAppNumber;
   onAction: (action: NumberAction, number: WhatsAppNumber) => void;
   disabled?: boolean;
+  canManageWebhook?: boolean;
 }
 
 /** Menu "⋯" de um número. Só mostra ações que a API suporta (não há endpoint para renomear). */
-const NumberActionsMenu = ({ number, onAction, disabled = false }: NumberActionsMenuProps) => {
+const NumberActionsMenu = ({ number, onAction, disabled = false, canManageWebhook = false }: NumberActionsMenuProps) => {
   const { status, isSessionOnly } = number;
   const canReconnect = !status.isConnected && status.key !== 'connecting' && !isSessionOnly;
   const canDisconnect = status.isConnected || status.key === 'connecting' || isSessionOnly;
@@ -54,6 +55,12 @@ const NumberActionsMenu = ({ number, onAction, disabled = false }: NumberActions
           <Info aria-hidden="true" />
           Ver detalhes
         </DropdownMenuItem>
+        {canManageWebhook && !isSessionOnly ? (
+          <DropdownMenuItem className="whitespace-nowrap" inset={false} onSelect={() => onAction('webhook', number)}>
+            <Webhook aria-hidden="true" />
+            Integrar com a Kitvox
+          </DropdownMenuItem>
+        ) : null}
         {canReconnect ? (
           <DropdownMenuItem onSelect={() => onAction('connect', number)}>
             {status.key === 'pairing' || status.key === 'qr_expired' ? (

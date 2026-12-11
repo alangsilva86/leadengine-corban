@@ -10,8 +10,8 @@ const whatsappSendModule = createWhatsAppSendModule({
   resolveWhatsAppInstanceId,
   createTicket,
   openStatuses: OPEN_STATUSES,
-  assertProspectiveSendAllowed: ({ tenantId, contactId, instanceId, content }) =>
-    assertWhatsAppSendAllowed({ tenantId, ticketId: null, contactId, instanceId, phase: 'precheck', content }),
+  assertProspectiveSendAllowed: (input) =>
+    assertWhatsAppSendAllowed({ ...input, ticketId: null, phase: 'precheck' }),
 });
 
 export const sendOnTicket = whatsappSendModule.sendOnTicket;

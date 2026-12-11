@@ -10,6 +10,14 @@ import { getNumberStatus } from '../lib/numberStatus';
 
 const useWhatsAppNumbersMock = vi.hoisted(() => vi.fn());
 const diagnosticsEnabledMock = vi.hoisted(() => vi.fn(() => false));
+const webhookApi = vi.hoisted(() => ({ get: vi.fn(), post: vi.fn(), delete: vi.fn() }));
+
+vi.mock('@/lib/api.js', async (importOriginal) => ({
+  ...await importOriginal(),
+  apiGet: webhookApi.get,
+  apiPost: webhookApi.post,
+  apiDelete: webhookApi.delete,
+}));
 
 vi.mock('@/lib/features.js', () => ({ isDiagnosticsEnabled: diagnosticsEnabledMock }));
 
@@ -98,6 +106,32 @@ describe('WhatsAppConnect', () => {
   beforeEach(() => {
     useWhatsAppNumbersMock.mockReset();
     healthByIdMock.current = {};
+  });
+
+  it('permite gerar, copiar e revogar o token da Kitvox para o número selecionado', async () => {
+    useWhatsAppNumbersMock.mockReturnValue(baseHook({
+      canManageWebhook: true,
+      numbers: [buildNumber(), buildNumber({ id: 'n2', name: 'Comercial 2' })],
+    }));
+    webhookApi.get.mockResolvedValue({ data: { canGenerate: true, credential: null } });
+    webhookApi.post.mockResolvedValue({ data: { id: 'credential-2', token: 'wa_hook_example' } });
+    webhookApi.delete.mockResolvedValue(null);
+    const user = userEvent.setup();
+    renderPage();
+
+    await user.click(within(screen.getByRole('table')).getByRole('button', { name: 'Mais ações para Comercial 2' }));
+    await user.click(await screen.findByRole('menuitem', { name: 'Integrar com a Kitvox' }));
+    const sheet = within(await screen.findByRole('dialog', { name: 'Integrar com a Kitvox' }));
+    expect(sheet.getByText(/instances\/n2\/webhook$/)).toBeInTheDocument();
+    await user.click(await sheet.findByRole('button', { name: 'Gerar token' }));
+    expect(webhookApi.post).toHaveBeenCalledWith('/api/integrations/whatsapp/instances/n2/webhook-credential', {});
+    await user.click(await sheet.findByRole('button', { name: 'Copiar Valor de Authorization' }));
+    expect(await navigator.clipboard.readText()).toBe('Bearer wa_hook_example');
+
+    await user.click(sheet.getByRole('button', { name: 'Revogar token' }));
+    await user.click(sheet.getByRole('button', { name: 'Confirmar revogação' }));
+    expect(webhookApi.delete).toHaveBeenCalledWith('/api/integrations/whatsapp/instances/n2/webhook-credential/credential-2');
+    expect(await sheet.findByRole('button', { name: 'Gerar token' })).toBeInTheDocument();
   });
 
   it('mostra a saúde de cada número: primeiros contatos do dia e pausas', async () => {

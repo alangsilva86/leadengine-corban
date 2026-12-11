@@ -12,7 +12,7 @@ import {
 } from '../../lib/metrics';
 import type { WhatsAppTransport } from '../../features/whatsapp-transport';
 import type { NormalizedMessagePayload, OutboundMessageError, OutboundMessageResponse } from '@ticketz/contracts';
-import type { PolicyPurpose } from '../outreach/policy';
+import type { KitvoxAuthorization, PolicyPurpose } from '../outreach/policy';
 import type { OutboundContentSummary } from '../outreach/content';
 import { summarizeOutboundContent } from '../outreach/summarize-content';
 import { assertOutboundMediaUrlAllowed } from '../whatsapp-media-url-policy';
@@ -310,6 +310,7 @@ export type WhatsAppTransportDependencies = {
   emitMessageUpdatedEvents?: EmitMessageUpdatedEventsFn;
   /** Só código do servidor define (ex.: confirmação de opt-out); nunca vem do corpo HTTP. */
   outreachPurpose?: PolicyPurpose;
+  kitvoxAuthorization?: KitvoxAuthorization;
 };
 
 /** Pré-checagem de política para um envio que vai CRIAR o ticket (sendToContact sem ticket aberto). */
@@ -318,6 +319,7 @@ export type AssertProspectiveSendAllowedFn = (params: {
   contactId: string;
   instanceId: string;
   content: OutboundContentSummary;
+  kitvoxAuthorization?: KitvoxAuthorization;
 }) => Promise<unknown>;
 
 export const createWhatsAppSendModule = (deps: WhatsAppSendModuleDeps) => {
@@ -521,6 +523,7 @@ export const createWhatsAppSendModule = (deps: WhatsAppSendModuleDeps) => {
           tenantId: resolvedTenantId,
           contactId,
           instanceId,
+          ...(dependencies.kitvoxAuthorization ? { kitvoxAuthorization: dependencies.kitvoxAuthorization } : {}),
           content: summarizeOutboundContent({
             type: payload.type,
             content: payload.content ?? null,

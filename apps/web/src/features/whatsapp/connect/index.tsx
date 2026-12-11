@@ -11,6 +11,7 @@ import { cn } from '@/lib/utils.js';
 import useWhatsAppNumbers, { type WhatsAppNumber } from '../hooks/useWhatsAppNumbers';
 import ConnectNumberSheet from '../components/numbers/ConnectNumberSheet';
 import NumberDetailsSheet from '../components/numbers/NumberDetailsSheet';
+import NumberWebhookSheet from '../components/numbers/NumberWebhookSheet';
 import NumbersEmptyState from '../components/numbers/NumbersEmptyState';
 import NumbersList from '../components/numbers/NumbersList';
 import RemoveNumberDialog, { type RemoveMode } from '../components/numbers/RemoveNumberDialog';
@@ -42,11 +43,13 @@ const ListSkeleton = () => (
 
 const WhatsAppConnect = () => {
   const numbers = useWhatsAppNumbers();
+  const { canManageWebhook } = numbers;
   const [searchParams, setSearchParams] = useSearchParams();
 
   const [connectOpen, setConnectOpen] = useState(false);
   const [connectTarget, setConnectTarget] = useState<WhatsAppNumber | null>(null);
   const [detailsId, setDetailsId] = useState<string | null>(null);
+  const [webhookId, setWebhookId] = useState<string | null>(null);
   const [removal, setRemoval] = useState<{ number: WhatsAppNumber; mode: RemoveMode } | null>(null);
 
   const { counts } = numbers;
@@ -55,6 +58,7 @@ const WhatsAppConnect = () => {
     () => (detailsId ? numbers.numbers.find((item) => item.id === detailsId) ?? null : null),
     [detailsId, numbers.numbers],
   );
+  const webhookNumber = canManageWebhook ? numbers.numbers.find((item) => item.id === webhookId) : null;
   const suggestedName = useMemo(() => suggestNumberName(numbers.numbers), [numbers.numbers]);
   // Saúde do número (Proteção do WhatsApp): só números cadastrados, não sessões soltas.
   const healthIds = useMemo(
@@ -83,6 +87,9 @@ const WhatsAppConnect = () => {
       switch (action) {
         case 'details':
           setDetailsId(number.id);
+          break;
+        case 'webhook':
+          setWebhookId(number.id);
           break;
         case 'connect':
           openConnect(number);
@@ -188,7 +195,13 @@ const WhatsAppConnect = () => {
             </Button>
           </div>
         ) : null}
-        <NumbersList numbers={numbers.numbers} busyNumberId={numbers.busyNumberId} onAction={handleAction} health={health.byId} />
+        <NumbersList
+          numbers={numbers.numbers}
+          busyNumberId={numbers.busyNumberId}
+          onAction={handleAction}
+          health={health.byId}
+          canManageWebhook={canManageWebhook}
+        />
       </div>
     );
   }
@@ -223,6 +236,10 @@ const WhatsAppConnect = () => {
         onAction={handleAction}
         health={detailsNumber ? health.byId[detailsNumber.id] ?? null : null}
       />
+
+      {webhookNumber ? (
+        <NumberWebhookSheet key={webhookNumber.id} number={webhookNumber} onClose={() => setWebhookId(null)} />
+      ) : null}
 
       <RemoveNumberDialog
         number={removal?.number ?? null}

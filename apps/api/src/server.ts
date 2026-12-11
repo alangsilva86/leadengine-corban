@@ -8,6 +8,7 @@ import { startInboundWebhookWorker } from './features/whatsapp-inbound/services/
 import { startContactExpiryWorker } from './services/integrations/margens/contact-expiry';
 import { startMetaWorkers } from './services/integrations/meta/workers';
 import { startVoximplantSyncWorker } from './services/integrations/voximplant/sync';
+import { startWebhookOutboxWorker } from './services/integrations/whatsapp-webhook/outbox';
 import { isDatabaseEnabled } from './lib/prisma';
 import { isWhatsappDebugFeatureEnabled } from './config/feature-flags';
 import { getPollEncryptionConfig } from './config/poll-encryption';
@@ -93,6 +94,8 @@ server.listen(PORT, HOST, () => {
   if (isDatabaseEnabled) server.once('close', startMetaWorkers());
   // Vox: copia o histórico de ligações (custo, resultado) para o painel de estatísticas.
   if (isDatabaseEnabled) server.once('close', startVoximplantSyncWorker());
+  // URA → WhatsApp: mensagens aceitas pelo webhook que esperam a vez de sair (ritmo, horário, teto do dia).
+  if (isDatabaseEnabled) server.once('close', startWebhookOutboxWorker());
   markApplicationReady('http listener bound', {
     port: PORT,
     nodeEnv: NODE_ENV,

@@ -61,6 +61,12 @@ export type SendKind = 'REPLY' | 'FIRST_CONTACT' | 'REENGAGEMENT';
 export type PolicyPhase = 'precheck' | 'dispatch';
 export type PolicyPurpose = 'DEFAULT' | 'OPT_OUT_CONFIRMATION';
 
+export type KitvoxAuthorization = {
+  credentialId: string;
+  eventKey: string;
+  phone: string;
+};
+
 /** Campos do contato que a política lê. */
 export type PolicyContact = {
   isBlocked: boolean;
@@ -80,6 +86,8 @@ export type SendPolicyInput = {
   phase?: PolicyPhase;
   /** Só código do servidor define (nunca vem do cliente HTTP). */
   purpose?: PolicyPurpose;
+  /** Aceite administrado pela Kitvox, atribuído pelo servidor após autenticar o webhook. Válido para este disparo. */
+  kitvoxAuthorization?: KitvoxAuthorization;
   /**
    * Contato que o chamador acabou de ler neste mesmo envio (`where: { id: contactId, tenantId }`), para não reler a
    * mesma linha: send-message.ts lê o contato (telefone) imediatamente antes da fase `dispatch`. Só código do servidor.
@@ -92,11 +100,9 @@ export type SendPolicyInput = {
  * Base legal que liberou um primeiro contato (checagem 3). `recordId` = id do registro em `contact_consents`;
  * `reference` = referência do parecer jurídico vigente no tenant (só para LEGITIMATE_INTEREST). Sem dado pessoal.
  */
-export type FirstContactLegalBasis = {
-  basis: 'CONSENT' | 'LEGITIMATE_INTEREST';
-  recordId: string;
-  reference: string | null;
-};
+export type FirstContactLegalBasis =
+  | { basis: 'CONSENT' | 'LEGITIMATE_INTEREST'; recordId: string; reference: string | null }
+  | { basis: 'KITVOX_AUTHORIZATION'; credentialId: string; eventKey: string };
 
 export type SendPolicyDecision = {
   kind: SendKind;
@@ -135,7 +141,7 @@ export const evaluateSendPolicy = async (
   input: SendPolicyInput,
   deps: PolicyDependencies = {}
 ): Promise<SendPolicyDecision> => {
-  const { tenantId, ticketId, contactId, instanceId } = input;
+  const { tenantId, ticketId, contactId, instanceId, kitvoxAuthorization } = input;
   const now = input.now ?? new Date();
   const phase = input.phase ?? 'precheck';
   const purpose = input.purpose ?? 'DEFAULT';
@@ -193,6 +199,12 @@ export const evaluateSendPolicy = async (
 
   if (!contact) throw new NotFoundError('Contact', contactId);
   if (!instance) throw new NotFoundError('WhatsAppInstance', instanceId);
+  if (kitvoxAuthorization) {
+    const authorizedPhone = fingerprintPhone(kitvoxAuthorization.phone);
+    if (!authorizedPhone || authorizedPhone.hash !== fingerprintPhone(contact.primaryPhone)?.hash) {
+      throw new ConflictError('O telefone do contato mudou após a solicitação da Kitvox. Confira o destino do envio.');
+    }
+  }
 
   const suppressions = prefetchedSuppressions ?? (await loadSuppressions(contact.primaryPhone));
   let state = parseInstanceOutreachState(instance.metadata);
@@ -309,6 +321,12 @@ export const evaluateSendPolicy = async (
     consent = picked.consent;
     if (consent) {
       legalBasis = { basis: 'CONSENT', recordId: consent.id, reference: null };
+    } else if (kitvoxAuthorization) {
+      legalBasis = {
+        basis: 'KITVOX_AUTHORIZATION',
+        credentialId: kitvoxAuthorization.credentialId,
+        eventKey: kitvoxAuthorization.eventKey,
+      };
     } else {
       const legitimateInterestSettings = settings.legalBasis.legitimateInterest;
       const records = await prisma.contactConsent.findMany({
@@ -448,7 +466,9 @@ export const evaluateSendPolicy = async (
   if (brokerStateUnknown) {
     await block('NUMBER_RESTRICTED', { reason: 'BROKER_STATE_UNKNOWN', until: null });
   }
-  const snapshot = await loadInstanceSnapshot({ tenantId, instanceId, state, settings, now, stampFirstConnection: true });
+  const snapshot = await loadInstanceSnapshot({
+    tenantId, instanceId, phoneNumber: instance.phoneNumber, state, settings, now, stampFirstConnection: true,
+  });
   if (snapshot.health.pause) {
     const pausedUntil = toDate(state.pausedUntil);
     if (!pausedUntil || pausedUntil.getTime() < snapshot.health.pause.until.getTime()) {
@@ -478,10 +498,8 @@ export const evaluateSendPolicy = async (
   }
 
   // 9. Número novo demais.
-  const firstConnectedAt = snapshot.firstConnectedAt ?? now;
-  const matureAt = new Date(firstConnectedAt.getTime() + limits.newNumberHours * HOUR_MS);
-  if (nowMs < matureAt.getTime()) {
-    await block('NUMBER_TOO_NEW', { until: matureAt.toISOString(), firstConnectedAt: firstConnectedAt.toISOString() });
+  if (snapshot.newNumberUntil && snapshot.newNumberUntil > now) {
+    await block('NUMBER_TOO_NEW', { until: snapshot.newNumberUntil.toISOString(), firstConnectedAt: iso(snapshot.firstConnectedAt) });
   }
 
   // 10. Orçamento diário.
@@ -659,19 +677,30 @@ export const recordOutreachSendOutcome = async ({
     details: {
       ...(uncertain ? { uncertain: true } : {}),
       // Qual base legal liberou o primeiro contato e a referência do parecer (legítimo interesse). Sem dado pessoal.
-      ...(decision.kind === 'FIRST_CONTACT' && decision.legalBasis
-        ? {
-            legalBasis: decision.legalBasis.basis,
-            legalBasisRecordId: decision.legalBasis.recordId,
-            ...(decision.legalBasis.basis === 'LEGITIMATE_INTEREST' ? { legalOpinionReference: decision.legalBasis.reference } : {}),
-          }
-        : {}),
+      ...firstContactAuthorizationDetails(decision),
     },
   });
   // Retorno para o Margens: só o que o transporte ACEITOU (resultado incerto fica de fora). Não lança.
   if (!uncertain) {
     await emitOutreachSent({ tenantId: decision.tenantId, contactId: decision.contactId, kind: decision.kind, messageId });
   }
+};
+
+const firstContactAuthorizationDetails = (decision: SendPolicyDecision) => {
+  const authorization = decision.legalBasis;
+  if (decision.kind !== 'FIRST_CONTACT' || !authorization) return {};
+  if (authorization.basis === 'KITVOX_AUTHORIZATION') {
+    return {
+      legalBasis: authorization.basis,
+      kitvoxCredentialId: authorization.credentialId,
+      kitvoxEventKey: authorization.eventKey,
+    };
+  }
+  return {
+    legalBasis: authorization.basis,
+    legalBasisRecordId: authorization.recordId,
+    ...(authorization.basis === 'LEGITIMATE_INTEREST' ? { legalOpinionReference: authorization.reference } : {}),
+  };
 };
 
 /** INVALID_TO num primeiro contato → supressão INVALID_NUMBER (não insistir em número inexistente). */

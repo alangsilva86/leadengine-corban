@@ -129,7 +129,7 @@ router.get(
     const instanceId = String(req.params.instanceId ?? '');
     const instance = await prisma.whatsAppInstance.findFirst({
       where: { id: instanceId, tenantId },
-      select: { id: true, metadata: true },
+      select: { id: true, metadata: true, phoneNumber: true },
     });
     if (!instance) throw new NotFoundError('WhatsAppInstance', instanceId);
     const settings = await loadOutreachSettings(tenantId);
@@ -137,6 +137,7 @@ router.get(
     const snapshot = await loadInstanceSnapshot({
       tenantId,
       instanceId,
+      phoneNumber: instance.phoneNumber,
       state: parseInstanceOutreachState(instance.metadata),
       settings,
       now,

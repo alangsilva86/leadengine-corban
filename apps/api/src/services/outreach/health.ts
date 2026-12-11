@@ -5,6 +5,7 @@ import {
   type BudgetFactor,
   type DeliveryStats,
   type HealthEvaluation,
+  type QuotaInfo,
   type ReplyStats,
 } from './budget';
 import { localDayBounds } from './hours';
@@ -16,6 +17,7 @@ import {
   type EffectivePause,
   type InstanceOutreachState,
 } from './instance-state';
+import { fingerprintPhone } from './phone-hash';
 import type { OutreachSettings } from './settings';
 
 /**
@@ -30,10 +32,13 @@ const DELIVERY_SAMPLE_SIZE = 50;
 const DELIVERY_MIN_AGE_MS = 48 * HOUR_MS;
 /** Teto da leitura de 7 dias (orçamento máx. 80/dia ≈ 560/semana): o dia corrente vem primeiro (ordem decrescente). */
 const RECENT_FIRST_CONTACTS_LIMIT = 1_000;
+const NUMBER_AGE_APPROVED = 'NUMBER_AGE_APPROVED';
 
 export type InstanceSnapshot = {
   state: InstanceOutreachState;
   firstConnectedAt: Date | null;
+  newNumberUntil: Date | null;
+  quota: QuotaInfo | null;
   firstContactsToday: number;
   lastFirstContactAt: Date | null;
   dayStart: Date;
@@ -57,9 +62,56 @@ const readPausedUntil = (details: unknown): Date | null => {
 const maxDate = (...dates: Array<Date | null | undefined>): Date | null =>
   dates.reduce<Date | null>((best, date) => (date && (!best || date.getTime() > best.getTime()) ? date : best), null);
 
+const resolveQuota = (state: InstanceOutreachState): QuotaInfo | null => {
+  const { quotaTotal, quotaUsed, capStatus } = state;
+  if (quotaTotal === null || quotaUsed === null) return null;
+  const cycleEndsAt = toDate(state.cycleEndsAt);
+  // O broker pode informar 0/0 com fim no início da época Unix quando não há cota publicada.
+  const cycleTimestamp = cycleEndsAt?.getTime();
+  if (capStatus === 'NONE' && quotaTotal === 0 && quotaUsed === 0
+    && cycleTimestamp !== undefined && cycleTimestamp >= 0 && cycleTimestamp <= 1_000) {
+    return null;
+  }
+  return { total: quotaTotal, used: quotaUsed, cycleEndsAt };
+};
+
+const resolveNewNumberUntil = async ({ tenantId, instanceId, phoneNumber, firstConnectedAt, hours, now }: {
+  tenantId: string;
+  instanceId: string;
+  phoneNumber: string | null;
+  firstConnectedAt: Date | null;
+  hours: number;
+  now: Date;
+}): Promise<Date | null> => {
+  if (!firstConnectedAt) return null;
+  const standardUntil = new Date(firstConnectedAt.getTime() + hours * HOUR_MS);
+  const phone = fingerprintPhone(phoneNumber);
+  if (!phone || standardUntil <= now) return standardUntil;
+
+  // A liberação fica vinculada ao telefone e ao pareamento vigentes, sem alterar a data usada na rampa.
+  const approval = await prisma.outreachEvent.findFirst({
+    where: {
+      tenantId,
+      instanceId,
+      type: 'SETTINGS_CHANGED',
+      code: NUMBER_AGE_APPROVED,
+      createdAt: { gte: firstConnectedAt, lte: now },
+    },
+    orderBy: { createdAt: 'desc' },
+    select: { details: true, createdAt: true },
+  });
+  const details = approval?.details;
+  if (approval && details && typeof details === 'object' && !Array.isArray(details)
+    && details.phoneHash === phone.hash && details.firstConnectedAt === firstConnectedAt.toISOString()) {
+    return approval.createdAt;
+  }
+  return standardUntil;
+};
+
 export const loadInstanceSnapshot = async ({
   tenantId,
   instanceId,
+  phoneNumber,
   state,
   settings,
   now,
@@ -67,6 +119,7 @@ export const loadInstanceSnapshot = async ({
 }: {
   tenantId: string;
   instanceId: string;
+  phoneNumber: string | null;
   state: InstanceOutreachState;
   settings: OutreachSettings;
   now: Date;
@@ -133,6 +186,7 @@ export const loadInstanceSnapshot = async ({
     firstConnectedAt = now;
     await patchInstanceOutreachState(prisma, tenantId, instanceId, { firstConnectedAt: now.toISOString() });
   }
+  const newNumberUntil = await resolveNewNumberUntil({ tenantId, instanceId, phoneNumber, firstConnectedAt, hours: limits.newNumberHours, now });
 
   const firstContacts7d = recentFirstContacts ?? [];
   const dayStartMs = dayStart.getTime();
@@ -192,10 +246,7 @@ export const loadInstanceSnapshot = async ({
 
   const health = evaluateHealth({ now, replies, delivery, limits });
 
-  const quota =
-    state.quotaTotal !== null && state.quotaUsed !== null
-      ? { total: state.quotaTotal, used: state.quotaUsed, cycleEndsAt: toDate(state.cycleEndsAt) }
-      : null;
+  const quota = resolveQuota(state);
   const budget = computeDailyLimit({
     now,
     firstConnectedAt: firstConnectedAt ?? now,
@@ -210,6 +261,8 @@ export const loadInstanceSnapshot = async ({
   return {
     state,
     firstConnectedAt,
+    newNumberUntil,
+    quota,
     firstContactsToday,
     lastFirstContactAt: maxDate(lastEventAt, toDate(state.lastFirstContactAt)),
     dayStart,
@@ -272,19 +325,14 @@ export const buildHealthView = (
     paused: pause ? { until: pause.until ? pause.until.toISOString() : null, reason: pause.reason } : null,
     hardStop: hardStop ? { reason: hardStop.reason, until: hardStop.until ? hardStop.until.toISOString() : null } : null,
     capStatus: snapshot.state.capStatus,
-    quota:
-      snapshot.state.quotaTotal !== null && snapshot.state.quotaUsed !== null
-        ? { total: snapshot.state.quotaTotal, used: snapshot.state.quotaUsed, cycleEndsAt: snapshot.state.cycleEndsAt }
-        : null,
+    quota: snapshot.quota && { ...snapshot.quota, cycleEndsAt: snapshot.quota.cycleEndsAt?.toISOString() ?? null },
     replyRate7d: snapshot.health.replyRate,
     possibleBlockRate: snapshot.health.possibleBlockRate,
     firstConnectedAt: snapshot.firstConnectedAt ? snapshot.firstConnectedAt.toISOString() : null,
     // Checagem 9 (NUMBER_TOO_NEW): limite efetivo do tenant e quando o número deixa de ser "novo" (mesma conta da
     // política). `null` sem data de primeira conexão conhecida — a política, nesse caso, conta a partir de agora.
     newNumberHours,
-    newNumberUntil: snapshot.firstConnectedAt
-      ? new Date(snapshot.firstConnectedAt.getTime() + newNumberHours * HOUR_MS).toISOString()
-      : null,
+    newNumberUntil: snapshot.newNumberUntil?.toISOString() ?? null,
     budget: { base: snapshot.budgetBase, factors: snapshot.budgetFactors, resetAt: snapshot.resetAt.toISOString() },
     samples: { firstContacts7d: snapshot.replies.sent, replied7d: snapshot.replies.replied, deliverySample: snapshot.delivery.sample },
     stateUpdatedAt: snapshot.state.stateUpdatedAt,

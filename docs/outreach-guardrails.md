@@ -43,6 +43,14 @@ Toda recusa grava um evento `BLOCKED` em `outreach_events` com o código, o tipo
 Erros: `{ success:false, error:{ code, message, details } }`. Nenhum código começa com `INSTANCE_`/`BROKER_` e
 nenhum é repetido automaticamente pelo web.
 
+O webhook autenticado da Kitvox aceita a autorização mantida pela URA para o telefone daquele disparo na checagem 3.
+A trilha do primeiro contato registra `KITVOX_AUTHORIZATION`, o ID da credencial e a chave derivada do evento.
+O aceite direto exigido na checagem 4 usa o registro de consentimento do contato.
+
+Para um número confirmado como já existente, a operação pode liberar a checagem 9 com um evento
+`SETTINGS_CHANGED` de código `NUMBER_AGE_APPROVED`. A auditoria associa a liberação à instância, ao hash do
+telefone e à data da conexão vigente. A data real de conexão continua determinando o orçamento de início.
+
 | # | Checagem | Código (HTTP) | `details` | Fundamento |
 |---|---|---|---|---|
 | 0 | Contato vindo do Margens com o prazo de uso vencido (`contact_vinculos.contactsExpiresAt`): o vencimento é aplicado na hora e, se o telefone principal foi removido, o envio é recusado | `CONTACT_DATA_EXPIRED` (409) | `reason: MARGENS_CONTACT_EXPIRED` | Contrato com o Margens (o dado cadastral tem prazo); LGPD art. 15 e 16 (término do tratamento) |
@@ -211,6 +219,35 @@ traz `details.legalBasis` (`CONSENT` ou `LEGITIMATE_INTEREST`), `legalBasisRecor
 
 Bloqueios de política não contam como falha para o circuit breaker da instância (senão envios recusados travariam
 também as respostas). O limitador de TPS e o circuit breaker existentes continuam valendo.
+
+### 3.4 Fila do webhook da URA
+
+O webhook `POST /api/integrations/whatsapp/instances/:instanceId/webhook` (corpo `{ to, text, eventId, priority?,
+enabled? }`) recebe um pedido por ligação e a URA não repete. As checagens continuam as mesmas e na mesma ordem; o que
+muda é o que acontece quando a recusa é só questão de tempo (`services/integrations/whatsapp-webhook/outbox.ts`):
+
+| Recusa | Tratamento |
+|---|---|
+| `OUTREACH_PACING`, `OUTREACH_DAILY_CAP_REACHED`, `OUTREACH_TENANT_DAILY_CAP_REACHED`, `NUMBER_TOO_NEW`, `NUMBER_RESTRICTED` com `until` (sem bloqueio total), `OUTSIDE_CONTACT_HOURS`, número desconectado, limite de requisições | guarda em `whatsapp_webhook_outbox` e responde `202 { queued: true, status: 'PENDING', retryAt }` |
+| qualquer outra (`FIRST_MESSAGE_NONCOMPLIANT`, `CONTACT_FOLLOW_UP_TOO_SOON`, `CONTACT_OPTED_OUT`, `CONTACT_SUPPRESSED`, …) | responde o erro; fica só o registro do desfecho (`FAILED` + código) |
+
+- A rotina roda a cada 15 s e envia **uma mensagem por número por vez**, pela mesma função do envio direto: toda
+  tentativa passa de novo por todas as checagens e grava os mesmos eventos. A fila não dá passagem a nada.
+- Ordem: `priority` (`high` 2, `normal` 1, `low` 0) e depois a mais antiga. Mensagem nova não fura a fila: se há
+  item esperando com prioridade igual ou maior, ela entra atrás.
+- Prazo: `high` 24 h, `normal` 4 h, `low` 2 h. Vencido o prazo vira `EXPIRED`; recusa definitiva na hora do envio
+  vira `FAILED` com o código em `lastErrorCode`. Falha de rede sem resposta **não** é repetida (a mensagem pode ter
+  saído).
+- Todo pedido autenticado e válido deixa uma linha com o desfecho: `SENT` (inclusive o que saiu na hora), `PENDING`,
+  `FAILED` ou `EXPIRED` (inclusive o que só poderia sair depois do prazo). É o que a tela da integração conta.
+- Repetição do mesmo `eventId` no mesmo número: se está `PENDING` ou `SENT`, responde 202 com o estado, sem reenviar;
+  se foi `FAILED`/`EXPIRED`, o pedido é avaliado de novo (o texto ou a situação do número pode ter mudado).
+- Até 300 pendentes por número; acima disso `429 WEBHOOK_QUEUE_FULL`.
+- `enabled: false` responde 202 `SKIPPED` sem checar, enviar nem gravar.
+- `GET …/webhook-credential` devolve `queue: { pending, sent, failed, expired, nextAttemptAt, reasons }` (últimas
+  24 h), mostrado em "Integrar com a Kitvox".
+- O texto só fica guardado enquanto a mensagem espera (é apagado ao encerrar); a linha encerrada, com telefone e
+  código, é apagada depois de 7 dias.
 
 ## 4. Decisão: fail-closed só para primeiro contato
 

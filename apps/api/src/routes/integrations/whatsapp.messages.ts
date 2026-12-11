@@ -79,6 +79,38 @@ const loadContracts = async () => {
   return contractsPromise;
 };
 
+/** Falha do transporte (broker) no formato da resposta HTTP. Compartilhado com o webhook da URA. */
+export const transportErrorResponse = (error: WhatsAppTransportError) => {
+  const canonical = error.canonical;
+  const status = (() => {
+    switch (canonical?.code) {
+      case 'RATE_LIMITED':
+        return 429;
+      case 'BROKER_TIMEOUT':
+        return error.status === 504 ? 504 : 408;
+      case 'INVALID_TO':
+        return 422;
+      case 'INSTANCE_NOT_CONNECTED':
+        return 409;
+      case 'TRANSPORT_NOT_CONFIGURED':
+        return 503;
+      case 'UNSUPPORTED_OPERATION':
+        return 400;
+      default:
+        if (typeof error.status === 'number' && error.status >= 400 && error.status < 600) {
+          return error.status;
+        }
+        return 502;
+    }
+  })();
+  return {
+    status,
+    code: canonical?.code ?? error.code ?? 'TRANSPORT_ERROR',
+    message: canonical?.message ?? error.message ?? 'Falha ao enviar mensagem.',
+    details: error.requestId ? { requestId: error.requestId } : undefined,
+  };
+};
+
 const router: Router = Router();
 
 router.use(express.json({ limit: '1mb' }));
@@ -216,39 +248,11 @@ router.post(
       res.status(202).json(response);
     } catch (error) {
       if (error instanceof WhatsAppTransportError) {
-        const canonical = error.canonical;
-        const resolvedCode = canonical?.code ?? error.code ?? 'TRANSPORT_ERROR';
-        const resolvedMessage = canonical?.message ?? error.message ?? 'Falha ao enviar mensagem.';
-        const status = (() => {
-          switch (canonical?.code) {
-            case 'RATE_LIMITED':
-              return 429;
-            case 'BROKER_TIMEOUT':
-              return error.status === 504 ? 504 : 408;
-            case 'INVALID_TO':
-              return 422;
-            case 'INSTANCE_NOT_CONNECTED':
-              return 409;
-            case 'TRANSPORT_NOT_CONFIGURED':
-              return 503;
-            case 'UNSUPPORTED_OPERATION':
-              return 400;
-            default:
-              if (typeof error.status === 'number' && error.status >= 400 && error.status < 600) {
-                return error.status;
-              }
-              return 502;
-          }
-        })();
-
-        res.locals.errorCode = resolvedCode;
-        res.status(status).json({
+        const failure = transportErrorResponse(error);
+        res.locals.errorCode = failure.code;
+        res.status(failure.status).json({
           success: false,
-          error: {
-            code: resolvedCode,
-            message: resolvedMessage,
-            details: error.requestId ? { requestId: error.requestId } : undefined,
-          },
+          error: { code: failure.code, message: failure.message, details: failure.details },
         });
         return;
       }

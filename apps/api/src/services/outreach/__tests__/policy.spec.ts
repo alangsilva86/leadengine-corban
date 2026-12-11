@@ -94,6 +94,7 @@ const addEvent = (db: FakeDb, type: string, createdAt: Date, extra: Record<strin
   db.events.push({ id: `ev-${db.events.length + 1}`, tenantId: 't1', instanceId: 'i1', contactId: 'c1', type, details: {}, createdAt, ...extra });
 
 const GOOD_TEXT = 'Olá, aqui é a Ana, da ACME Crédito. Se não quiser receber nossas mensagens, responda SAIR.';
+const KITVOX_AUTHORIZATION = { credentialId: 'credential-1', eventKey: 'wa-hook:test', phone: '5511988887777' };
 
 const evaluate = (overrides: Partial<Parameters<typeof evaluateSendPolicy>[0]> = {}, fetcher = brokerOk) =>
   evaluateSendPolicy(
@@ -232,6 +233,38 @@ describe('primeiro contato: checagens 2–12 na ordem', () => {
     await expectBlocked(evaluate(), 'MISSING_LEGAL_BASIS');
     seed({ consent: { consentText: '   ' } });
     await expectBlocked(evaluate(), 'MISSING_LEGAL_BASIS');
+  });
+
+  it('aceita o telefone autorizado pela Kitvox na pré-checagem e no despacho e registra a origem do envio', async () => {
+    const db = seed({ consent: false });
+    await expect(evaluate({ ticketId: null, kitvoxAuthorization: KITVOX_AUTHORIZATION })).resolves.toMatchObject({
+      kind: 'FIRST_CONTACT', legalBasis: { basis: 'KITVOX_AUTHORIZATION' }, reserved: false,
+    });
+    const decision = await evaluate({ phase: 'dispatch', kitvoxAuthorization: KITVOX_AUTHORIZATION });
+    expect(decision.reserved).toBe(true);
+    await recordOutreachSendOutcome({ decision, messageId: 'kitvox-message' });
+    expect(db.events).toContainEqual(expect.objectContaining({
+      type: 'FIRST_CONTACT_SENT', messageId: 'kitvox-message',
+      details: { legalBasis: 'KITVOX_AUTHORIZATION', kitvoxCredentialId: 'credential-1', kitvoxEventKey: 'wa-hook:test' },
+    }));
+    expect(db.consents).toHaveLength(0);
+  });
+
+  it('valida o telefone e o opt-out mesmo com autorização da Kitvox', async () => {
+    const db = seed({ consent: false });
+    const dispatch = { kitvoxAuthorization: KITVOX_AUTHORIZATION, phase: 'dispatch' } as const;
+    db.contacts[0]!.primaryPhone = '+5511977776666';
+    await expect(evaluate(dispatch)).rejects.toThrow('O telefone do contato mudou');
+    db.contacts[0]!.primaryPhone = '+5511988887777';
+    db.suppressions.push({ id: 's1', tenantId: 't1', phoneHash: hashOf(KITVOX_AUTHORIZATION.phone), reason: 'OPT_OUT', createdAt: ago(DAY), expiresAt: null });
+    await expectBlocked(evaluate(dispatch), 'CONTACT_OPTED_OUT');
+  });
+
+  it('distingue a autorização da Kitvox do aceite direto exigido para um beneficiário do INSS', async () => {
+    seed({ consent: false, contact: { isInssBeneficiary: true, inssBenefitGrantedAt: ago(400 * DAY) } });
+    await expectBlocked(evaluate({ kitvoxAuthorization: KITVOX_AUTHORIZATION }), 'INSS_CONTACT_RESTRICTED', {
+      reason: 'CONSENT_NOT_DIRECT', legalBasis: 'KITVOX_AUTHORIZATION',
+    });
   });
 
   it('3: o aceite vale para o TELEFONE — consentimento com telefone registrado só libera o telefone principal atual', async () => {
@@ -418,6 +451,40 @@ describe('primeiro contato: checagens 2–12 na ordem', () => {
     const db = seed({ instanceOutreach: { stateUpdatedAt: NOW.toISOString() } });
     await expectBlocked(evaluate(), 'NUMBER_TOO_NEW', { until: new Date(NOW.getTime() + 72 * HOUR).toISOString() });
     expect((db.instances[0]!.metadata as { outreach: Record<string, unknown> }).outreach.firstConnectedAt).toBe(NOW.toISOString());
+  });
+
+  it('9: libera somente o telefone e o pareamento que receberam aprovação operacional', async () => {
+    const phoneNumber = '5511966665555';
+    const firstConnectedAt = ago(2 * HOUR).toISOString();
+    const instanceOutreach = { ...freshState(), phoneNumber, firstConnectedAt };
+    const db = seed({ instanceOutreach });
+    db.instances[0]!.phoneNumber = phoneNumber;
+    addEvent(db, 'SETTINGS_CHANGED', ago(60_000), {
+      code: 'NUMBER_AGE_APPROVED',
+      details: { phoneHash: hashOf(phoneNumber), firstConnectedAt },
+    });
+
+    await expect(evaluate()).resolves.toMatchObject({ kind: 'FIRST_CONTACT' });
+
+    db.instances.push({ id: 'i2', tenantId: 't1', brokerId: 'broker-2', phoneNumber, metadata: { outreach: instanceOutreach } });
+    await expectBlocked(evaluate({ instanceId: 'i2' }), 'NUMBER_TOO_NEW');
+
+    db.instances[0]!.metadata = { outreach: { ...instanceOutreach, firstConnectedAt: ago(30_000).toISOString() } };
+    await expectBlocked(evaluate(), 'NUMBER_TOO_NEW');
+
+    const otherPhoneNumber = '5511966669999';
+    db.instances[0]!.phoneNumber = otherPhoneNumber;
+    db.instances[0]!.metadata = { outreach: { ...instanceOutreach, phoneNumber: otherPhoneNumber } };
+    await expectBlocked(evaluate(), 'NUMBER_TOO_NEW');
+  });
+
+  it('10: trata 0/0 com ciclo no início da época Unix e status NONE como ausência de cota', async () => {
+    const stateWithoutQuota = { ...freshState(), capStatus: 'NONE', quotaTotal: 0, quotaUsed: 0 };
+    seed({ instanceOutreach: { ...stateWithoutQuota, cycleEndsAt: '1970-01-01T00:00:01.000Z' } });
+    await expect(evaluate()).resolves.toMatchObject({ kind: 'FIRST_CONTACT' });
+
+    seed({ instanceOutreach: { ...stateWithoutQuota, cycleEndsAt: new Date(NOW.getTime() + DAY).toISOString() } });
+    await expectBlocked(evaluate(), 'OUTREACH_DAILY_CAP_REACHED', { limit: 0, factors: ['QUOTA'] });
   });
 
   it('9: data do broker substitui a guardada ao reler o estado (reset de credenciais = número novo)', async () => {

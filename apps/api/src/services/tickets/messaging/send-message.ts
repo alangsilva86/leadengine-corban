@@ -249,7 +249,11 @@ export const sendMessage = async (
       : null;
   // Política de outreach (services/outreach/policy.ts): pré-checagem antes de gravar a mensagem — um envio bloqueado
   // não deixa linha FAILED. Ecos do provedor (fromMe) e mensagens recebidas nunca passam por aqui.
-  const outreachPurpose = dependencies.outreachPurpose;
+  const { outreachPurpose, kitvoxAuthorization } = dependencies;
+  const policyOptions = {
+    ...(outreachPurpose ? { purpose: outreachPurpose } : {}),
+    ...(kitvoxAuthorization ? { kitvoxAuthorization } : {}),
+  };
   const outboundContent = shouldDispatch
     ? summarizeOutboundContent({
         type: input.type ?? 'TEXT',
@@ -267,7 +271,7 @@ export const sendMessage = async (
       instanceId: effectiveInstanceId,
       phase: 'precheck',
       content: outboundContent,
-      ...(outreachPurpose ? { purpose: outreachPurpose } : {}),
+      ...policyOptions,
     });
   }
   mergeEnrichmentMetadata(messageMetadata, input.metadata ?? null, ticket.metadata ?? null);
@@ -597,7 +601,7 @@ export const sendMessage = async (
               instanceId,
               phase: 'dispatch',
               content: outboundContent,
-              ...(outreachPurpose ? { purpose: outreachPurpose } : {}),
+              ...policyOptions,
               // Mesma linha lida acima para o telefone: a política não relê o contato.
               ...(contact ? { contact } : {}),
             });

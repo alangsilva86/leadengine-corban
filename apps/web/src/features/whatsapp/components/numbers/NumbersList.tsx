@@ -29,6 +29,7 @@ interface NumbersListProps {
   busyNumberId?: string | null;
   onAction: (action: NumberAction, number: WhatsAppNumber) => void;
   health?: NumberHealthMap | null;
+  canManageWebhook?: boolean;
 }
 
 const PrimaryAction = ({
@@ -61,7 +62,7 @@ const PrimaryAction = ({
   );
 };
 
-const NumbersList = ({ numbers, busyNumberId = null, onAction, health = null }: NumbersListProps) => {
+const NumbersList = ({ numbers, busyNumberId = null, onAction, health = null, canManageWebhook = false }: NumbersListProps) => {
   const showHealth = Boolean(health);
   const [query, setQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
@@ -181,7 +182,7 @@ const NumbersList = ({ numbers, busyNumberId = null, onAction, health = null }: 
                       <TableCell className="pr-5">
                         <div className="flex items-center justify-end gap-1">
                           <PrimaryAction number={number} onAction={onAction} disabled={busy} />
-                          <NumberActionsMenu number={number} onAction={onAction} disabled={busy} />
+                          <NumberActionsMenu number={number} onAction={onAction} disabled={busy} canManageWebhook={canManageWebhook} />
                         </div>
                       </TableCell>
                     </TableRow>
@@ -206,7 +207,7 @@ const NumbersList = ({ numbers, busyNumberId = null, onAction, health = null }: 
                       <p className="truncate font-medium text-foreground">{number.name}</p>
                       <p className="text-sm tabular-nums text-muted-foreground">{number.phone ?? 'Ainda não pareado'}</p>
                     </button>
-                    <NumberActionsMenu number={number} onAction={onAction} disabled={busy} />
+                    <NumberActionsMenu number={number} onAction={onAction} disabled={busy} canManageWebhook={canManageWebhook} />
                   </div>
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <NumberStatusBadge status={number.status} />
