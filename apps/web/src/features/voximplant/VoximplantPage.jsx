@@ -15,9 +15,25 @@ import { NewCampaignWizard } from './NewCampaignWizard';
 import { VoxScenarios } from './VoxScenarios';
 import { VoxStats } from './VoxStats';
 
+const CONNECTION_FIELDS = ['accountName', 'apiHost', 'token'];
+const FIELD_IDS = { accountName: 'vox-account', apiHost: 'vox-host', token: 'vox-token' };
+
+function fieldProps(field, errors) {
+  const id = FIELD_IDS[field];
+  return errors[field]
+    ? { 'aria-invalid': true, 'aria-describedby': `${id}-message`, className: 'border-destructive' }
+    : { 'aria-describedby': `${id}-message` };
+}
+
+function FieldMessage({ id, error, hint }) {
+  if (error) return <p id={`${id}-message`} className="text-xs text-destructive">{error}</p>;
+  return hint ? <p id={`${id}-message`} className="text-xs text-muted-foreground">{hint}</p> : null;
+}
+
 function ConnectionForm({ connection, onSaved, onCancel }) {
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState(null);
+  const [fieldErrors, setFieldErrors] = useState({});
   const locked = useRef(false);
 
   async function submit(event) {
@@ -27,13 +43,19 @@ function ConnectionForm({ connection, onSaved, onCancel }) {
     const form = event.currentTarget;
     const fields = new FormData(form);
     setError(null);
+    setFieldErrors({});
     setSaving(true);
     try {
       const data = await saveConnection(Object.fromEntries(fields));
       form.reset();
       onSaved(data);
     } catch (failure) {
-      setError(getFriendlyErrorMessage(failure));
+      const issues = failure?.payload?.error?.details?.errors;
+      const byField = Array.isArray(issues)
+        ? Object.fromEntries(issues.filter((issue) => CONNECTION_FIELDS.includes(issue.field)).map((issue) => [issue.field, issue.message]))
+        : {};
+      setFieldErrors(byField);
+      setError(Object.keys(byField).length ? 'Revise os campos destacados.' : getFriendlyErrorMessage(failure));
     } finally {
       locked.current = false;
       setSaving(false);
@@ -53,15 +75,18 @@ function ConnectionForm({ connection, onSaved, onCancel }) {
         <form onSubmit={submit} autoComplete="off" className="grid gap-4 sm:grid-cols-2">
           <div className="space-y-2">
             <Label htmlFor="vox-account">Nome da conta</Label>
-            <Input id="vox-account" name="accountName" placeholder="Nome exibido como Account name" defaultValue={connection?.accountName} maxLength={253} required disabled={saving} />
+            <Input id="vox-account" name="accountName" placeholder="Ex.: fator" defaultValue={connection?.accountName} maxLength={300} required disabled={saving} {...fieldProps('accountName', fieldErrors)} />
+            <FieldMessage id="vox-account" error={fieldErrors.accountName} hint="O “Account name” da Kit (o começo do endereço do painel)." />
           </div>
           <div className="space-y-2">
             <Label htmlFor="vox-host">Servidor da API</Label>
-            <Input id="vox-host" name="apiHost" defaultValue={connection?.apiHost ?? 'kitapi-br.voximplant.com'} maxLength={100} required disabled={saving} />
+            <Input id="vox-host" name="apiHost" defaultValue={connection?.apiHost ?? 'kitapi-br.voximplant.com'} maxLength={300} required disabled={saving} {...fieldProps('apiHost', fieldErrors)} />
+            <FieldMessage id="vox-host" error={fieldErrors.apiHost} hint="O “API host” da Kit, por exemplo kitapi-br.voximplant.com." />
           </div>
           <div className="space-y-2 sm:col-span-2">
             <Label htmlFor="vox-token">Token de API</Label>
-            <Input id="vox-token" name="token" type="password" autoComplete="new-password" maxLength={4096} required disabled={saving} />
+            <Input id="vox-token" name="token" type="password" autoComplete="new-password" maxLength={4096} required disabled={saving} {...fieldProps('token', fieldErrors)} />
+            <FieldMessage id="vox-token" error={fieldErrors.token} hint="Na Kit: Administração → Segurança → Tokens de API." />
           </div>
           {error && <p role="alert" className="text-sm text-destructive sm:col-span-2">{error}</p>}
           <div className="flex flex-wrap gap-2 sm:col-span-2">

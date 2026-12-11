@@ -8,14 +8,29 @@ export type CampaignFamily = z.infer<typeof campaignFamily>;
 type CampaignAction = z.infer<typeof campaignAction>;
 
 const officialHostname = /^kitapi(?:-(br|eu|us|kz|ru|ru2))?\.voximplant\.com$/;
-const apiHost = z.string().trim().toLowerCase()
-  .transform((value) => value.replace(/^https:\/\//, '').replace(/\/$/, ''))
-  .pipe(z.string().regex(officialHostname));
+const REGIONS = 'br|eu|us|kz|ru|ru2';
+/** Tira protocolo e caminho do que a pessoa colou ("https://kitapi-br.voximplant.com/api/…"). */
+const bareHost = (value: string) => value.trim().toLowerCase().replace(/^[a-z][a-z0-9+.-]*:\/\//, '').split(/[/?#]/, 1)[0]!.replace(/\.$/, '');
+// A Kit mostra três endereços na mesma tela (API, canais personalizados e CTI); os dois últimos são da mesma região.
+const apiHost = z.string().max(300)
+  .transform((value) => bareHost(value).replace(new RegExp(`^kit-(?:im|cti)-(${REGIONS})\\.voximplant\\.com$`), 'kitapi-$1.voximplant.com'))
+  .pipe(z.string().min(1, 'Informe o servidor da API.')
+    .regex(officialHostname, 'Use o servidor da API mostrado na Kit, por exemplo kitapi-br.voximplant.com.'));
+
+// O nome da conta é o subdomínio da Kit: aceita "fator", "fator.kit.voximplant.com" ou o endereço do painel.
+const accountName = z.string().max(300)
+  .transform((value) => {
+    const host = bareHost(value);
+    return host.endsWith('.voximplant.com') ? host.split('.', 1)[0]! : value.trim();
+  })
+  .pipe(z.string().min(1, 'Informe o nome da conta.').max(253)
+    .regex(/^[a-zA-Z0-9_.-]+$/, 'Use o nome da conta como aparece na Kit (por exemplo, fator), sem espaços nem acentos.'));
 
 export const credentialsSchema = z.object({
   apiHost,
-  accountName: z.string().trim().min(1).max(253).regex(/^[a-zA-Z0-9_.-]+$/),
-  token: z.string().trim().min(1).max(4096),
+  accountName,
+  token: z.string().transform((value) => value.trim().replace(/^bearer\s+/i, ''))
+    .pipe(z.string().min(1, 'Cole o token de API.').max(4096).regex(/^\S+$/, 'O token não pode ter espaços: copie-o de novo da Kit.')),
 });
 type Credentials = z.infer<typeof credentialsSchema>;
 

@@ -8,7 +8,16 @@ const callsRange = { from: '2026-12-11T00:00:00-03:00', to: '2026-12-11T23:59:59
 describe('Voximplant Kit API', () => {
   it('only accepts Kit hosts and sends the secret in the form body', async () => {
     expect(credentialsSchema.parse({ ...credentials, apiHost: 'https://KITAPI-BR.voximplant.com/' })).toEqual(credentials);
-    for (const apiHost of ['kitapi-br.voximplant.com.attacker.example', 'kitapi-br.voximplant.com:80', 'https://127.0.0.1', 'https://kitapi-br.voximplant.com@attacker.example']) {
+    // O que as pessoas costumam colar da tela da Kit.
+    expect(credentialsSchema.parse({
+      apiHost: ' https://kit-im-br.voximplant.com/api/v3 ', accountName: 'https://fator.kit.voximplant.com/campaigns', token: ' Bearer abc123 ',
+    })).toEqual({ apiHost: 'kitapi-br.voximplant.com', accountName: 'fator', token: 'abc123' });
+    expect(credentialsSchema.parse({ ...credentials, apiHost: 'kit-cti-br.voximplant.com' }).apiHost).toBe('kitapi-br.voximplant.com');
+    const invalid = credentialsSchema.safeParse({ apiHost: 'kit.voximplant.com', accountName: 'Fator Card', token: 'a b' });
+    expect(invalid.success ? [] : invalid.error.issues.map((issue) => [issue.path.join('.'), issue.message.split(' ')[0]])).toEqual([
+      ['apiHost', 'Use'], ['accountName', 'Use'], ['token', 'O'],
+    ]);
+    for (const apiHost of ['kitapi-br.voximplant.com.attacker.example', 'kit-im-br.voximplant.com.attacker.example', 'kitapi-br.voximplant.com:80', 'https://127.0.0.1', 'https://kitapi-br.voximplant.com@attacker.example']) {
       expect(credentialsSchema.safeParse({ ...credentials, apiHost }).success).toBe(false);
     }
     const send = vi.fn<typeof fetch>().mockResolvedValueOnce(ok({ domain: { currency: 'USD', balance: 9.74, max_lines_count: 5, available_lines_count: 2 } }));
