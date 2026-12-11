@@ -19,6 +19,7 @@ export const readAccount = (query, signal) => apiGet(withQuery('/account', query
 export const readStats = (query, signal) => apiGet(withQuery('/stats', query), { signal });
 export const startSync = () => apiPost(`${BASE}/sync`, {});
 export const readResources = (query, signal) => apiGet(withQuery('/resources', query), { signal });
+export const readVoices = ({ revision }, signal) => apiGet(withQuery('/voices', { revision }), { signal });
 export const readScenario = ({ id, revision }, signal) => apiGet(withQuery(`/scenarios/${id}`, { revision }), { signal });
 export const saveScenarioDraft = ({ id, ...body }) => apiPut(`${BASE}/scenarios/${id}/draft`, body);
 export const publishScenario = ({ id, ...body }) => apiPost(`${BASE}/scenarios/${id}/publish`, body);

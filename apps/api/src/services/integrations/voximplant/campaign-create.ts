@@ -107,11 +107,12 @@ export async function createVoxCampaign(client: VoximplantClient, tenantId: stri
     const { listId } = await client.uploadLegacyCallList(campaignId, buildXlsx(table));
     const { headers, keys } = await client.legacyMatchData(listId);
     const accepted = new Set(keys);
+    const derived = new Set(audience.derived);
     const skipped: string[] = [];
     const properties: LegacyProperty[] = headers.map((header, index) => {
       const key = header.trim();
       if (key === 'phone' || accepted.has(key)) return { key, value: index, fromXLS: true, label: '', skip: false };
-      if (key) skipped.push(key);
+      if (key && !derived.has(key)) skipped.push(key);
       return { key: '', value: index, fromXLS: true, label: '', skip: true };
     });
     if (!properties.some((property) => property.key === 'phone')) {

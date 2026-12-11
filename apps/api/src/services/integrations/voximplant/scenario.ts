@@ -1,6 +1,7 @@
 import { z } from 'zod';
 
 import { HandledError } from '../../../utils/http-validation';
+import { applyScenarioVoice, scenarioVoice, type Voice, type VoiceSettings } from './voices';
 
 /**
  * Roteiro (cenário) da Vox visto como uma sequência de passos.
@@ -256,7 +257,7 @@ export function scenarioSteps(json: string) {
       if (typeof value === 'string') for (const match of value.matchAll(VARIABLE)) variables.add(match[1]!);
     }
   }
-  return { steps, variables: [...variables].sort() };
+  return { steps, variables: [...variables].sort(), voice: scenarioVoice(cells) };
 }
 
 /* ------------------------------------------------------------------ Alterações */
@@ -271,8 +272,13 @@ function parse<T>(schema: z.ZodType<T>, value: unknown): T {
   return parsed.data;
 }
 
-/** Aplica as alterações ao JSON do rascunho e devolve o JSON novo. Recusa campo que o passo não tem. */
-export function applyScenarioChanges(json: string, changes: ScenarioChange[]): string {
+/**
+ * Aplica as alterações ao JSON do rascunho e devolve o JSON novo. Recusa campo que o passo não tem.
+ * Com `voice`, troca também a voz de todos os blocos que falam (ver voices.ts).
+ */
+export function applyScenarioChanges(
+  json: string, changes: ScenarioChange[], voice?: { settings: VoiceSettings; voices: Voice[] },
+): string {
   let graph: { cells: Cell[] };
   try {
     graph = JSON.parse(json) as { cells: Cell[] };
@@ -308,5 +314,6 @@ export function applyScenarioChanges(json: string, changes: ScenarioChange[]): s
       throw invalidChange('Este campo não pode ser editado pelo LeadEngine.');
     }
   }
+  if (voice) applyScenarioVoice(graph.cells, voice.settings, voice.voices);
   return JSON.stringify(graph);
 }

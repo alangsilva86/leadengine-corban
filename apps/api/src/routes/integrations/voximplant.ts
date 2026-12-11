@@ -16,6 +16,7 @@ import { clientForConnection, connectionAad as aad } from '../../services/integr
 import { audienceSample, audienceSourceSchema, resolveAudience } from '../../services/integrations/voximplant/audience';
 import { campaignDraftSchema, createVoxCampaign } from '../../services/integrations/voximplant/campaign-create';
 import { applyScenarioChanges, scenarioSteps } from '../../services/integrations/voximplant/scenario';
+import { brazilianVoices, ELEVENLABS_DEFAULTS, MODELS, voiceSchema } from '../../services/integrations/voximplant/voices';
 import { voximplantStats } from '../../services/integrations/voximplant/stats';
 import { syncVoximplantTenant } from '../../services/integrations/voximplant/sync';
 import { buildValidationError } from '../../utils/http-validation';
@@ -205,7 +206,9 @@ voximplantRouter.get('/calls', asyncHandler(async (req: Request, res: Response) 
 const revisionBody = z.object({ revision: revisionSchema });
 const scenarioParams = z.object({ id: positiveId });
 const scenarioChange = z.object({ stepId: z.string().min(1).max(100), field: z.string().min(1).max(150), value: z.unknown() });
-const draftBody = z.object({ revision: revisionSchema, draftVersionId: positiveId, changes: z.array(scenarioChange).min(1).max(200) });
+const draftBody = z.object({
+  revision: revisionSchema, draftVersionId: positiveId, changes: z.array(scenarioChange).max(200).default([]), voice: voiceSchema.optional(),
+}).refine((body) => body.changes.length > 0 || body.voice, 'Nada para salvar.');
 const publishBody = z.object({ revision: revisionSchema, draftVersionId: positiveId });
 const duplicateBody = z.object({ revision: revisionSchema, title: z.string().trim().min(3).max(150) });
 const previewBody = z.object({ revision: revisionSchema, source: audienceSourceSchema });
@@ -239,6 +242,12 @@ voximplantRouter.get('/resources', asyncHandler(async (req: Request, res: Respon
   res.json({ lines: account.lines, phoneNumbers, scenarios });
 }));
 
+voximplantRouter.get('/voices', asyncHandler(async (req: Request, res: Response) => {
+  const { revision } = parse(revisionBody, req.query);
+  const client = await clientFor(prisma, req.user!.tenantId, revision);
+  res.json({ voices: brazilianVoices(await client.ttsVoices()), models: MODELS, defaults: ELEVENLABS_DEFAULTS });
+}));
+
 voximplantRouter.get('/scenarios/:id', asyncHandler(async (req: Request, res: Response) => {
   const { id } = parse(scenarioParams, req.params);
   const { revision } = parse(revisionBody, req.query);
@@ -248,17 +257,19 @@ voximplantRouter.get('/scenarios/:id', asyncHandler(async (req: Request, res: Re
 
 voximplantRouter.put('/scenarios/:id/draft', requireRoles('ADMIN'), asyncHandler(async (req: Request, res: Response) => {
   const { id } = parse(scenarioParams, req.params);
-  const { revision, draftVersionId, changes } = parse(draftBody, req.body);
+  const { revision, draftVersionId, changes, voice } = parse(draftBody, req.body);
   const { id: actorId, tenantId } = req.user!;
   const view = await withConnectionLock(tenantId, async (tx) => {
     const client = await clientFor(tx, tenantId, revision);
-    const draft = await client.scenarioDraft(id);
+    const [draft, catalog] = await Promise.all([client.scenarioDraft(id), voice ? client.ttsVoices() : null]);
     if (draft.draftVersionId !== draftVersionId) throw scenarioChanged();
-    await client.saveScenarioDraft(id, draftVersionId, applyScenarioChanges(draft.json, changes));
+    const json = applyScenarioChanges(draft.json, changes, voice ? { settings: voice, voices: brazilianVoices(catalog) } : undefined);
+    await client.saveScenarioDraft(id, draftVersionId, json);
     return scenarioView(client, id);
   });
   logger.info('integrations.voximplant.scenario.draft_saved', {
     tenantId, actorId, scenarioId: id, fields: changes.map((change) => change.field),
+    ...(voice ? { voice: { provider: voice.provider, voice: voice.voice, model: voice.model ?? null } } : {}),
   });
   res.json(view);
 }));

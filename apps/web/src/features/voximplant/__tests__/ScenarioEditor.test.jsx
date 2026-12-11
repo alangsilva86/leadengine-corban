@@ -7,6 +7,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 
 const api = vi.hoisted(() => ({
   readScenario: vi.fn(),
+  readVoices: vi.fn(async () => catalog),
   saveScenarioDraft: vi.fn(),
   publishScenario: vi.fn(),
 }));
@@ -14,6 +15,24 @@ vi.mock('../vox-api', () => api);
 vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
 
 import { ScenarioEditor } from '../ScenarioEditor.jsx';
+
+const catalog = {
+  voices: [
+    { provider: 'ElevenLabs', value: 'pt_BR_Rener_x', name: 'Rener', gender: 'male', recommended: true, pricePerMillion: 60 },
+    { provider: 'ElevenLabs', value: 'pt_BR_Conrado_y', name: 'Conrado', gender: 'male', recommended: true, pricePerMillion: 60 },
+    { provider: 'Microsoft', value: 'Neural.pt_BR_AntonioNeural', name: 'Antonio', gender: 'male', recommended: true, pricePerMillion: 20 },
+    { provider: 'Google', value: 'pt_BR_Wavenet_A', name: 'Wavenet A', gender: 'female', recommended: false, pricePerMillion: 30 },
+  ],
+  models: [
+    { id: 'eleven_flash_v2_5', label: 'Flash v2.5', recommended: true, deprecated: false, pricePerMillion: 60, description: 'Rápido e natural.' },
+    { id: 'eleven_multilingual_v2', label: 'Multilingual v2', recommended: false, deprecated: false, pricePerMillion: 120, description: 'Mais caro.' },
+    { id: 'eleven_turbo_v2_5', label: 'Turbo v2.5', recommended: false, deprecated: true, pricePerMillion: 60, description: 'Descontinuado.' },
+  ],
+  defaults: { model: 'eleven_flash_v2_5', stability: 60, similarity: 75, style: 10 },
+};
+const voice = {
+  provider: 'ElevenLabs', voice: 'pt_BR_Conrado_y', model: 'eleven_turbo_v2_5', stability: 50, similarity: 50, style: 48, mixed: false, blocks: 2,
+};
 
 const view = {
   id: 3051, title: 'Oferta Saque Fácil', draftVersionId: 25208, hasUnpublishedChanges: false, inUse: true,
@@ -106,5 +125,51 @@ describe('ScenarioEditor', () => {
     const [ask] = await screen.findAllByLabelText('O que a ligação fala');
     expect(ask).toBeDisabled();
     expect(screen.queryByRole('button', { name: 'Publicar' })).not.toBeInTheDocument();
+  });
+
+  it('troca a voz e o modelo e manda junto no salvar', async () => {
+    const user = userEvent.setup();
+    api.readScenario.mockResolvedValue({ ...view, voice });
+    api.saveScenarioDraft.mockResolvedValue({ ...view, draftVersionId: 25210, voice: { ...voice, model: 'eleven_flash_v2_5' } });
+    renderEditor();
+
+    const picker = await screen.findByLabelText('Voz');
+    await waitFor(() => expect(picker).toHaveValue('ElevenLabs|pt_BR_Conrado_y'));
+    expect(screen.getByText(/descontinuado pela ElevenLabs/)).toBeInTheDocument();
+    expect(screen.getByLabelText('Modelo')).toHaveValue('eleven_turbo_v2_5');
+    expect(screen.getByText(/a cada mil ligações atendidas/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Salvar rascunho' })).toBeDisabled();
+
+    await user.selectOptions(screen.getByLabelText('Modelo'), 'eleven_flash_v2_5');
+    await user.click(screen.getByRole('button', { name: /Usar ajustes recomendados/ }));
+    await user.click(screen.getByRole('button', { name: 'Salvar rascunho' }));
+    await waitFor(() => expect(api.saveScenarioDraft).toHaveBeenCalledTimes(1));
+    expect(api.saveScenarioDraft.mock.calls[0][0]).toEqual({
+      id: 3051, revision: 'rev-1', draftVersionId: 25208, changes: [],
+      voice: { provider: 'ElevenLabs', voice: 'pt_BR_Conrado_y', model: 'eleven_flash_v2_5', stability: 60, similarity: 75, style: 10 },
+    });
+  });
+
+  it('trocar para a Microsoft esconde modelo e ajustes; voltar à voz original não conta como alteração', async () => {
+    const user = userEvent.setup();
+    api.readScenario.mockResolvedValue({ ...view, voice });
+    renderEditor();
+    const picker = await screen.findByLabelText('Voz');
+    await waitFor(() => expect(picker).toHaveValue('ElevenLabs|pt_BR_Conrado_y'));
+
+    await user.selectOptions(picker, 'Microsoft|Neural.pt_BR_AntonioNeural');
+    expect(screen.queryByLabelText('Modelo')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('Estabilidade')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Salvar rascunho' })).toBeEnabled();
+
+    await user.selectOptions(picker, 'ElevenLabs|pt_BR_Conrado_y');
+    expect(screen.getByLabelText('Modelo')).toHaveValue('eleven_turbo_v2_5');
+    expect(screen.getByRole('button', { name: 'Salvar rascunho' })).toBeDisabled();
+  });
+
+  it('avisa quando as falas usam vozes diferentes', async () => {
+    api.readScenario.mockResolvedValue({ ...view, voice: { ...voice, mixed: true } });
+    renderEditor();
+    expect(await screen.findByText(/usam vozes diferentes/)).toBeInTheDocument();
   });
 });

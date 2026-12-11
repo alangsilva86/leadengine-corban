@@ -8,6 +8,7 @@ import { loadOutreachSettings } from '../../outreach/settings';
 import { isActiveSuppression, looksLikeBrazilianPhone } from '../../outreach/suppression';
 import { expireContactChannelsIfDue } from '../margens/contact-expiry';
 import { HandledError } from '../../../utils/http-validation';
+import { extensoName, moneyVariables, parseReais, reaisPorExtenso } from './extenso';
 
 /**
  * Público de uma campanha de ligação: planilha enviada pelo usuário ou leads do LeadEngine.
@@ -33,6 +34,8 @@ export type AudienceResult = {
   contacts: AudienceContact[];
   counts: { total: number; eligible: number; excluded: Partial<Record<ExclusionReason, number>> };
   variables: string[];
+  /** Variáveis criadas pelo LeadEngine (valor por extenso): o roteiro pode não usar, e tudo bem. */
+  derived: string[];
 };
 
 const variableName = z.string().trim().regex(/^[A-Za-z_][A-Za-z0-9_]{0,49}$/, 'Use só letras, números e _ no nome da variável.')
@@ -55,10 +58,11 @@ export const audienceSourceSchema = z.discriminatedUnion('type', [
 ]);
 export type AudienceSource = z.infer<typeof audienceSourceSchema>;
 
-const CRM_VARIABLES = ['first_name', 'nome', 'convenio', 'matricula', 'saque', 'margem'];
+const CRM_VARIABLES = ['first_name', 'nome', 'convenio', 'matricula', 'saque', 'saque_extenso', 'margem', 'margem_extenso'];
 
 const brl = new Intl.NumberFormat('pt-BR', { style: 'currency', currency: 'BRL' });
 const cents = (value: number | null | undefined) => (typeof value === 'number' ? brl.format(value / 100).replace(/\u00a0/g, ' ') : '');
+const centsInWords = (value: number | null | undefined) => (typeof value === 'number' && value >= 0 ? reaisPorExtenso(value) : '');
 const firstName = (fullName: string) => {
   const word = fullName.trim().split(/\s+/)[0] ?? '';
   return word ? word.charAt(0).toLocaleUpperCase('pt-BR') + word.slice(1).toLocaleLowerCase('pt-BR') : '';
@@ -114,15 +118,25 @@ function cell(value: unknown): string {
 
 async function fromRows(tenantId: string, source: Extract<AudienceSource, { type: 'rows' }>, now: Date): Promise<AudienceResult> {
   const acc: Accumulator = { excluded: {}, seen: new Set(), candidates: [] };
-  for (const row of source.rows) {
-    const variables = Object.fromEntries(source.variables.map(({ column, name }) => [name, cell(row[column])]));
+  const names = source.variables.map((variable) => variable.name);
+  const table = source.rows.map((row) => Object.fromEntries(source.variables.map(({ column, name }) => [name, cell(row[column])])));
+  // Coluna de dinheiro ganha a versão por extenso (`saque` → `saque_extenso`), a não ser que a planilha já tenha uma.
+  const taken = new Set(names.map((name) => name.toLowerCase()));
+  const money = moneyVariables(names, table).filter((name) => !taken.has(extensoName(name).toLowerCase()));
+  source.rows.forEach((row, index) => {
+    const variables = table[index]!;
+    for (const name of money) {
+      const amount = variables[name] ? parseReais(variables[name], { plainNumbers: true }) : null;
+      variables[extensoName(name)] = amount === null ? '' : reaisPorExtenso(amount);
+    }
     admitPhone(acc, cell(row[source.phoneColumn]), variables);
-  }
+  });
   const contacts = await withoutSuppressed(tenantId, acc, now);
   return {
     contacts,
     counts: { total: source.rows.length, eligible: contacts.length, excluded: acc.excluded },
-    variables: source.variables.map((variable) => variable.name),
+    variables: [...names, ...money.map(extensoName)],
+    derived: money.map(extensoName),
   };
 }
 
@@ -219,7 +233,9 @@ async function fromCrm(tenantId: string, source: Extract<AudienceSource, { type:
       convenio: vinculo?.convenioName ?? '',
       matricula: vinculo?.matricula ?? '',
       saque: cents(margin('BENEFIT_WITHDRAWAL')),
+      saque_extenso: centsInWords(margin('BENEFIT_WITHDRAWAL')),
       margem: cents(margin('PAYROLL_LOAN')),
+      margem_extenso: centsInWords(margin('PAYROLL_LOAN')),
     });
   }
   const contacts = await withoutSuppressed(tenantId, acc, now);
@@ -227,6 +243,7 @@ async function fromCrm(tenantId: string, source: Extract<AudienceSource, { type:
     contacts,
     counts: { total: rows.length + expired.size, eligible: contacts.length, excluded: acc.excluded },
     variables: CRM_VARIABLES,
+    derived: CRM_VARIABLES.filter((name) => name.endsWith('_extenso')),
   };
 }
 
@@ -242,7 +259,6 @@ export function audienceSample(result: AudienceResult) {
   }));
 }
 
-/** CSV enviado à Vox: phone; timezone; variáveis. */
 /** Tabela enviada à Vox (primeira linha = cabeçalho): telefone e uma coluna por variável. O fuso vai no mapeamento. */
 export function audienceTable(result: AudienceResult): string[][] {
   return [

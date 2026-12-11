@@ -332,8 +332,10 @@ export function NewCampaignWizard({ open, onOpenChange, connection, tenantKey, o
   const scenarios = resources.data?.scenarios ?? [];
   const phoneNumbers = resources.data?.phoneNumbers ?? [];
   const requiredVariables = scenario.data?.variables ?? [];
+  // A prévia traz também as variáveis que o LeadEngine cria (valor por extenso, ex.: saque_extenso).
   const availableVariables = form.sourceType === 'rows'
-    ? ['phone', ...Object.entries(form.variableNames).filter(([column, name]) => column !== form.phoneColumn && name).map(([, name]) => name)]
+    ? [...new Set(['phone', ...Object.entries(form.variableNames).filter(([column, name]) => column !== form.phoneColumn && name).map(([, name]) => name),
+      ...(preview.data?.variables ?? [])])]
     : (preview.data?.variables ?? []);
   const eligible = preview.data?.counts.eligible ?? 0;
   const previewCurrent = !preview.isPlaceholderData && !preview.isFetching && preview.isSuccess;

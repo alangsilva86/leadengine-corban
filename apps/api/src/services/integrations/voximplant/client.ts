@@ -469,6 +469,12 @@ export class VoximplantClient {
 
   /* ------------------------------------------------------------------ Roteiros */
 
+  /** Catálogo de vozes da Vox (`VoiceList.<Provedor>` → nomes). */
+  async ttsVoices() {
+    const { data } = await this.request('/api/v3/helper/getTtsVoice', z.record(z.string(), z.unknown()));
+    return data;
+  }
+
   async scenarioDraft(scenarioId: number) {
     const { data } = await this.request('/api/v3/scenario/getScenarioDraft', scenarioDraftRecord, { scenario_id: String(scenarioId) });
     return {

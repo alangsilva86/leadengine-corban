@@ -56,6 +56,22 @@ O LeadEngine **não redesenha o fluxo**: mostra o roteiro como uma lista de pass
 Corpo de WhatsApp que não é JSON válido aparece com aviso ("a mensagem não é enviada"); salvar um texto novo
 reescreve o corpo como JSON válido preservando as outras chaves que puderem ser lidas.
 
+### Voz
+
+Cada bloco que fala (`IVRASR`, `IVR`, `TTSPlayer`) guarda a sua voz: `ttsLanguage = VoiceList.<Provedor>`,
+`ttsVoice = <nome do catálogo>` e as mesmas chaves com `error_` para a fala de repetição. Na ElevenLabs também
+`ttsModel`, `stability`, `similarityBoost` e `styleExaggeration` (0–100). O catálogo vem de
+`helper/getTtsVoice` (v3): `{ "VoiceList.ElevenLabs": ["pt_BR_Conrado_<id>", …], "VoiceList.Microsoft":
+["Neural.pt_BR_AntonioNeural", …], … }`; as vozes neurais levam o prefixo `Neural.` no próprio valor (é assim que o
+editor da Kit grava). A API da Kit não tem prévia de áudio: para ouvir, só o editor da Vox ou uma ligação de teste.
+
+O LeadEngine escolhe **uma voz para o roteiro todo** (`services/integrations/voximplant/voices.ts`): lista só pt-BR,
+recomendadas primeiro (ElevenLabs Rener, Conrado e Scheila; Microsoft Antonio e Francisca), com preço por milhão de
+caracteres. Modelos da ElevenLabs: Flash v2.5 (recomendado), Multilingual v2 (o dobro do preço) e Turbo v2.5
+(descontinuado pela ElevenLabs; o Flash tem a mesma qualidade). Ajustes recomendados: estabilidade 60, fidelidade 75,
+estilo 10. Trocar para outro provedor não apaga os ajustes da ElevenLabs do bloco (o editor da Kit também não), só
+deixam de valer. Testado na conta real em uma cópia do roteiro (salvar, reler, publicar, apagar).
+
 ## 3. Criar campanha
 
 Modelo antigo (`outbound`, v2), na ordem do painel da Kit. Se um passo antes de iniciar falha, a campanha criada é
@@ -97,7 +113,14 @@ contatos para discar; ao iniciar um rascunho v3 pela lista, o LeadEngine publica
 
 * **Planilha**: o navegador lê CSV/XLSX, o usuário diz qual coluna é o telefone e quais viram variáveis.
 * **Leads do LeadEngine**: filtro por etapa do lead, tag e convênio. Variáveis: `first_name`, `nome`, `phone`,
-  `convenio`, `matricula`, `saque` (margem disponível do cartão benefício – saque, em R$), `margem` (empréstimo).
+  `convenio`, `matricula`, `saque` (margem disponível do cartão benefício – saque, em R$), `margem` (empréstimo) e
+  `saque_extenso` / `margem_extenso`.
+
+**Valor por extenso** (`extenso.ts`): a voz sintética lê "R$ 3.317,30" de jeitos diferentes conforme o provedor; no
+roteiro, use `{{saque_extenso}}` ("três mil trezentos e dezessete reais e trinta centavos"). Na planilha, toda coluna
+em que cada célula preenchida é dinheiro ("R$ 1.234,56", "1.234,56"; número simples só se o nome da variável diz que é
+dinheiro, como `saque`, `margem`, `valor`) ganha a coluna `<nome>_extenso`. Essas colunas criadas pelo LeadEngine não
+geram o aviso de "o roteiro não usa" quando o roteiro não as usa.
 
 Nas duas origens a API retira, e conta por motivo: telefone inválido, telefone repetido, lista de supressão
 (opt-out, Não Me Perturbe, listas estaduais, manual) e, só para leads do CRM, contato bloqueado ou falecido, dado do
@@ -112,7 +135,8 @@ Todas recebem `revision` (da conexão) e respondem `409 VOX_CONNECTION_CHANGED` 
 |---|---|---|
 | `GET /resources?revision` | ADMIN, SUPERVISOR | `{ lines: { max, available }, phoneNumbers: [{ id, number, label }], scenarios: [{ id, title, publishedAt, hasDraft }] }` |
 | `GET /scenarios/:id?revision` | ADMIN, SUPERVISOR | `ScenarioView` (abaixo) |
-| `PUT /scenarios/:id/draft` | ADMIN | corpo `{ revision, draftVersionId, changes: [{ stepId, field, value }] }` → `ScenarioView` |
+| `GET /voices?revision` | ADMIN, SUPERVISOR | `{ voices: [{ provider, value, name, gender, recommended, pricePerMillion }], models, defaults }` |
+| `PUT /scenarios/:id/draft` | ADMIN | corpo `{ revision, draftVersionId, changes?: [{ stepId, field, value }], voice?: { provider, voice, model?, stability?, similarity?, style? } }` → `ScenarioView` |
 | `POST /scenarios/:id/publish` | ADMIN | corpo `{ revision, draftVersionId }` → `ScenarioView` |
 | `POST /scenarios/:id/duplicate` | ADMIN | corpo `{ revision, title }` → `{ id }` |
 | `POST /audience/preview` | ADMIN | corpo `{ revision, source }` → `AudiencePreview` |
@@ -122,6 +146,8 @@ Todas recebem `revision` (da conexão) e respondem `409 VOX_CONNECTION_CHANGED` 
 type ScenarioView = {
   id: number; title: string; draftVersionId: number; hasUnpublishedChanges: boolean; inUse: boolean;
   publishedAt: string | null; variables: string[];            // {{variáveis}} usadas nos textos
+  voice: { provider: string | null; voice: string | null; model: string | null; stability: number | null;
+           similarity: number | null; style: number | null; mixed: boolean; blocks: number };  // mixed: falas com vozes diferentes
   steps: Array<{
     id: string; kind: 'call' | 'question' | 'speech' | 'whatsapp' | 'data' | 'end' | 'other'; label: string;
     fields: Record<string, unknown>;   // call: { dialSeconds, voicemailDetection }; question: { text, retryText, answers: [{ id, label, phrases }] }

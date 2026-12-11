@@ -56,7 +56,7 @@ function fakeClient(overrides: Partial<Record<string, unknown>> = {}) {
     createLegacyCampaign: vi.fn(async () => ({ id: 901, status: 'draft', timezone: 'UTC' })),
     updateLegacyCampaign: vi.fn(async () => undefined),
     uploadLegacyCallList: vi.fn(async () => ({ listId: 77 })),
-    legacyMatchData: vi.fn(async () => ({ headers: ['phone', 'first_name', 'saque'], keys: ['phone', 'first_name', 'convenio', 'UTC'] })),
+    legacyMatchData: vi.fn(async () => ({ headers: ['phone', 'first_name', 'saque', 'saque_extenso'], keys: ['phone', 'first_name', 'convenio', 'UTC'] })),
     setLegacyMatchedProperties: vi.fn(async () => undefined),
     startLegacyCampaign: vi.fn(async () => ({ status: 'started' })),
     deleteLegacyCampaign: vi.fn(async () => undefined),
@@ -87,10 +87,11 @@ describe('público da campanha', () => {
     });
     expect(result.contacts.map((contact) => contact.phone)).toEqual(['5585991016749', '5521977776666']);
     expect(audienceTable(result)).toEqual([
-      ['phone', 'first_name', 'saque'],
-      ['5585991016749', 'Ana', 'R$ 3.317,30'],
-      ['5521977776666', 'Bruno; "Jr"', 'R$ 10,00'],
+      ['phone', 'first_name', 'saque', 'saque_extenso'],
+      ['5585991016749', 'Ana', 'R$ 3.317,30', 'três mil trezentos e dezessete reais e trinta centavos'],
+      ['5521977776666', 'Bruno; "Jr"', 'R$ 10,00', 'dez reais'],
     ]);
+    expect(result.variables).toEqual(['first_name', 'saque', 'saque_extenso']);
   });
 
   it('leads do CRM: aplica base legal, INSS, bloqueio e falecimento, e monta as variáveis do Margens', async () => {
@@ -120,7 +121,8 @@ describe('público da campanha', () => {
       phone: '5585991000001',
       variables: {
         first_name: 'Antonio', nome: 'ANTONIO CARLOS', convenio: 'Prefeitura de Paraipaba', matricula: '1220179',
-        saque: 'R$ 3.317,30', margem: 'R$ 120,00',
+        saque: 'R$ 3.317,30', saque_extenso: 'três mil trezentos e dezessete reais e trinta centavos',
+        margem: 'R$ 120,00', margem_extenso: 'cento e vinte reais',
       },
     }]);
 
@@ -153,11 +155,13 @@ describe('criação da campanha na Vox', () => {
     const [campaignId, xlsx] = client.uploadLegacyCallList.mock.calls[0] as unknown as [number, Buffer];
     expect(campaignId).toBe(901);
     expect(Buffer.from(xlsx).subarray(0, 2).toString()).toBe('PK');
-    // "saque" não é variável do roteiro: a coluna vai, mas fica ignorada, e a resposta avisa.
+    // "saque" não é variável do roteiro: a coluna vai, mas fica ignorada, e a resposta avisa. A versão por extenso foi
+    // criada pelo LeadEngine e também fica de fora, sem aviso.
     expect(client.setLegacyMatchedProperties).toHaveBeenCalledWith(77, [
       { key: 'phone', value: 0, fromXLS: true, label: '', skip: false },
       { key: 'first_name', value: 1, fromXLS: true, label: '', skip: false },
       { key: '', value: 2, fromXLS: true, label: '', skip: true },
+      { key: '', value: 3, fromXLS: true, label: '', skip: true },
       { key: 'UTC', value: 'America/Sao_Paulo', fromXLS: false, label: '', skip: false },
     ]);
     expect(client.startLegacyCampaign).toHaveBeenCalledWith(901);

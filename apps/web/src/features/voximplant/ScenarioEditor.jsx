@@ -19,7 +19,8 @@ import { getFriendlyErrorMessage } from '@/lib/errors.js';
 import { cn } from '@/lib/utils';
 import { ChipsInput } from './ChipsInput';
 import { renderPreview, SAMPLE_VALUES } from './spreadsheet';
-import { publishScenario, readScenario, saveScenarioDraft } from './vox-api';
+import { publishScenario, readScenario, readVoices, saveScenarioDraft } from './vox-api';
+import { VoicePicker, voiceSettingsFrom } from './VoicePicker';
 
 const KIND = {
   call: { icon: Phone, name: 'Ligação' },
@@ -31,7 +32,7 @@ const KIND = {
   other: { icon: Shapes, name: 'Outro passo' },
 };
 const LIMITS = { speech: 2000, whatsapp: 4000 };
-const COMMON_VARIABLES = ['first_name', 'saque', 'convenio', 'matricula', 'phone'];
+const COMMON_VARIABLES = ['first_name', 'saque', 'saque_extenso', 'convenio', 'matricula', 'phone'];
 const dateTime = new Intl.DateTimeFormat('pt-BR', { dateStyle: 'short', timeStyle: 'short' });
 
 const keyOf = (stepId, field) => `${stepId}|${field}`;
@@ -195,7 +196,14 @@ export function ScenarioEditor({ scenarioId, connection, tenantKey, canManage, o
   const { revision } = connection;
   const queryKey = ['voximplant', tenantKey, 'scenario', revision, scenarioId];
   const query = useQuery({ queryKey, queryFn: ({ signal }) => readScenario({ id: scenarioId, revision }, signal), retry: false });
+  const voicesQuery = useQuery({
+    queryKey: ['voximplant', tenantKey, 'voices', revision],
+    queryFn: ({ signal }) => readVoices({ revision }, signal),
+    staleTime: 60 * 60 * 1000,
+    retry: false,
+  });
   const [edits, setEdits] = useState({});
+  const [voiceEdit, setVoiceEdit] = useState(null);
   const [confirming, setConfirming] = useState(false);
   const [problem, setProblem] = useState(null);
   const busy = useRef(false);
@@ -219,12 +227,23 @@ export function ScenarioEditor({ scenarioId, connection, tenantKey, canManage, o
     return { stepId, field, value: next };
   }) : [];
   const invalid = changes.some(({ field, value: next }) => field === 'dialSeconds' && (!Number.isInteger(next) || next < 10 || next > 120));
-  const dirty = changes.length > 0;
+  const initialVoice = voiceSettingsFrom(scenario?.voice);
+  const voiceSettings = voiceEdit ?? initialVoice;
+  const setVoice = (next) => setVoiceEdit(same(next, initialVoice) ? null : next);
+  const dirty = changes.length > 0 || voiceEdit !== null;
+  // Estimativa do que uma ligação atendida fala: as perguntas e a fala final mais longa, com dados de exemplo.
+  const spokenChars = scenario ? (() => {
+    const spoken = (step) => renderPreview(value(step, 'text') ?? '').length;
+    const questions = scenario.steps.filter((step) => step.kind === 'question').reduce((total, step) => total + spoken(step), 0);
+    const speeches = scenario.steps.filter((step) => step.kind === 'speech').map(spoken);
+    return questions + (speeches.length ? Math.max(...speeches) : 0);
+  })() : 0;
 
   const afterLoad = (view) => {
     queryClient.setQueryData(queryKey, view);
     void queryClient.invalidateQueries({ queryKey: ['voximplant', tenantKey, 'resources'] });
     setEdits({});
+    setVoiceEdit(null);
   };
   const onError = (error) => setProblem(isConflict(error)
     ? { conflict: true, message: 'O roteiro mudou desde que você abriu (talvez alguém editou na Vox). Recarregue para ver a versão atual.' }
@@ -239,7 +258,9 @@ export function ScenarioEditor({ scenarioId, connection, tenantKey, canManage, o
     busy.current = true;
     setProblem(null);
     try {
-      const view = await save.mutateAsync({ id: scenarioId, revision, draftVersionId: scenario.draftVersionId, changes });
+      const view = await save.mutateAsync({
+        id: scenarioId, revision, draftVersionId: scenario.draftVersionId, changes, ...(voiceEdit ? { voice: voiceEdit } : {}),
+      });
       afterLoad(view);
       toast.success('Rascunho salvo. Publique para valer nas ligações.');
       return view;
@@ -274,6 +295,7 @@ export function ScenarioEditor({ scenarioId, connection, tenantKey, canManage, o
 
   function reload() {
     setEdits({});
+    setVoiceEdit(null);
     setProblem(null);
     void query.refetch();
   }
@@ -319,7 +341,7 @@ export function ScenarioEditor({ scenarioId, connection, tenantKey, canManage, o
               Este roteiro está em uso. Ao publicar, as próximas ligações das campanhas já saem com o texto novo.
             </p>
           )}
-          <p className="text-sm text-muted-foreground">Aqui você muda o que a ligação fala e as mensagens. Para mudar a ordem dos passos ou criar caminhos novos, use o editor da Vox.</p>
+          <p className="text-sm text-muted-foreground">Aqui você muda o que a ligação fala, a voz e as mensagens. Para mudar a ordem dos passos ou criar caminhos novos, use o editor da Vox.</p>
           {problem && (
             <div role="alert" className="flex flex-wrap items-center gap-3 rounded-lg border border-destructive/40 px-3 py-2 text-sm text-destructive">
               <span>{problem.message}</span>
@@ -327,6 +349,10 @@ export function ScenarioEditor({ scenarioId, connection, tenantKey, canManage, o
             </div>
           )}
           {invalid && <p role="alert" className="text-sm text-destructive">O tempo tocando deve ficar entre 10 e 120 segundos.</p>}
+          {scenario.voice?.blocks > 0 && (
+            <VoicePicker current={scenario.voice} value={voiceSettings} onChange={setVoice} catalog={voicesQuery}
+              disabled={!canManage || pending} spokenChars={spokenChars} />
+          )}
           <ol className="relative space-y-3 before:absolute before:bottom-3 before:left-3.5 before:top-3 before:w-px before:bg-border" aria-label="Passos do roteiro">
             {scenario.steps.map((step) => (
               <StepCard key={step.id} step={step} steps={scenario.steps} value={value} setValue={setValue} variables={variables} canEdit={canManage && !pending} />
