@@ -14,7 +14,7 @@ import { applyScenarioVoice, scenarioVoice, type Voice, type VoiceSettings } fro
 
 export const LIMITS = { speech: 2_000, whatsapp: 4_000, phrase: 100, phrases: 50 } as const;
 
-type Cell = {
+export type Cell = {
   id: string;
   type: string;
   block_type?: string;
@@ -45,7 +45,7 @@ const invalidScenario = () => new HandledError({
 
 const invalidChange = (message: string) => new HandledError({ status: 400, code: 'VOX_SCENARIO_CHANGE_INVALID', message });
 
-function parseCells(json: string): Cell[] {
+export function parseCells(json: string): Cell[] {
   let graph: unknown;
   try {
     graph = JSON.parse(json);
@@ -57,9 +57,9 @@ function parseCells(json: string): Cell[] {
   return cells.filter((cell): cell is Cell => Boolean(cell) && typeof cell === 'object' && typeof (cell as Cell).id === 'string');
 }
 
-const str = (value: unknown): string => (typeof value === 'string' ? value : '');
-const blockType = (cell: Cell) => cell.block_type ?? cell.type.replace(/^smartcalls\./, '');
-const model = (cell: Cell): Record<string, unknown> => (cell.model && typeof cell.model === 'object' ? cell.model : {});
+export const str = (value: unknown): string => (typeof value === 'string' ? value : '');
+export const blockType = (cell: Cell) => cell.block_type ?? cell.type.replace(/^smartcalls\./, '');
+export const model = (cell: Cell): Record<string, unknown> => (cell.model && typeof cell.model === 'object' ? cell.model : {});
 
 /* ------------------------------------------------------------------ Mensagem de WhatsApp (corpo HTTP) */
 
@@ -103,13 +103,35 @@ export function readWhatsAppBody(body: string): WhatsAppBody {
   }
 }
 
-function writeWhatsAppBody(body: string, text: string): string {
+export const WHATSAPP_PRIORITIES = ['high', 'normal', 'low'] as const;
+export type WhatsAppPriority = (typeof WHATSAPP_PRIORITIES)[number];
+
+/** Ordem de saída pedida ao webhook do LeadEngine (`priority` no corpo); sem a chave, normal. */
+export const whatsAppPriority = (values: Record<string, unknown>): WhatsAppPriority =>
+  (WHATSAPP_PRIORITIES as readonly unknown[]).includes(values.priority) ? values.priority as WhatsAppPriority : 'normal';
+
+type WhatsAppPatch = { text?: string; priority?: WhatsAppPriority; enabled?: boolean };
+
+/** Regrava o corpo como JSON válido, mudando só o que veio em `patch` e preservando as outras chaves. */
+function writeWhatsAppBody(body: string, patch: WhatsAppPatch): string {
   const current = readWhatsAppBody(body);
   if (!current) throw invalidChange('Esta requisição não é uma mensagem de WhatsApp que o LeadEngine consegue editar.');
-  const { to, ...others } = current.values;
-  // Mantém a ordem habitual (to, text, demais) para o corpo continuar legível no editor da Vox.
-  return JSON.stringify({ ...(to === undefined ? {} : { to }), text, ...Object.fromEntries(Object.entries(others).filter(([key]) => key !== 'text')) }, null, 2);
+  const { to, text: _text, priority: _priority, enabled: _enabled, ...others } = current.values;
+  const priority = patch.priority ?? whatsAppPriority(current.values);
+  const enabled = patch.enabled ?? current.values.enabled !== false;
+  // Mantém a ordem habitual (to, text, demais) para o corpo continuar legível no editor da Vox. `priority` e `enabled`
+  // só aparecem quando saem do padrão (normal, ligada).
+  return JSON.stringify({
+    ...(to === undefined ? {} : { to }),
+    text: patch.text ?? current.text,
+    ...others,
+    ...(priority === 'normal' ? {} : { priority }),
+    ...(enabled ? {} : { enabled: false }),
+  }, null, 2);
 }
+
+/** A requisição vai para o webhook de envio do LeadEngine (Canais → WhatsApp → Integrar com a Kitvox)? */
+export const isLeadEngineWebhook = (url: string) => /\/api\/integrations\/whatsapp\/instances\/[^/]+\/webhook\/?(?:[?#].*)?$/.test(url);
 
 function whatsAppDestination(url: string): string {
   const instance = /\/whatsapp\/instances\/([^/]+)\/webhook/.exec(url);
@@ -166,9 +188,16 @@ function stepFor(cell: Cell): Omit<ScenarioStep, 'next'> | null {
       const url = str(request.destination?.url);
       const body = readWhatsAppBody(str(request.body));
       if (!body) return { id: cell.id, kind: 'other', label: label || 'Integração', fields: { description: 'Envia dados para outro sistema' } };
+      const managed = isLeadEngineWebhook(url);
       return {
         id: cell.id, kind: 'whatsapp', label: label || 'Mensagem de WhatsApp',
-        fields: { text: body.text, destination: whatsAppDestination(url), valid: body.valid },
+        fields: {
+          text: body.text, destination: whatsAppDestination(url), valid: body.valid,
+          // Só o webhook do LeadEngine entende prioridade e "não enviar"; para outro serviço o corpo não ganha essas chaves.
+          managed,
+          ...(managed ? { priority: whatsAppPriority(body.values), enabled: body.values.enabled !== false } : {}),
+          hasEventId: typeof body.values.eventId === 'string' && body.values.eventId.trim().length > 0,
+        },
         ...(body.valid ? {} : {
           warning: 'A mensagem está com o formato quebrado e não é enviada. Salve o texto aqui para corrigir.',
         }),
@@ -309,7 +338,13 @@ export function applyScenarioChanges(
       port.asr_text = parse(phrasesValue, value);
     } else if (step.kind === 'whatsapp' && field === 'text') {
       const request = m.json as { body?: unknown };
-      request.body = writeWhatsAppBody(str(request.body), parse(textValue(LIMITS.whatsapp), value));
+      request.body = writeWhatsAppBody(str(request.body), { text: parse(textValue(LIMITS.whatsapp), value) });
+    } else if (step.kind === 'whatsapp' && step.fields.managed === true && field === 'priority') {
+      const request = m.json as { body?: unknown };
+      request.body = writeWhatsAppBody(str(request.body), { priority: parse(z.enum(WHATSAPP_PRIORITIES), value) });
+    } else if (step.kind === 'whatsapp' && step.fields.managed === true && field === 'enabled') {
+      const request = m.json as { body?: unknown };
+      request.body = writeWhatsAppBody(str(request.body), { enabled: parse(z.boolean(), value) });
     } else {
       throw invalidChange('Este campo não pode ser editado pelo LeadEngine.');
     }

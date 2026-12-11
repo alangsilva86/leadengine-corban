@@ -92,6 +92,57 @@ describe('VoxStats', () => {
     expect(Date.parse(query.to) - Date.parse(query.from)).toBeGreaterThan(6 * 86_400_000);
   });
 
+  it('mostra em que etapa as ligações param, o custo por aceite e as quebras por horário e tentativa', async () => {
+    api.readAccount.mockResolvedValue({ currency: 'USD', balance: 9.74 });
+    api.readStats.mockResolvedValue({
+      ...stats,
+      byStage: [
+        { stage: 'not_answered', calls: 4, costMicros: 2_000, medianSeconds: 0 },
+        { stage: 'voicemail', calls: 55, costMicros: 946_800, medianSeconds: 11 },
+        { stage: 'hung_up', calls: 96, costMicros: 2_000_000, medianSeconds: 9 },
+        { stage: 'no_response', calls: 12, costMicros: 500_000, medianSeconds: 41 },
+        { stage: 'refused', calls: 4, costMicros: 216_300, medianSeconds: 35 },
+        { stage: 'accepted', calls: 16, costMicros: 600_000, medianSeconds: 72 },
+        { stage: 'answered', calls: 0, costMicros: 0, medianSeconds: null },
+      ],
+      byHour: [{ hour: 9, calls: 100, answered: 80, accepted: 12 }, { hour: 15, calls: 87, answered: 48, accepted: 4 }],
+      byAttempt: [{ attempt: 1, calls: 150, answered: 110, accepted: 14 }, { attempt: 2, calls: 37, answered: 18, accepted: 2 }],
+    });
+    renderStats();
+
+    const funnel = await screen.findByRole('region', { name: 'Onde as ligações param' });
+    expect(funnel).toHaveTextContent('De 128 atendidas, 16 aceitaram (12,5%)');
+    expect(funnel).toHaveTextContent(/Custo por aceite: US\$\s?0,2666/);
+    expect(within(funnel).getByText('Desligou antes de responder')).toBeInTheDocument();
+    expect(within(funnel).getByText('1 min 12 s')).toBeInTheDocument();
+    // Etapa sem ligações que só existe para roteiros com anotação desconhecida não aparece.
+    expect(within(funnel).queryByText('Atendida, sem anotação conhecida')).not.toBeInTheDocument();
+
+    expect(within(screen.getByRole('region', { name: 'Por horário' })).getByText('09h')).toBeInTheDocument();
+    expect(within(screen.getByRole('region', { name: 'Por tentativa' })).getByText('2ª')).toBeInTheDocument();
+  });
+
+  it('avisa quando o roteiro não anota a resposta, em vez de mostrar conversão zero', async () => {
+    api.readAccount.mockResolvedValue({ currency: 'USD', balance: 1 });
+    api.readStats.mockResolvedValue({
+      ...stats,
+      byStage: [
+        { stage: 'not_answered', calls: 4, costMicros: 0, medianSeconds: 0 },
+        { stage: 'voicemail', calls: 55, costMicros: 0, medianSeconds: 11 },
+        { stage: 'hung_up', calls: 128, costMicros: 0, medianSeconds: 12 },
+        { stage: 'no_response', calls: 0, costMicros: 0, medianSeconds: null },
+        { stage: 'refused', calls: 0, costMicros: 0, medianSeconds: null },
+        { stage: 'accepted', calls: 0, costMicros: 0, medianSeconds: null },
+        { stage: 'answered', calls: 0, costMicros: 0, medianSeconds: null },
+      ],
+      byHour: [], byAttempt: [],
+    });
+    renderStats();
+    const funnel = await screen.findByRole('region', { name: 'Onde as ligações param' });
+    expect(funnel).toHaveTextContent(/Nenhuma ligação do período trouxe a resposta anotada pelo roteiro/);
+    expect(funnel).not.toHaveTextContent('aceitaram');
+  });
+
   it('pede a sincronização e explica quando ainda não há dados', async () => {
     api.readAccount.mockResolvedValue({ currency: 'USD', balance: null });
     api.readStats.mockResolvedValue({ ...stats, totals: { ...stats.totals, calls: 0 }, byDay: [], byResult: [], byCampaign: [] });

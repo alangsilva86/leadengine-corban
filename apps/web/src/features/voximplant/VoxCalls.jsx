@@ -8,7 +8,7 @@ import { Label } from '@/components/ui/label';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table';
 import { getFriendlyErrorMessage } from '@/lib/errors.js';
 import { readCalls } from './vox-api';
-import { RESULT_LABELS as RESULT } from './vox-labels';
+import { RESULT_LABELS as RESULT, STAGE_LABELS } from './vox-labels';
 
 const dateTime = new Intl.DateTimeFormat('pt-BR', { dateStyle: 'short', timeStyle: 'short' });
 const number = new Intl.NumberFormat('pt-BR');
@@ -39,11 +39,16 @@ function resultLabel(call) {
   return RESULT[call.result] ?? 'Outro resultado';
 }
 
+function stageLabel(call) {
+  if (call.processing) return '—';
+  return STAGE_LABELS[call.stage] ?? '—';
+}
+
 function exportCalls(calls, period, currency) {
   const decimal = new Intl.NumberFormat('pt-BR', { useGrouping: false, maximumFractionDigits: 6 });
-  const headers = ['ID Vox', 'Data/hora UTC', 'Final do telefone', 'Resultado', 'Código Vox', 'Duração (s)', 'Custo', 'Moeda'];
+  const headers = ['ID Vox', 'Data/hora UTC', 'Final do telefone', 'Resultado', 'Código Vox', 'Etapa em que parou', 'Tentativa', 'Quem desligou', 'Duração (s)', 'Custo', 'Moeda'];
   const rows = calls.map((call) => [
-    call.id, call.startedAt, call.destination, resultLabel(call), call.result, call.durationSeconds,
+    call.id, call.startedAt, call.destination, resultLabel(call), call.result, stageLabel(call), call.attempt, call.hangupBy, call.durationSeconds,
     call.costMicros === null ? null : decimal.format(call.costMicros / 1_000_000), currency,
   ]);
   const cell = (value) => {
@@ -137,13 +142,14 @@ function CallsReport({ period, campaign, connection, tenantKey }) {
       {!!calls.length && (
         <>
           <Table>
-            <TableHeader><TableRow><TableHead>Data e hora</TableHead><TableHead>Destino</TableHead><TableHead>Resultado</TableHead><TableHead>Duração</TableHead><TableHead>Custo</TableHead></TableRow></TableHeader>
+            <TableHeader><TableRow><TableHead>Data e hora</TableHead><TableHead>Destino</TableHead><TableHead>Resultado</TableHead><TableHead>Etapa em que parou</TableHead><TableHead>Duração</TableHead><TableHead>Custo</TableHead></TableRow></TableHeader>
             <TableBody>
               {calls.slice((page - 1) * ROWS_PER_PAGE, page * ROWS_PER_PAGE).map((call) => (
                 <TableRow key={call.id}>
                   <TableCell>{call.startedAt ? dateTime.format(new Date(call.startedAt)) : '—'}</TableCell>
                   <TableCell>{call.destination ?? '—'}</TableCell>
                   <TableCell>{resultLabel(call)}</TableCell>
+                  <TableCell>{stageLabel(call)}</TableCell>
                   <TableCell>{call.durationSeconds === null ? '—' : clock(call.durationSeconds)}</TableCell>
                   <TableCell>{call.costMicros === null ? (call.processing ? 'Calculando' : 'Sem valor confirmado') : cost(call.costMicros)}</TableCell>
                 </TableRow>

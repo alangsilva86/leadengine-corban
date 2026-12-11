@@ -1,6 +1,7 @@
 import { z } from 'zod';
 
 import { HandledError } from '../../../utils/http-validation';
+import { callStage } from './stage';
 
 export const campaignFamily = z.enum(['dialer', 'automated', 'agent']);
 export const campaignAction = z.enum(['start', 'pause', 'resume']);
@@ -320,6 +321,10 @@ function callView(call: z.infer<typeof callRecord>) {
     destination: digits.length > 4 ? `•••• ${digits.slice(-4)}` : null,
     durationSeconds: call.duration ?? null,
     result: call.completion_code ?? null,
+    // Onde a ligação parou (não atendeu, caixa postal, desligou, não respondeu, recusou, aceitou).
+    stage: callStage(call.completion_code, scenarioVariables(call.call_data)),
+    attempt: call.attempt_num ?? null,
+    hangupBy: call.hangup_initiator ?? null,
     processing: call.processing === true,
     costMicros: callCostMicros(call),
   };

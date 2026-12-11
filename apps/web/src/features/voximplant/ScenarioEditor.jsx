@@ -1,7 +1,8 @@
 import { useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  AlertTriangle, ArrowLeft, ArrowRight, Database, ExternalLink, Flag, MessageCircle, MessageSquare, Phone, Shapes, Volume2,
+  AlertTriangle, ArrowLeft, ArrowRight, CircleAlert, Database, ExternalLink, Flag, Lightbulb, MessageCircle, MessageSquare, Phone, Shapes,
+  Volume2,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import {
@@ -35,7 +36,21 @@ const LIMITS = { speech: 2000, whatsapp: 4000 };
 const COMMON_VARIABLES = ['first_name', 'saque', 'saque_extenso', 'convenio', 'matricula', 'phone'];
 const dateTime = new Intl.DateTimeFormat('pt-BR', { dateStyle: 'short', timeStyle: 'short' });
 
+const SEVERITY = {
+  error: { icon: CircleAlert, name: 'Corrigir', tone: 'text-destructive' },
+  warning: { icon: AlertTriangle, name: 'Atenção', tone: 'text-amber-700 dark:text-amber-400' },
+  tip: { icon: Lightbulb, name: 'Dica', tone: 'text-muted-foreground' },
+};
+const PRIORITIES = [
+  { id: 'high', label: 'Alta: sai antes das outras e espera até 24 horas' },
+  { id: 'normal', label: 'Normal: espera até 4 horas' },
+  { id: 'low', label: 'Baixa: só sai se sobrar espaço nas próximas 2 horas' },
+];
+const selectClass = 'h-9 rounded-md border bg-background px-2 text-sm disabled:opacity-60';
+
 const keyOf = (stepId, field) => `${stepId}|${field}`;
+const issueKey = (issue) => `${issue.code}@${issue.stepId}`;
+const stepAnchor = (stepId) => `vox-step-${stepId}`;
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
 /** Valor original de um campo editável no passo. */
@@ -90,6 +105,65 @@ function VariableTextarea({ id, label, value, onChange, variables, limit, disabl
   );
 }
 
+/**
+ * Pontos que o painel encontrou no roteiro salvo. A sugestão entra como alteração comum do editor: só vale depois de
+ * salvar e publicar, e o diagnóstico é refeito a cada salvamento.
+ */
+function Diagnosis({ issues, steps, applied, blocked, canApply, onApply, onUndo, onShowStep }) {
+  if (!issues.length) {
+    return <p className="rounded-lg border px-3 py-2 text-sm text-muted-foreground">Diagnóstico: nenhum ponto de atenção neste roteiro.</p>;
+  }
+  const count = (severity) => issues.filter((issue) => issue.severity === severity).length;
+  const summary = [
+    count('error') && `${count('error')} para corrigir`,
+    count('warning') && `${count('warning')} de atenção`,
+    count('tip') && `${count('tip')} ${count('tip') === 1 ? 'dica' : 'dicas'}`,
+  ].filter(Boolean).join(' · ');
+  const stepName = (id) => {
+    const step = steps.find((item) => item.id === id);
+    return step ? (step.label || (KIND[step.kind] ?? KIND.other).name) : null;
+  };
+  return (
+    <section aria-label="Diagnóstico do roteiro" className="space-y-2 rounded-lg border px-4 py-3">
+      <div className="flex flex-wrap items-baseline justify-between gap-2">
+        <h3 className="font-medium">Diagnóstico do roteiro</h3>
+        <span className="text-xs text-muted-foreground">{summary}</span>
+      </div>
+      <ul className="divide-y">
+        {issues.map((issue) => {
+          const severity = SEVERITY[issue.severity] ?? SEVERITY.tip;
+          const Icon = severity.icon;
+          const key = issueKey(issue);
+          const name = stepName(issue.stepId);
+          return (
+            <li key={key} className="flex gap-3 py-2.5">
+              <Icon aria-hidden="true" className={cn('mt-0.5 size-4 shrink-0', severity.tone)} />
+              <div className="min-w-0 flex-1 space-y-1">
+                <p className="text-sm font-medium"><span className="sr-only">{severity.name}: </span>{issue.title}</p>
+                <p className="text-sm text-muted-foreground">{issue.detail}</p>
+                <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                  {name && <Button size="sm" variant="ghost" className="h-7 px-2" onClick={() => onShowStep(issue.stepId)}>Ver passo “{name}”</Button>}
+                  {issue.fix && applied.has(key) && (
+                    <>
+                      <span role="status" className="text-xs text-muted-foreground">Sugestão aplicada. Salve o rascunho para valer.</span>
+                      {canApply && <Button size="sm" variant="ghost" className="h-7 px-2" onClick={() => onUndo(issue)}>Desfazer</Button>}
+                    </>
+                  )}
+                  {issue.fix && !applied.has(key) && canApply && (
+                    blocked(issue)
+                      ? <span className="text-xs text-muted-foreground">Salve o rascunho antes de aplicar: “{issue.fix.label}”.</span>
+                      : <Button size="sm" variant="outline" className="h-7" onClick={() => onApply(issue)}>{issue.fix.label}</Button>
+                  )}
+                </div>
+              </div>
+            </li>
+          );
+        })}
+      </ul>
+    </section>
+  );
+}
+
 function StepCard({ step, steps, value, setValue, variables, canEdit }) {
   const kind = KIND[step.kind] ?? KIND.other;
   const Icon = kind.icon;
@@ -101,7 +175,7 @@ function StepCard({ step, steps, value, setValue, variables, canEdit }) {
   const editable = canEdit && step.kind !== 'data' && step.kind !== 'end' && step.kind !== 'other';
 
   return (
-    <li className="relative pl-10">
+    <li id={stepAnchor(step.id)} tabIndex={-1} className="relative scroll-mt-4 rounded-xl pl-10 outline-none focus-visible:ring-2 focus-visible:ring-ring">
       <span className="absolute left-0 top-3 flex size-7 items-center justify-center rounded-full border bg-background">
         <Icon aria-hidden="true" className="size-3.5 text-muted-foreground" />
       </span>
@@ -163,6 +237,24 @@ function StepCard({ step, steps, value, setValue, variables, canEdit }) {
               <VariableTextarea id={`wa-${step.id}`} label="Texto da mensagem" value={field('text') ?? ''} limit={LIMITS.whatsapp}
                 variables={variables} disabled={!editable} onChange={(next) => setValue(step, 'text', next)}
                 description={step.fields.valid === false ? 'Ao salvar, a mensagem é corrigida e volta a ser enviada.' : undefined} />
+              {step.fields.managed && (
+                <div className="flex flex-wrap items-center gap-x-6 gap-y-3">
+                  <div className="flex items-center gap-2">
+                    <Switch id={`wa-on-${step.id}`} checked={field('enabled') !== false} disabled={!editable} onCheckedChange={(checked) => setValue(step, 'enabled', checked)} />
+                    <Label htmlFor={`wa-on-${step.id}`} className="font-normal">Enviar esta mensagem</Label>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <Label htmlFor={`wa-priority-${step.id}`} className="font-normal">Ordem de envio</Label>
+                    <select id={`wa-priority-${step.id}`} className={selectClass} disabled={!editable || field('enabled') === false}
+                      value={field('priority') ?? 'normal'} onChange={(event) => setValue(step, 'priority', event.target.value)}>
+                      {PRIORITIES.map((item) => <option key={item.id} value={item.id}>{item.label}</option>)}
+                    </select>
+                  </div>
+                </div>
+              )}
+              {step.fields.managed && field('enabled') === false && (
+                <p className="text-xs text-muted-foreground">Desligada: a ligação passa por este passo sem enviar nada e sem gastar o limite diário do número.</p>
+              )}
             </>
           )}
 
@@ -203,6 +295,9 @@ export function ScenarioEditor({ scenarioId, connection, tenantKey, canManage, o
     retry: false,
   });
   const [edits, setEdits] = useState({});
+  // Sugestões aplicadas: a alteração é enviada mesmo quando o valor é igual ao que está na tela (ex.: reescrever um
+  // corpo com defeito usando o mesmo texto).
+  const [applied, setApplied] = useState({ issues: new Set(), keys: new Set() });
   const [voiceEdit, setVoiceEdit] = useState(null);
   const [confirming, setConfirming] = useState(false);
   const [problem, setProblem] = useState(null);
@@ -217,10 +312,36 @@ export function ScenarioEditor({ scenarioId, connection, tenantKey, canManage, o
     const key = keyOf(step.id, field);
     setEdits((current) => {
       const copy = { ...current };
-      if (same(next, originalValue(step, field))) delete copy[key];
+      if (same(next, originalValue(step, field)) && !applied.keys.has(key)) delete copy[key];
       else copy[key] = next;
       return copy;
     });
+  };
+  const clearEdits = () => {
+    setEdits({});
+    setApplied({ issues: new Set(), keys: new Set() });
+    setVoiceEdit(null);
+  };
+  const fixBlocked = (issue) => issue.fix.changes.some((change) => Object.hasOwn(edits, keyOf(change.stepId, change.field)));
+  const applyFix = (issue) => {
+    setEdits((current) => ({ ...current, ...Object.fromEntries(issue.fix.changes.map((change) => [keyOf(change.stepId, change.field), change.value])) }));
+    setApplied((current) => ({
+      issues: new Set([...current.issues, issueKey(issue)]),
+      keys: new Set([...current.keys, ...issue.fix.changes.map((change) => keyOf(change.stepId, change.field))]),
+    }));
+  };
+  const undoFix = (issue) => {
+    const keys = issue.fix.changes.map((change) => keyOf(change.stepId, change.field));
+    setEdits((current) => Object.fromEntries(Object.entries(current).filter(([key]) => !keys.includes(key))));
+    setApplied((current) => ({
+      issues: new Set([...current.issues].filter((key) => key !== issueKey(issue))),
+      keys: new Set([...current.keys].filter((key) => !keys.includes(key))),
+    }));
+  };
+  const showStep = (stepId) => {
+    const element = document.getElementById(stepAnchor(stepId));
+    element?.scrollIntoView?.({ behavior: 'smooth', block: 'center' });
+    element?.focus({ preventScroll: true });
   };
   const changes = scenario ? Object.entries(edits).map(([key, next]) => {
     const [stepId, field] = key.split('|');
@@ -242,8 +363,7 @@ export function ScenarioEditor({ scenarioId, connection, tenantKey, canManage, o
   const afterLoad = (view) => {
     queryClient.setQueryData(queryKey, view);
     void queryClient.invalidateQueries({ queryKey: ['voximplant', tenantKey, 'resources'] });
-    setEdits({});
-    setVoiceEdit(null);
+    clearEdits();
   };
   const onError = (error) => setProblem(isConflict(error)
     ? { conflict: true, message: 'O roteiro mudou desde que você abriu (talvez alguém editou na Vox). Recarregue para ver a versão atual.' }
@@ -294,8 +414,7 @@ export function ScenarioEditor({ scenarioId, connection, tenantKey, canManage, o
   }
 
   function reload() {
-    setEdits({});
-    setVoiceEdit(null);
+    clearEdits();
     setProblem(null);
     void query.refetch();
   }
@@ -349,6 +468,10 @@ export function ScenarioEditor({ scenarioId, connection, tenantKey, canManage, o
             </div>
           )}
           {invalid && <p role="alert" className="text-sm text-destructive">O tempo tocando deve ficar entre 10 e 120 segundos.</p>}
+          {scenario.issues && (
+            <Diagnosis issues={scenario.issues} steps={scenario.steps} applied={applied.issues} blocked={fixBlocked}
+              canApply={canManage && !pending} onApply={applyFix} onUndo={undoFix} onShowStep={showStep} />
+          )}
           {scenario.voice?.blocks > 0 && (
             <VoicePicker current={scenario.voice} value={voiceSettings} onChange={setVoice} catalog={voicesQuery}
               disabled={!canManage || pending} spokenChars={spokenChars} />

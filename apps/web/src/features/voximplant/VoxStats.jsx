@@ -8,7 +8,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@
 import { chartAxis, chartGrid, chartLegend, chartTooltip } from '@/components/dashboard/widgets/chart-theme';
 import { getFriendlyErrorMessage } from '@/lib/errors.js';
 import { readAccount, readConnection, readStats, startSync } from './vox-api';
-import { RESULT_LABELS } from './vox-labels';
+import { RESULT_LABELS, STAGE_LABELS } from './vox-labels';
 
 const PERIODS = [
   { id: 'today', label: 'Hoje', days: 1 },
@@ -78,6 +78,82 @@ function SyncStatus({ connection, tenantKey }) {
       </Button>
       {sync.isError && <span role="alert" className="w-full text-destructive">{getFriendlyErrorMessage(sync.error)}</span>}
     </div>
+  );
+}
+
+/**
+ * Onde cada ligação parou. As etapas depois do atendimento vêm do que o roteiro anota na ligação
+ * (`confirmou_interesse`); sem a anotação, a ligação atendida conta como "desligou antes de responder".
+ */
+function StageFunnel({ stages, totals, cost }) {
+  const calls = (stage) => stages.find((row) => row.stage === stage)?.calls ?? 0;
+  const rows = stages.filter((row) => row.calls > 0 || row.stage !== 'answered');
+  const largest = Math.max(1, ...rows.map((row) => row.calls));
+  const answered = totals.answered;
+  const accepted = calls('accepted');
+  const annotated = accepted + calls('refused') + calls('no_response');
+  return (
+    <section aria-label="Onde as ligações param" className="space-y-2">
+      <h3 className="text-sm font-medium">Onde as ligações param</h3>
+      {answered > 0 && annotated > 0 && (
+        <p className="text-sm text-muted-foreground">
+          De {number.format(answered)} atendidas, <strong className="text-foreground">{number.format(accepted)} aceitaram</strong> ({percent.format(accepted / answered)})
+          {accepted > 0 && totals.costMicros !== null ? <>. Custo por aceite: <strong className="text-foreground">{cost(Math.round(totals.costMicros / accepted))}</strong>.</> : '.'}
+        </p>
+      )}
+      {answered > 0 && annotated === 0 && (
+        <p className="text-sm text-muted-foreground">Nenhuma ligação do período trouxe a resposta anotada pelo roteiro, por isso as atendidas aparecem como “{STAGE_LABELS.hung_up}”.</p>
+      )}
+      <Table>
+        <TableHeader>
+          <TableRow>
+            <TableHead>Etapa</TableHead><TableHead className="text-right">Ligações</TableHead><TableHead className="text-right">Parcela</TableHead>
+            <TableHead className="text-right">Duração típica</TableHead><TableHead className="text-right">Custo</TableHead>
+          </TableRow>
+        </TableHeader>
+        <TableBody>
+          {rows.map((row) => (
+            <TableRow key={row.stage}>
+              <TableCell>
+                <span className="block">{STAGE_LABELS[row.stage] ?? row.stage}</span>
+                <span aria-hidden="true" className="mt-1 block h-1.5 rounded-full bg-[var(--color-chart-1)]" style={{ width: `${Math.max(row.calls ? 2 : 0, (row.calls / largest) * 100)}%` }} />
+              </TableCell>
+              <TableCell className="text-right tabular-nums">{number.format(row.calls)}</TableCell>
+              <TableCell className="text-right tabular-nums">{percent.format(row.calls / totals.calls)}</TableCell>
+              <TableCell className="text-right tabular-nums">{row.calls ? clock(row.medianSeconds) : '—'}</TableCell>
+              <TableCell className="text-right tabular-nums">{cost(row.costMicros)}</TableCell>
+            </TableRow>
+          ))}
+        </TableBody>
+      </Table>
+    </section>
+  );
+}
+
+/** Mesma leitura (ligações, atendidas, aceites) por horário de Brasília ou por tentativa. */
+function RateTable({ title, firstColumn, rows, label }) {
+  return (
+    <section aria-label={title} className="space-y-2">
+      <h3 className="text-sm font-medium">{title}</h3>
+      <Table>
+        <TableHeader>
+          <TableRow>
+            <TableHead>{firstColumn}</TableHead><TableHead className="text-right">Ligações</TableHead>
+            <TableHead className="text-right">Atendidas</TableHead><TableHead className="text-right">Aceitaram</TableHead>
+          </TableRow>
+        </TableHeader>
+        <TableBody>
+          {rows.map((row) => (
+            <TableRow key={label(row)}>
+              <TableCell>{label(row)}</TableCell>
+              <TableCell className="text-right tabular-nums">{number.format(row.calls)}</TableCell>
+              <TableCell className="text-right tabular-nums">{number.format(row.answered)} ({percent.format(row.answered / row.calls)})</TableCell>
+              <TableCell className="text-right tabular-nums">{number.format(row.accepted)}</TableCell>
+            </TableRow>
+          ))}
+        </TableBody>
+      </Table>
+    </section>
   );
 }
 
@@ -199,6 +275,17 @@ export function VoxStats({ connection, tenantKey, campaign, onSelectCampaign }) 
                   </Table>
                 </details>
               </figure>
+            )}
+            {data.byStage?.length > 0 && <StageFunnel stages={data.byStage} totals={totals} cost={cost} />}
+            {(data.byHour?.length > 0 || data.byAttempt?.length > 1) && (
+              <div className="grid gap-4 lg:grid-cols-2">
+                {data.byHour?.length > 0 && (
+                  <RateTable title="Por horário" firstColumn="Hora (Brasília)" rows={data.byHour} label={(row) => `${String(row.hour).padStart(2, '0')}h`} />
+                )}
+                {data.byAttempt?.length > 1 && (
+                  <RateTable title="Por tentativa" firstColumn="Tentativa" rows={data.byAttempt} label={(row) => (row.attempt ? `${row.attempt}ª` : 'Sem número')} />
+                )}
+              </div>
             )}
             <div className="grid gap-4 lg:grid-cols-2">
               {!campaign && (

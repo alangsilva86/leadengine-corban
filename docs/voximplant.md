@@ -50,11 +50,39 @@ O LeadEngine **não redesenha o fluxo**: mostra o roteiro como uma lista de pass
 | `CallPSTN` | Ligação | `dialingTime` (segundos tocando), `vmd` (detectar caixa postal) |
 | `IVRASR` | Pergunta | `ttsText` (fala), `error_ttsText` (fala quando não entende), respostas: `ports[].asr_text` (frases aceitas por saída) |
 | `TTSPlayer` | Fala | `ttsText` |
-| `HTTPRequest` com corpo JSON `{ to, text, ... }` | Mensagem de WhatsApp | só `text` dentro do corpo; o resto do corpo, a URL e os cabeçalhos nunca saem da API |
+| `HTTPRequest` com corpo JSON `{ to, text, ... }` | Mensagem de WhatsApp | `text` dentro do corpo; quando a URL é o webhook do LeadEngine (`…/whatsapp/instances/:id/webhook`), também `priority` e `enabled` (seção 5). O resto do corpo, a URL e os cabeçalhos nunca saem da API |
 | demais (`DataEditMultiple`, `CallRecord`, `SuccessAttempt`, `CallEnd`, …) | informativo | nenhum |
 
 Corpo de WhatsApp que não é JSON válido aparece com aviso ("a mensagem não é enviada"); salvar um texto novo
 reescreve o corpo como JSON válido preservando as outras chaves que puderem ser lidas.
+
+### Diagnóstico do roteiro
+
+`GET /scenarios/:id` devolve `issues`: o que o painel encontrou percorrendo o grafo do rascunho
+(`scenario-review.ts`, só leitura). Cada item tem gravidade (`error`: algo não funciona; `warning`: custa
+resultado; `tip`), o passo, e às vezes uma sugestão (`fix.changes`, no formato de `changes` do rascunho) que o
+editor aplica com um clique. A sugestão só vale depois de salvar e publicar; o diagnóstico é refeito a cada
+salvamento. O que precisa mudar o desenho do fluxo (tirar um bloco, criar caminho) não tem sugestão: é feito no
+editor da Vox.
+
+| Código | Gravidade | O que detecta | Sugestão |
+|---|---|---|---|
+| `WHATSAPP_BODY_BROKEN` | error | corpo do pedido não é JSON: o webhook responde 400 e nada é enviado | reescrever o corpo com o texto recuperado |
+| `WHATSAPP_WITHOUT_EVENT_ID` | error | corpo sem `eventId` (o webhook exige) | não |
+| `WHATSAPP_FIRST_MESSAGE_RULES` | error | texto não passa na checagem 12 do outreach (nome da empresa, SAIR, sem link) com dados de exemplo | acrescenta a instrução de SAIR quando é só o que falta |
+| `WHATSAPP_SECOND_MESSAGE` | error | segunda mensagem no mesmo caminho: o mesmo telefone só recebe a próxima 72 h depois | juntar o texto na primeira e desligar a segunda |
+| `WHATSAPP_AFTER_REFUSAL` | warning | mensagem para quem respondeu "não": gasta o limite diário e a vez de quem aceitou | desligar (`enabled: false`) |
+| `WHATSAPP_ACCEPTED_NOT_PRIORITY` | warning | mensagem de quem aceitou sem `priority: high` | prioridade alta |
+| `WHATSAPP_SAME_FOR_ANSWERED_AND_NOT` | tip | o mesmo passo serve "não atendeu" e "atendeu e não respondeu" | não |
+| `CALL_RING_TOO_LONG` | warning | toca por mais de 40 s (segura a linha; depois de ~30 s quase ninguém atende) | 30 s |
+| `CALL_NO_VOICEMAIL_DETECTION` | warning | detecção de caixa postal desligada | ligar |
+| `NO_ANSWER_MARKED_SUCCESS` | warning | "Sucesso" (`SuccessAttempt`) no caminho de quem não atendeu: a campanha não tenta de novo e o indicador de sucesso infla | não |
+| `SPEECH_MONEY_AS_NUMBER` | warning | fala usa `{{saque}}`/`{{margem}}` em vez de `{{saque_extenso}}`/`{{margem_extenso}}` | trocar a variável |
+| `SPEECH_WITHOUT_PAUSES` | tip | fala longa sem pontuação (a voz não respira) | não |
+| `QUESTION_KEYS_DISABLED`, `QUESTION_KEY_WITHOUT_ANSWER` | warning | pergunta sem resposta por tecla, ou tecla sem saída | não |
+| `QUESTION_PHRASE_IN_TWO_ANSWERS` | error | a mesma frase em duas respostas | não |
+
+O contexto das regras vem das configurações de outreach do tenant (nome da empresa, intervalo e teto diário).
 
 ### Voz
 
@@ -161,12 +189,19 @@ type ScenarioView = {
   steps: Array<{
     id: string; kind: 'call' | 'question' | 'speech' | 'whatsapp' | 'data' | 'end' | 'other'; label: string;
     fields: Record<string, unknown>;   // call: { dialSeconds, voicemailDetection }; question: { text, retryText, answers: [{ id, label, phrases }] }
-                                       // speech: { text }; whatsapp: { text, destination, valid }; data: { assignments: [{ variable, value }] }
+                                       // speech: { text }; data: { assignments: [{ variable, value }] }
+                                       // whatsapp: { text, destination, valid, managed, hasEventId, priority?, enabled? }
+                                       //   managed: a URL é o webhook do LeadEngine; só então priority e enabled existem
     next: Array<{ label: string; to: string }>;                // saídas do passo, para desenhar a sequência
     warning?: string;
   }>;
+  issues: Array<{                                              // diagnóstico (seção 2)
+    code: string; severity: 'error' | 'warning' | 'tip'; stepId: string; title: string; detail: string;
+    fix?: { label: string; changes: Array<{ stepId: string; field: string; value: unknown }> };
+  }>;
 };
 // field em changes: 'text' | 'retryText' | 'dialSeconds' | 'voicemailDetection' | `answers.<id>.phrases`
+//                   | 'priority' ('high' | 'normal' | 'low') | 'enabled' (boolean), estes dois só em whatsapp com managed
 type AudienceSource =
   | { type: 'rows'; phoneColumn: string; variables: Array<{ column: string; name: string }>; rows: Array<Record<string, string>> }
   | { type: 'crm'; stages?: string[]; tags?: string[]; convenios?: string[] };
@@ -182,3 +217,50 @@ type CampaignDraft = {
 ```
 
 Limites: até 20.000 linhas por campanha; textos de fala até 2.000 caracteres; mensagem de WhatsApp até 4.000.
+
+## 5. Da ligação ao WhatsApp: etapas, fila e leitura dos números
+
+### Etapa em que a ligação parou
+
+O histórico da Vox traz o resultado da discagem (`completion_code`) e as variáveis que o roteiro anotou
+(`call_data`). Os roteiros da conta anotam `confirmou_interesse` ("Sim", "Não tem interesse", "Falha") e
+`caixa_postal` ("Sim"). Com isso cada ligação cai em uma etapa (`stage.ts`; a mesma regra existe em TypeScript,
+para a lista ao vivo, e em SQL, para as estatísticas):
+
+| Etapa | Regra |
+|---|---|
+| `not_answered` | resultado diferente de `Call_Answered` (e não é caixa postal) |
+| `voicemail` | resultado `AMD` ou `caixa_postal = Sim` |
+| `hung_up` | atendida sem `confirmou_interesse`: desligou antes de a pergunta terminar (ou o roteiro não anota) |
+| `no_response` | atendida, `confirmou_interesse = Falha` (não respondeu ou não foi entendida) |
+| `refused` | atendida, `confirmou_interesse` começa com "Não" |
+| `accepted` | atendida, `confirmou_interesse = Sim` |
+| `answered` | atendida com anotação que o painel não conhece |
+
+`GET /stats` devolve, além dos totais: `byStage: [{ stage, calls, costMicros, medianSeconds }]` (sempre as 7
+etapas, nesta ordem), `byHour: [{ hour, calls, answered, accepted }]` (hora de Brasília) e
+`byAttempt: [{ attempt, calls, answered, accepted }]`. `GET /calls` traz `stage`, `attempt` e `hangupBy` por
+ligação. "Sucesso no roteiro" continua sendo o que a URA marca com `SuccessAttempt`; se o bloco está no caminho de
+quem não atendeu, o número não significa aceite: use a etapa `accepted`.
+
+### Mensagem de WhatsApp disparada pela URA
+
+O passo `HTTPRequest` chama `POST /api/integrations/whatsapp/instances/:instanceId/webhook` com
+`Authorization: Bearer wa_hook_…` e corpo `{ to, text, eventId, priority?, enabled? }`. É um primeiro contato:
+passa por todas as checagens de `docs/outreach-guardrails.md`. A URA liga mais rápido do que o WhatsApp pode
+escrever (um primeiro contato por número a cada 90 s e teto diário), e ela não repete o pedido. Por isso o webhook
+tem fila (`whatsapp_webhook_outbox`, detalhes em `outreach-guardrails.md`, seção 3.4):
+
+- recusa **passageira** (intervalo, teto diário, número em aquecimento ou restrito, fora do horário, número
+  desconectado): responde `202 { queued: true, status: 'PENDING', retryAt }` e envia sozinho quando puder;
+- recusa **definitiva** (texto fora das regras, contato bloqueado ou que já recebeu mensagem há menos de 72 h, JSON
+  inválido, token errado): responde o erro, como antes;
+- `priority`: `high` (quem aceitou; espera até 24 h), `normal` (4 h), `low` (2 h). A fila envia primeiro a maior
+  prioridade e, dentro dela, a mais antiga;
+- `enabled: false`: responde 202 sem enviar nem gastar limite. Serve para desligar um passo pelo painel sem mexer
+  no desenho do fluxo.
+
+O que a fila não resolve: com teto de 80 primeiros contatos por dia na empresa, uma campanha de centenas de
+ligações não consegue escrever para todos os que não atenderam. Dê `high` a quem aceitou, `low` (ou desligue) para
+o resto, e trate a mensagem de "não atendeu" como sobra de capacidade.
+

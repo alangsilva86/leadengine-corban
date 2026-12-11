@@ -16,6 +16,8 @@ import { clientForConnection, connectionAad as aad } from '../../services/integr
 import { audienceSample, audienceSourceSchema, resolveAudience } from '../../services/integrations/voximplant/audience';
 import { campaignDraftSchema, createVoxCampaign } from '../../services/integrations/voximplant/campaign-create';
 import { applyScenarioChanges, scenarioSteps } from '../../services/integrations/voximplant/scenario';
+import { reviewScenario } from '../../services/integrations/voximplant/scenario-review';
+import { loadOutreachSettings } from '../../services/outreach/settings';
 import { brazilianVoices, ELEVENLABS_DEFAULTS, MODELS, voiceSchema } from '../../services/integrations/voximplant/voices';
 import { voximplantStats } from '../../services/integrations/voximplant/stats';
 import { syncVoximplantTenant } from '../../services/integrations/voximplant/sync';
@@ -213,8 +215,10 @@ const publishBody = z.object({ revision: revisionSchema, draftVersionId: positiv
 const duplicateBody = z.object({ revision: revisionSchema, title: z.string().trim().min(3).max(150) });
 const previewBody = z.object({ revision: revisionSchema, source: audienceSourceSchema });
 
-async function scenarioView(client: VoximplantClient, id: number) {
-  const [draft, inUse, publishedAt] = await Promise.all([client.scenarioDraft(id), client.scenarioInUse(id), client.scenarioPublishedAt(id)]);
+async function scenarioView(client: VoximplantClient, tenantId: string, id: number) {
+  const [draft, inUse, publishedAt, outreach] = await Promise.all([
+    client.scenarioDraft(id), client.scenarioInUse(id), client.scenarioPublishedAt(id), loadOutreachSettings(tenantId),
+  ]);
   return {
     id,
     title: draft.title ?? `Roteiro #${id}`,
@@ -223,6 +227,12 @@ async function scenarioView(client: VoximplantClient, id: number) {
     inUse,
     publishedAt,
     ...scenarioSteps(draft.json),
+    // Diagnóstico do rascunho: o que faz a URA perder contato, linha ou mensagem (com as regras de envio deste tenant).
+    issues: reviewScenario(draft.json, {
+      companyName: outreach.identity.companyName,
+      pacingSeconds: outreach.limits.pacingSeconds,
+      dailyCap: outreach.limits.tenantDailyCap,
+    }),
   };
 }
 
@@ -251,8 +261,9 @@ voximplantRouter.get('/voices', asyncHandler(async (req: Request, res: Response)
 voximplantRouter.get('/scenarios/:id', asyncHandler(async (req: Request, res: Response) => {
   const { id } = parse(scenarioParams, req.params);
   const { revision } = parse(revisionBody, req.query);
-  const client = await clientFor(prisma, req.user!.tenantId, revision);
-  res.json(await scenarioView(client, id));
+  const { tenantId } = req.user!;
+  const client = await clientFor(prisma, tenantId, revision);
+  res.json(await scenarioView(client, tenantId, id));
 }));
 
 voximplantRouter.put('/scenarios/:id/draft', requireRoles('ADMIN'), asyncHandler(async (req: Request, res: Response) => {
@@ -265,7 +276,7 @@ voximplantRouter.put('/scenarios/:id/draft', requireRoles('ADMIN'), asyncHandler
     if (draft.draftVersionId !== draftVersionId) throw scenarioChanged();
     const json = applyScenarioChanges(draft.json, changes, voice ? { settings: voice, voices: brazilianVoices(catalog) } : undefined);
     await client.saveScenarioDraft(id, draftVersionId, json);
-    return scenarioView(client, id);
+    return scenarioView(client, tenantId, id);
   });
   logger.info('integrations.voximplant.scenario.draft_saved', {
     tenantId, actorId, scenarioId: id, fields: changes.map((change) => change.field),
@@ -283,7 +294,7 @@ voximplantRouter.post('/scenarios/:id/publish', requireRoles('ADMIN'), asyncHand
     const draft = await client.scenarioDraft(id);
     if (draft.draftVersionId !== draftVersionId) throw scenarioChanged();
     await client.publishScenario(id, draftVersionId);
-    return scenarioView(client, id);
+    return scenarioView(client, tenantId, id);
   });
   logger.info('integrations.voximplant.scenario.published', { tenantId, actorId, scenarioId: id, inUse: view.inUse });
   res.json(view);

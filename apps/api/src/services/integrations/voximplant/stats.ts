@@ -2,6 +2,7 @@ import { Prisma } from '@prisma/client';
 
 import { prisma } from '../../../lib/prisma';
 import type { CampaignFamily } from './client';
+import { STAGES, stageSql } from './stage';
 
 /** Dias do painel no fuso da operação. */
 const TIME_ZONE = 'America/Sao_Paulo';
@@ -20,6 +21,9 @@ type TotalsRow = {
   cost_micros: bigint; duration_seconds: bigint; answered_seconds: bigint;
 };
 type GroupRow = { calls: number; answered: number; cost_micros: bigint };
+type StageRow = { stage: string; calls: number; cost_micros: bigint; median_seconds: number | null };
+type HourRow = { hour: number; calls: number; answered: number; accepted: number };
+type AttemptRow = { attempt: number | null; calls: number; answered: number; accepted: number };
 
 const num = (value: bigint | number | null | undefined): number => Number(value ?? 0);
 const groupView = (row: GroupRow) => ({ calls: row.calls, answered: row.answered, costMicros: num(row.cost_micros) });
@@ -36,7 +40,10 @@ export async function voximplantStats({ tenantId, from, to, campaign }: VoxStats
   `;
   const localDay = Prisma.sql`to_char((c."startedAt" AT TIME ZONE 'UTC') AT TIME ZONE ${TIME_ZONE}, 'YYYY-MM-DD')`;
 
-  const [[totals], byDay, byResult, byCampaign] = await Promise.all([
+  const localHour = Prisma.sql`EXTRACT(HOUR FROM (c."startedAt" AT TIME ZONE 'UTC') AT TIME ZONE ${TIME_ZONE})::int`;
+  const acceptedCount = Prisma.sql`(COUNT(*) FILTER (WHERE ${stageSql} = 'accepted'))::int`;
+
+  const [[totals], byDay, byResult, byCampaign, byStage, byHour, byAttempt] = await Promise.all([
     prisma.$queryRaw<TotalsRow[]>`
       SELECT
         COUNT(*)::int AS calls,
@@ -69,6 +76,27 @@ export async function voximplantStats({ tenantId, from, to, campaign }: VoxStats
       WHERE ${where}
       GROUP BY 1, 2 ORDER BY calls DESC LIMIT 25
     `,
+    // Onde cada ligação parou (stage.ts) e quanto durou até ali: a mediana de quem desligou mostra em que ponto da fala.
+    prisma.$queryRaw<StageRow[]>`
+      SELECT ${stageSql} AS stage, COUNT(*)::int AS calls, COALESCE(SUM(c."costMicros"), 0)::bigint AS cost_micros,
+        (percentile_cont(0.5) WITHIN GROUP (ORDER BY c."durationSeconds"))::float8 AS median_seconds
+      FROM "voximplant_calls" c WHERE ${where}
+      GROUP BY 1
+    `,
+    // Melhor horário para ligar: atendimento e aceite por hora local.
+    prisma.$queryRaw<HourRow[]>`
+      SELECT ${localHour} AS hour, COUNT(*)::int AS calls,
+        (COUNT(*) FILTER (WHERE c."completionCode" = ${ANSWERED}))::int AS answered, ${acceptedCount} AS accepted
+      FROM "voximplant_calls" c WHERE ${where}
+      GROUP BY 1 ORDER BY 1
+    `,
+    // Vale a pena tentar de novo? Atendimento por número da tentativa.
+    prisma.$queryRaw<AttemptRow[]>`
+      SELECT c."attempt" AS attempt, COUNT(*)::int AS calls,
+        (COUNT(*) FILTER (WHERE c."completionCode" = ${ANSWERED}))::int AS answered, ${acceptedCount} AS accepted
+      FROM "voximplant_calls" c WHERE ${where}
+      GROUP BY 1 ORDER BY 1 NULLS LAST LIMIT 10
+    `,
   ]);
 
   const calls = totals?.calls ?? 0;
@@ -93,5 +121,15 @@ export async function voximplantStats({ tenantId, from, to, campaign }: VoxStats
     byCampaign: byCampaign.map((row) => ({
       family: row.family, id: row.id, title: row.title, status: row.status, ...groupView(row),
     })),
+    // Sempre na ordem da ligação, com as etapas sem ligações em zero.
+    byStage: STAGES.map((stage) => {
+      const row = byStage.find((item) => item.stage === stage);
+      return {
+        stage, calls: row?.calls ?? 0, costMicros: num(row?.cost_micros),
+        medianSeconds: row?.median_seconds === null || row?.median_seconds === undefined ? null : Math.round(row.median_seconds),
+      };
+    }),
+    byHour: byHour.map((row) => ({ hour: row.hour, calls: row.calls, answered: row.answered, accepted: row.accepted })),
+    byAttempt: byAttempt.map((row) => ({ attempt: row.attempt, calls: row.calls, answered: row.answered, accepted: row.accepted })),
   };
 }

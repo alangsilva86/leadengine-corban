@@ -167,6 +167,69 @@ describe('ScenarioEditor', () => {
     expect(screen.getByRole('button', { name: 'Salvar rascunho' })).toBeDisabled();
   });
 
+  it('aplica a sugestão do diagnóstico mesmo quando o texto não muda e deixa desfazer', async () => {
+    const user = userEvent.setup();
+    const issues = [
+      {
+        code: 'WHATSAPP_BODY_BROKEN', severity: 'error', stepId: 'wa', title: 'A mensagem “Whatsapp WEB falha” não é enviada',
+        detail: 'O corpo do pedido não é um JSON válido.',
+        fix: { label: 'Reescrever o corpo com o texto recuperado', changes: [{ stepId: 'wa', field: 'text', value: 'Tentei falar com você' }] },
+      },
+      {
+        code: 'WHATSAPP_FIRST_MESSAGE_RULES', severity: 'error', stepId: 'wa', title: 'O texto não passa nas regras do primeiro contato',
+        detail: 'Falta a instrução de SAIR.',
+        fix: { label: 'Acrescentar a instrução de SAIR', changes: [{ stepId: 'wa', field: 'text', value: 'Tentei falar com você SAIR' }] },
+      },
+      { code: 'NO_ANSWER_MARKED_SUCCESS', severity: 'warning', stepId: 'call', title: 'Quem não atende é marcado como sucesso', detail: 'Mude no editor da Vox.' },
+    ];
+    api.readScenario.mockResolvedValue({ ...view, issues });
+    api.saveScenarioDraft.mockResolvedValue({ ...view, draftVersionId: 25210, hasUnpublishedChanges: true, issues: [] });
+    renderEditor();
+
+    const diagnosis = await screen.findByRole('region', { name: 'Diagnóstico do roteiro' });
+    expect(diagnosis).toHaveTextContent('2 para corrigir · 1 de atenção');
+    await user.click(screen.getByRole('button', { name: 'Reescrever o corpo com o texto recuperado' }));
+    expect(screen.getByText('Sugestão aplicada. Salve o rascunho para valer.')).toBeInTheDocument();
+    // A outra sugestão mexe no mesmo campo: só depois de salvar.
+    expect(screen.queryByRole('button', { name: 'Acrescentar a instrução de SAIR' })).not.toBeInTheDocument();
+    expect(screen.getByText(/Salve o rascunho antes de aplicar/)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Desfazer' }));
+    expect(screen.getByRole('button', { name: 'Salvar rascunho' })).toBeDisabled();
+    await user.click(screen.getByRole('button', { name: 'Reescrever o corpo com o texto recuperado' }));
+
+    await user.click(screen.getByRole('button', { name: 'Salvar rascunho' }));
+    await waitFor(() => expect(api.saveScenarioDraft).toHaveBeenCalledTimes(1));
+    expect(api.saveScenarioDraft.mock.calls[0][0].changes).toEqual([{ stepId: 'wa', field: 'text', value: 'Tentei falar com você' }]);
+    expect(await screen.findByText('Diagnóstico: nenhum ponto de atenção neste roteiro.')).toBeInTheDocument();
+  });
+
+  it('desliga uma mensagem do webhook do painel e muda a ordem de envio de outra', async () => {
+    const user = userEvent.setup();
+    const managed = (id, label) => ({
+      id, kind: 'whatsapp', label, next: [],
+      fields: { text: 'Aqui é da Acessus. Responda SAIR para não receber.', destination: 'WhatsApp 041-washington', valid: true, managed: true, priority: 'normal', enabled: true, hasEventId: true },
+    });
+    api.readScenario.mockResolvedValue({ ...view, steps: [...view.steps, managed('yes', 'Whatsapp WEB'), managed('no', 'Whatsapp WEB NÃO')] });
+    api.saveScenarioDraft.mockResolvedValue({ ...view, draftVersionId: 25210 });
+    renderEditor();
+
+    // O passo que aponta para outro serviço não ganha os controles.
+    const priorities = await screen.findAllByLabelText('Ordem de envio');
+    expect(priorities).toHaveLength(2);
+    await user.selectOptions(priorities[0], 'high');
+    await user.click(screen.getAllByLabelText('Enviar esta mensagem')[1]);
+    expect(priorities[1]).toBeDisabled();
+    expect(screen.getByText(/passa por este passo sem enviar nada/)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Salvar rascunho' }));
+    await waitFor(() => expect(api.saveScenarioDraft).toHaveBeenCalledTimes(1));
+    expect(api.saveScenarioDraft.mock.calls[0][0].changes).toEqual([
+      { stepId: 'yes', field: 'priority', value: 'high' },
+      { stepId: 'no', field: 'enabled', value: false },
+    ]);
+  });
+
   it('avisa quando as falas usam vozes diferentes', async () => {
     api.readScenario.mockResolvedValue({ ...view, voice: { ...voice, mixed: true } });
     renderEditor();
