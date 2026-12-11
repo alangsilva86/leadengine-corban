@@ -20,7 +20,7 @@ import { getFriendlyErrorMessage } from '@/lib/errors.js';
 import { cn } from '@/lib/utils';
 import { ChipsInput } from './ChipsInput';
 import { renderPreview, SAMPLE_VALUES } from './spreadsheet';
-import { publishScenario, readScenario, readVoices, saveScenarioDraft } from './vox-api';
+import { applyScenarioSuggestions, publishScenario, readScenario, readVoices, saveScenarioDraft } from './vox-api';
 import { VoicePicker, voiceSettingsFrom } from './VoicePicker';
 
 const KIND = {
@@ -109,7 +109,7 @@ function VariableTextarea({ id, label, value, onChange, variables, limit, disabl
  * Pontos que o painel encontrou no roteiro salvo. A sugestão entra como alteração comum do editor: só vale depois de
  * salvar e publicar, e o diagnóstico é refeito a cada salvamento.
  */
-function Diagnosis({ issues, steps, applied, blocked, canApply, onApply, onUndo, onShowStep }) {
+function Diagnosis({ issues, steps, applied, blocked, canApply, onApply, onUndo, onShowStep, applyAll }) {
   if (!issues.length) {
     return <p className="rounded-lg border px-3 py-2 text-sm text-muted-foreground">Diagnóstico: nenhum ponto de atenção neste roteiro.</p>;
   }
@@ -129,6 +129,14 @@ function Diagnosis({ issues, steps, applied, blocked, canApply, onApply, onUndo,
         <h3 className="font-medium">Diagnóstico do roteiro</h3>
         <span className="text-xs text-muted-foreground">{summary}</span>
       </div>
+      {canApply && issues.filter((issue) => issue.fix).length > 1 && (
+        <div className="flex flex-wrap items-center gap-2">
+          <Button size="sm" onClick={applyAll.run} disabled={applyAll.disabled}>{applyAll.pending ? 'Aplicando…' : 'Aplicar todas as sugestões'}</Button>
+          <span className="text-xs text-muted-foreground">
+            {applyAll.dirty ? 'Salve as alterações em andamento antes.' : 'Salva tudo no rascunho, na ordem certa. Depois é só conferir e publicar.'}
+          </span>
+        </div>
+      )}
       <ul className="divide-y">
         {issues.map((issue) => {
           const severity = SEVERITY[issue.severity] ?? SEVERITY.tip;
@@ -371,7 +379,23 @@ export function ScenarioEditor({ scenarioId, connection, tenantKey, canManage, o
 
   const save = useMutation({ mutationFn: saveScenarioDraft, retry: false });
   const publish = useMutation({ mutationFn: publishScenario, retry: false });
-  const pending = save.isPending || publish.isPending;
+  const suggest = useMutation({ mutationFn: applyScenarioSuggestions, retry: false });
+  const pending = save.isPending || publish.isPending || suggest.isPending;
+
+  async function onApplyAll() {
+    if (busy.current || dirty) return;
+    busy.current = true;
+    setProblem(null);
+    try {
+      const { appliedSuggestions, ...view } = await suggest.mutateAsync({ id: scenarioId, revision, draftVersionId: scenario.draftVersionId });
+      afterLoad(view);
+      toast.success(`${appliedSuggestions.length} ${appliedSuggestions.length === 1 ? 'sugestão aplicada' : 'sugestões aplicadas'} no rascunho. Confira e publique.`);
+    } catch (error) {
+      onError(error);
+    } finally {
+      busy.current = false;
+    }
+  }
 
   async function onSave() {
     if (busy.current || !dirty || invalid) return null;
@@ -470,7 +494,8 @@ export function ScenarioEditor({ scenarioId, connection, tenantKey, canManage, o
           {invalid && <p role="alert" className="text-sm text-destructive">O tempo tocando deve ficar entre 10 e 120 segundos.</p>}
           {scenario.issues && (
             <Diagnosis issues={scenario.issues} steps={scenario.steps} applied={applied.issues} blocked={fixBlocked}
-              canApply={canManage && !pending} onApply={applyFix} onUndo={undoFix} onShowStep={showStep} />
+              canApply={canManage && !pending} onApply={applyFix} onUndo={undoFix} onShowStep={showStep}
+              applyAll={{ run: onApplyAll, disabled: dirty || pending, dirty, pending: suggest.isPending }} />
           )}
           {scenario.voice?.blocks > 0 && (
             <VoicePicker current={scenario.voice} value={voiceSettings} onChange={setVoice} catalog={voicesQuery}

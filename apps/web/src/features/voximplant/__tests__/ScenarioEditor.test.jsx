@@ -10,6 +10,7 @@ const api = vi.hoisted(() => ({
   readVoices: vi.fn(async () => catalog),
   saveScenarioDraft: vi.fn(),
   publishScenario: vi.fn(),
+  applyScenarioSuggestions: vi.fn(),
 }));
 vi.mock('../vox-api', () => api);
 vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
@@ -202,6 +203,24 @@ describe('ScenarioEditor', () => {
     await waitFor(() => expect(api.saveScenarioDraft).toHaveBeenCalledTimes(1));
     expect(api.saveScenarioDraft.mock.calls[0][0].changes).toEqual([{ stepId: 'wa', field: 'text', value: 'Tentei falar com você' }]);
     expect(await screen.findByText('Diagnóstico: nenhum ponto de atenção neste roteiro.')).toBeInTheDocument();
+  });
+
+  it('aplica todas as sugestões de uma vez no rascunho e deixa pronto para publicar', async () => {
+    const user = userEvent.setup();
+    const issue = (code, stepId, label) => ({ code, severity: 'warning', stepId, title: `Ponto ${code}`, detail: 'Detalhe.', fix: { label, changes: [] } });
+    api.readScenario.mockResolvedValue({ ...view, issues: [issue('CALL_RING_TOO_LONG', 'call', 'Tocar por 30 segundos'), issue('WHATSAPP_BODY_BROKEN', 'wa', 'Reescrever o corpo')] });
+    api.applyScenarioSuggestions.mockResolvedValue({
+      ...view, draftVersionId: 25210, hasUnpublishedChanges: true, issues: [], appliedSuggestions: ['Tocar por 30 segundos', 'Reescrever o corpo'],
+    });
+    renderEditor();
+
+    await user.click(await screen.findByRole('button', { name: 'Aplicar todas as sugestões' }));
+    await waitFor(() => expect(api.applyScenarioSuggestions).toHaveBeenCalledTimes(1));
+    expect(api.applyScenarioSuggestions.mock.calls[0][0]).toEqual({ id: 3051, revision: 'rev-1', draftVersionId: 25208 });
+    expect(await screen.findByText('Diagnóstico: nenhum ponto de atenção neste roteiro.')).toBeInTheDocument();
+    expect(screen.getByText('Alterações não publicadas')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Publicar' })).toBeEnabled();
+    expect(api.saveScenarioDraft).not.toHaveBeenCalled();
   });
 
   it('desliga uma mensagem do webhook do painel e muda a ordem de envio de outra', async () => {

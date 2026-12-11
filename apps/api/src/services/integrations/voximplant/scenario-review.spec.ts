@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 import { applyScenarioChanges, scenarioSteps } from './scenario';
-import { reviewScenario } from './scenario-review';
+import { applySuggestions, reviewScenario } from './scenario-review';
 
 // Roteiro real da campanha (tokens e URLs trocados). As URLs do exemplo apontam para o webhook do LeadEngine.
 const { json_full: json } = JSON.parse(readFileSync(join(__dirname, '__fixtures__/scenario-oferta.json'), 'utf8')) as { json_full: string };
@@ -35,6 +35,7 @@ describe('diagnóstico do roteiro', () => {
       'warning:WHATSAPP_ACCEPTED_NOT_PRIORITY@afcb61bf',
       'warning:WHATSAPP_AFTER_REFUSAL@4155796e',
       'tip:SPEECH_WITHOUT_PAUSES@bb63f045',
+      'tip:WHATSAPP_NO_ANSWER_NOT_LOW@4ad00f0f',
       'tip:WHATSAPP_SAME_FOR_ANSWERED_AND_NOT@4ad00f0f',
     ]);
     // Nada do que é segredo aparece no diagnóstico.
@@ -66,6 +67,29 @@ describe('diagnóstico do roteiro', () => {
     expect(codes(fixed)).toEqual([
       'NO_ANSWER_MARKED_SUCCESS@72dea112', 'SPEECH_WITHOUT_PAUSES@bb63f045', 'WHATSAPP_SAME_FOR_ANSWERED_AND_NOT@4ad00f0f',
     ]);
+  });
+
+  it('aplicar todas as sugestões de uma vez dá o mesmo que aplicar uma por vez: sobra só o que pede o editor da Vox', () => {
+    const { json: improved, applied } = applySuggestions(json, context);
+    expect(applied.map((issue) => issue.code)).toEqual([
+      'WHATSAPP_BODY_BROKEN', 'WHATSAPP_FIRST_MESSAGE_RULES', 'WHATSAPP_SECOND_MESSAGE', 'CALL_RING_TOO_LONG',
+      'SPEECH_MONEY_AS_NUMBER', 'WHATSAPP_ACCEPTED_NOT_PRIORITY', 'WHATSAPP_AFTER_REFUSAL', 'WHATSAPP_NO_ANSWER_NOT_LOW',
+    ]);
+    expect(codes(improved)).toEqual([
+      'NO_ANSWER_MARKED_SUCCESS@72dea112', 'SPEECH_WITHOUT_PAUSES@bb63f045', 'WHATSAPP_SAME_FOR_ANSWERED_AND_NOT@4ad00f0f',
+    ]);
+    const steps = scenarioSteps(improved).steps;
+    const field = (prefix: string) => steps.find((step) => step.id.startsWith(prefix))!.fields as Record<string, unknown>;
+    // Uma mensagem só para quem não atendeu, válida, com empresa e SAIR, em prioridade baixa; a segunda desligada.
+    expect(field(IDS.broken)).toMatchObject({ valid: true, enabled: true, priority: 'low' });
+    expect(String(field(IDS.broken).text)).toContain('Acessus Serviços Financeiros Ltda');
+    expect(String(field(IDS.broken).text)).toMatch(/SAIR/);
+    expect(field(IDS.second)).toMatchObject({ enabled: false });
+    expect(field(IDS.accepted)).toMatchObject({ priority: 'high', enabled: true });
+    expect(field(IDS.refused)).toMatchObject({ enabled: false });
+    expect(field(IDS.call)).toMatchObject({ dialSeconds: 30 });
+    // Nada mais a aplicar: repetir não muda o roteiro.
+    expect(applySuggestions(improved, context)).toEqual({ json: improved, applied: [] });
   });
 
   it('prioridade e "não enviar" vão no corpo da requisição, sem tocar em URL, cabeçalhos nem nas outras chaves', () => {

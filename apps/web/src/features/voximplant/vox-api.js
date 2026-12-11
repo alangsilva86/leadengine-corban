@@ -23,6 +23,7 @@ export const readVoices = ({ revision }, signal) => apiGet(withQuery('/voices', 
 export const readScenario = ({ id, revision }, signal) => apiGet(withQuery(`/scenarios/${id}`, { revision }), { signal });
 export const saveScenarioDraft = ({ id, ...body }) => apiPut(`${BASE}/scenarios/${id}/draft`, body);
 export const publishScenario = ({ id, ...body }) => apiPost(`${BASE}/scenarios/${id}/publish`, body);
+export const applyScenarioSuggestions = ({ id, ...body }) => apiPost(`${BASE}/scenarios/${id}/suggestions`, body);
 export const duplicateScenario = ({ id, ...body }) => apiPost(`${BASE}/scenarios/${id}/duplicate`, body);
 export const previewAudience = (body, signal) => apiPost(`${BASE}/audience/preview`, body, { signal });
 export const createCampaign = (body) => apiPost(`${BASE}/campaigns`, body);

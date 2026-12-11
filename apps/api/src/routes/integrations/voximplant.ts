@@ -16,7 +16,7 @@ import { clientForConnection, connectionAad as aad } from '../../services/integr
 import { audienceSample, audienceSourceSchema, resolveAudience } from '../../services/integrations/voximplant/audience';
 import { campaignDraftSchema, createVoxCampaign } from '../../services/integrations/voximplant/campaign-create';
 import { applyScenarioChanges, scenarioSteps } from '../../services/integrations/voximplant/scenario';
-import { reviewScenario } from '../../services/integrations/voximplant/scenario-review';
+import { applySuggestions, reviewScenario } from '../../services/integrations/voximplant/scenario-review';
 import { loadOutreachSettings } from '../../services/outreach/settings';
 import { brazilianVoices, ELEVENLABS_DEFAULTS, MODELS, voiceSchema } from '../../services/integrations/voximplant/voices';
 import { voximplantStats } from '../../services/integrations/voximplant/stats';
@@ -228,13 +228,15 @@ async function scenarioView(client: VoximplantClient, tenantId: string, id: numb
     publishedAt,
     ...scenarioSteps(draft.json),
     // Diagnóstico do rascunho: o que faz a URA perder contato, linha ou mensagem (com as regras de envio deste tenant).
-    issues: reviewScenario(draft.json, {
-      companyName: outreach.identity.companyName,
-      pacingSeconds: outreach.limits.pacingSeconds,
-      dailyCap: outreach.limits.tenantDailyCap,
-    }),
+    issues: reviewScenario(draft.json, reviewContext(outreach)),
   };
 }
+
+const reviewContext = (outreach: Awaited<ReturnType<typeof loadOutreachSettings>>) => ({
+  companyName: outreach.identity.companyName,
+  pacingSeconds: outreach.limits.pacingSeconds,
+  dailyCap: outreach.limits.tenantDailyCap,
+});
 
 const scenarioChanged = () => voxError(409, 'SCENARIO_CHANGED', 'O roteiro foi alterado em outro lugar. Recarregue para ver a versão atual.');
 
@@ -283,6 +285,26 @@ voximplantRouter.put('/scenarios/:id/draft', requireRoles('ADMIN'), asyncHandler
     ...(voice ? { voice: { provider: voice.provider, voice: voice.voice, model: voice.model ?? null } } : {}),
   });
   res.json(view);
+}));
+
+// Aplica no rascunho todas as sugestões do diagnóstico de uma vez. Não publica: o administrador confere e publica.
+voximplantRouter.post('/scenarios/:id/suggestions', requireRoles('ADMIN'), asyncHandler(async (req: Request, res: Response) => {
+  const { id } = parse(scenarioParams, req.params);
+  const { revision, draftVersionId } = parse(publishBody, req.body);
+  const { id: actorId, tenantId } = req.user!;
+  const result = await withConnectionLock(tenantId, async (tx) => {
+    const client = await clientFor(tx, tenantId, revision);
+    const [draft, outreach] = await Promise.all([client.scenarioDraft(id), loadOutreachSettings(tenantId)]);
+    if (draft.draftVersionId !== draftVersionId) throw scenarioChanged();
+    const { json, applied } = applySuggestions(draft.json, reviewContext(outreach));
+    if (!applied.length) throw voxError(409, 'NO_SUGGESTIONS', 'Não há sugestão para aplicar neste roteiro.');
+    await client.saveScenarioDraft(id, draftVersionId, json);
+    return { view: await scenarioView(client, tenantId, id), applied };
+  });
+  logger.info('integrations.voximplant.scenario.suggestions_applied', {
+    tenantId, actorId, scenarioId: id, codes: result.applied.map((issue) => issue.code),
+  });
+  res.json({ ...result.view, appliedSuggestions: result.applied.map((issue) => issue.fix?.label ?? issue.title) });
 }));
 
 voximplantRouter.post('/scenarios/:id/publish', requireRoles('ADMIN'), asyncHandler(async (req: Request, res: Response) => {

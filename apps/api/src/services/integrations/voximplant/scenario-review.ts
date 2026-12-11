@@ -1,6 +1,7 @@
 import { checkFirstMessageContent } from '../../outreach/content';
 import { extensoName } from './extenso';
 import {
+  applyScenarioChanges,
   blockType, type Cell, isLeadEngineWebhook, LIMITS, model, parseCells, readWhatsAppBody, type ScenarioChange, str, whatsAppPriority,
 } from './scenario';
 
@@ -305,6 +306,14 @@ export function reviewScenario(json: string, context: ReviewContext): ScenarioIs
         fix: { label: 'Dar prioridade alta', changes: [{ stepId: cell.id, field: 'priority', value: 'high' }] },
       });
     }
+    if (!previous.length && !onlyRefused && reach.size > 0 && !reach.has('accepted') && priority !== 'low') {
+      add({
+        code: 'WHATSAPP_NO_ANSWER_NOT_LOW', severity: 'tip', stepId: cell.id,
+        title: `"${name}" vale por 4 horas e disputa a vez com as outras`,
+        detail: `Esta mensagem vai para quem não atendeu ou não respondeu, que é a maioria das ligações. Com prioridade baixa ela só sai quando não há mensagem mais importante esperando e deixa de valer depois de 2 horas: um "tentei falar com você" que chega muito tempo depois perde o sentido e ainda gasta 1 dos ${context.dailyCap} primeiros contatos do dia.`,
+        fix: { label: 'Dar prioridade baixa', changes: [{ stepId: cell.id, field: 'priority', value: 'low' }] },
+      });
+    }
     // (Para a segunda mensagem da ligação o aviso acima já basta.)
     if (!previous.length && reach.has('noAnswer') && reach.has('noResponse')) {
       add({
@@ -317,4 +326,22 @@ export function reviewScenario(json: string, context: ReviewContext): ScenarioIs
 
   const order: Record<IssueSeverity, number> = { error: 0, warning: 1, tip: 2 };
   return issues.sort((a, b) => order[a.severity] - order[b.severity]);
+}
+
+/**
+ * Aplica todas as sugestões do diagnóstico, uma por vez: cada uma parte do roteiro que a anterior deixou, porque
+ * várias mexem no mesmo texto (reescrever o corpo, juntar duas mensagens, acrescentar o SAIR).
+ */
+export function applySuggestions(json: string, context: ReviewContext): { json: string; applied: ScenarioIssue[] } {
+  const applied: ScenarioIssue[] = [];
+  const done = new Set<string>();
+  let current = json;
+  for (let round = 0; round < 30; round += 1) {
+    const next = reviewScenario(current, context).find((issue) => issue.fix && !done.has(`${issue.code}@${issue.stepId}`));
+    if (!next?.fix) break;
+    done.add(`${next.code}@${next.stepId}`);
+    current = applyScenarioChanges(current, next.fix.changes);
+    applied.push(next);
+  }
+  return { json: current, applied };
 }

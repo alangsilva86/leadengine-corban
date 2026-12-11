@@ -73,6 +73,7 @@ editor da Vox.
 | `WHATSAPP_SECOND_MESSAGE` | error | segunda mensagem no mesmo caminho: o mesmo telefone só recebe a próxima 72 h depois | juntar o texto na primeira e desligar a segunda |
 | `WHATSAPP_AFTER_REFUSAL` | warning | mensagem para quem respondeu "não": gasta o limite diário e a vez de quem aceitou | desligar (`enabled: false`) |
 | `WHATSAPP_ACCEPTED_NOT_PRIORITY` | warning | mensagem de quem aceitou sem `priority: high` | prioridade alta |
+| `WHATSAPP_NO_ANSWER_NOT_LOW` | tip | mensagem de quem não atendeu/não respondeu sem `priority: low` (vale 4 h e disputa a vez) | prioridade baixa |
 | `WHATSAPP_SAME_FOR_ANSWERED_AND_NOT` | tip | o mesmo passo serve "não atendeu" e "atendeu e não respondeu" | não |
 | `CALL_RING_TOO_LONG` | warning | toca por mais de 40 s (segura a linha; depois de ~30 s quase ninguém atende) | 30 s |
 | `CALL_NO_VOICEMAIL_DETECTION` | warning | detecção de caixa postal desligada | ligar |
@@ -83,6 +84,9 @@ editor da Vox.
 | `QUESTION_PHRASE_IN_TWO_ANSWERS` | error | a mesma frase em duas respostas | não |
 
 O contexto das regras vem das configurações de outreach do tenant (nome da empresa, intervalo e teto diário).
+
+"Aplicar todas as sugestões" (`POST /scenarios/:id/suggestions`) aplica uma por vez no servidor, cada uma sobre o
+resultado da anterior (várias mexem no mesmo texto), e salva o rascunho. Não publica.
 
 ### Voz
 
@@ -175,6 +179,7 @@ Todas recebem `revision` (da conexão) e respondem `409 VOX_CONNECTION_CHANGED` 
 | `GET /scenarios/:id?revision` | ADMIN, SUPERVISOR | `ScenarioView` (abaixo) |
 | `GET /voices?revision` | ADMIN, SUPERVISOR | `{ voices: [{ provider, value, name, gender, recommended, pricePerMillion }], models, defaults }` |
 | `PUT /scenarios/:id/draft` | ADMIN | corpo `{ revision, draftVersionId, changes?: [{ stepId, field, value }], voice?: { provider, voice, model?, stability?, similarity?, style? } }` → `ScenarioView` |
+| `POST /scenarios/:id/suggestions` | ADMIN | corpo `{ revision, draftVersionId }` → `ScenarioView & { appliedSuggestions: string[] }`; `409 NO_SUGGESTIONS` se não há o que aplicar |
 | `POST /scenarios/:id/publish` | ADMIN | corpo `{ revision, draftVersionId }` → `ScenarioView` |
 | `POST /scenarios/:id/duplicate` | ADMIN | corpo `{ revision, title }` → `{ id }` |
 | `POST /audience/preview` | ADMIN | corpo `{ revision, source }` → `AudiencePreview` |
