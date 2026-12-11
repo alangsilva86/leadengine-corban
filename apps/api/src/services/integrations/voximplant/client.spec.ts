@@ -1,0 +1,125 @@
+import { describe, expect, it, vi } from 'vitest';
+import { credentialsSchema, VoximplantClient } from './client';
+
+const credentials = { apiHost: 'kitapi-br.voximplant.com', accountName: 'vox-example', token: 'test-token' };
+const ok = (result: unknown, meta?: unknown) => Response.json({ success: true, result, _meta: meta });
+const callsRange = { from: '2026-12-11T00:00:00-03:00', to: '2026-12-11T23:59:59-03:00' };
+
+describe('Voximplant Kit API', () => {
+  it('only accepts Kit hosts and sends the secret in the form body', async () => {
+    expect(credentialsSchema.parse({ ...credentials, apiHost: 'https://KITAPI-BR.voximplant.com/' })).toEqual(credentials);
+    for (const apiHost of ['kitapi-br.voximplant.com.attacker.example', 'kitapi-br.voximplant.com:80', 'https://127.0.0.1', 'https://kitapi-br.voximplant.com@attacker.example']) {
+      expect(credentialsSchema.safeParse({ ...credentials, apiHost }).success).toBe(false);
+    }
+    const send = vi.fn<typeof fetch>().mockResolvedValueOnce(ok({ domain: { currency: 'USD', balance: 9.74, max_lines_count: 5, available_lines_count: 2 } }));
+    await expect(new VoximplantClient(credentials, send).getAccount())
+      .resolves.toEqual({ currency: 'USD', balance: 9.74, lines: { max: 5, available: 2 } });
+    const [url, options] = send.mock.calls[0]!;
+    expect(String(url)).toBe('https://kitapi-br.voximplant.com/api/v3/account/getAccountInfo?domain=vox-example');
+    expect(options).toMatchObject({ method: 'POST', redirect: 'error' });
+    expect((options?.body as URLSearchParams).get('access_token')).toBe(credentials.token);
+  });
+
+  it('includes automated campaigns and refreshes status before pausing', async () => {
+    const campaign = { id: 21, title: 'Campanha de teste', type: 'automated', status: 'ongoing' };
+    const send = vi.fn<typeof fetch>().mockResolvedValueOnce(ok([campaign])).mockResolvedValueOnce(ok({ ...campaign, status: 'paused' }));
+    const client = new VoximplantClient(credentials, send);
+    await expect(client.changeCampaign('dialer', 21, 'pause', 'ongoing')).resolves.toEqual({ status: 'paused' });
+    const [search, pause] = send.mock.calls;
+    expect((search?.[1]?.body as URLSearchParams).get('type')).toBe('["automated","operator"]');
+    expect((search?.[1]?.body as URLSearchParams).get('ids')).toBe('[21]');
+    expect(String(pause?.[0])).toContain('/api/v3/campaigns/pause?');
+    expect((pause?.[1]?.body as URLSearchParams).get('id')).toBe('21');
+
+    send.mockClear().mockResolvedValueOnce(ok([{ ...campaign, status: 'paused' }]));
+    await expect(client.changeCampaign('dialer', 21, 'pause', 'ongoing')).rejects.toMatchObject({ code: 'VOX_STATE_CHANGED' });
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it('maps the legacy campaigns to their own action endpoints', async () => {
+    const campaign = { id: 20, title: 'Campanha de teste', status: 'paused' };
+    const send = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(ok([campaign])).mockResolvedValueOnce(ok(true))
+      .mockResolvedValueOnce(ok([campaign])).mockResolvedValueOnce(ok(true));
+    const client = new VoximplantClient(credentials, send);
+    await expect(client.changeCampaign('automated', 20, 'resume', 'paused')).resolves.toEqual({ status: null });
+    await expect(client.changeCampaign('agent', 20, 'resume', 'paused')).resolves.toEqual({ status: null });
+    expect(String(send.mock.calls[1]?.[0])).toContain('/api/v2/outbound/resumeCampaign?');
+    expect(String(send.mock.calls[3]?.[0])).toContain('/api/v3/agentCampaigns/setCampaignStatus?');
+    expect((send.mock.calls[3]?.[1]?.body as URLSearchParams).get('status')).toBe('ongoing');
+  });
+
+  it('normalizes dates, masks destinations and preserves pending and confirmed-zero costs', async () => {
+    const base = { datetime_start: '2026-12-11 15:11:36', phone_b: '5544999987000', duration: 10, completion_code: 'Call_Answered' };
+    const send = vi.fn<typeof fetch>().mockResolvedValueOnce(ok([
+      { ...base, id: 1, call_cost: '0.046101' },
+      { ...base, id: 2, call_cost: '[{"cost":0.01},{"cost":"0.002"}]' },
+      { ...base, id: 3, call_cost: '0', processing: true },
+      { ...base, id: 4, call_cost: 0, processing: false },
+    ], { cursor: 'next' }));
+    const client = new VoximplantClient(credentials, send);
+    const { items, nextCursor } = await client.calls({ ...callsRange, family: 'dialer', campaignId: 21, cursor: 'previous' });
+    expect(nextCursor).toBe('next');
+    expect(items[0]).toMatchObject({ startedAt: '2026-12-11T15:11:36.000Z', destination: '•••• 7000', result: 'Call_Answered' });
+    expect(items.map((item) => item.costMicros)).toEqual([46_101, 12_000, null, 0]);
+    const form = send.mock.calls[0]?.[1]?.body as URLSearchParams;
+    expect(form.get('from')).toBe('2026-12-11 03:00:00');
+    expect(form.get('to')).toBe('2026-12-12 02:59:59');
+    expect(form.get('dialer_campaign_ids')).toBe('[21]');
+    expect(form.get('cursor')).toBe('previous');
+  });
+
+  it('reads the full history record for storage, with campaign, scenario variables and resource costs', async () => {
+    // Formato real de /api/v4/history/searchCalls numa campanha automatizada legada (dados fictícios).
+    const send = vi.fn<typeof fetch>().mockResolvedValueOnce(ok([
+      {
+        id: 51069799, attempt_num: 1, datetime_start: '2026-12-11 18:30:13', phone_b: '5585900000000', duration: 0,
+        call_cost: '0.0020000000949949026', call_status: false, campaign_id: 3902, dialer_campaign_id: null,
+        processing: false, dialing_time: 38, completion_code: 'AMD', hangup_initiator: 'system',
+        call_data: '{"first_name": "ANA", "caixa_postal": "Sim"}',
+      },
+      {
+        id: 51069800, datetime_start: '2026-12-11 18:31:00', phone_b: null, duration: 42.4, call_cost: '0.05',
+        call_status: true, campaign_id: null, dialer_campaign_id: 77, completion_code: 'Call_Answered', call_data: 'not json',
+      },
+    ], { cursor: 'next' }));
+    const client = new VoximplantClient(credentials, send);
+    const { items, nextCursor } = await client.historyPage({
+      from: new Date('2026-12-11T00:00:00Z'), to: new Date('2026-12-12T00:00:00Z'),
+    });
+    expect(nextCursor).toBe('next');
+    expect(items).toEqual([
+      {
+        voxCallId: 51069799, startedAt: new Date('2026-12-11T18:30:13Z'), campaign: { family: 'automated', id: 3902 },
+        phone: '5585900000000', attempt: 1, durationSeconds: 0, dialingSeconds: 38, completionCode: 'AMD',
+        scenarioSuccess: false, hangupInitiator: 'system', costMicros: 2_000, processing: false,
+        variables: { first_name: 'ANA', caixa_postal: 'Sim' },
+      },
+      {
+        voxCallId: 51069800, startedAt: new Date('2026-12-11T18:31:00Z'), campaign: { family: 'dialer', id: 77 },
+        phone: null, attempt: null, durationSeconds: 42, dialingSeconds: null, completionCode: 'Call_Answered',
+        scenarioSuccess: true, hangupInitiator: null, costMicros: 50_000, processing: false, variables: null,
+      },
+    ]);
+    const form = send.mock.calls[0]?.[1]?.body as URLSearchParams;
+    expect(form.get('from')).toBe('2026-12-11 00:00:00');
+    expect(form.get('call_direction')).toBe('outgoing');
+    expect(form.has('campaign_ids')).toBe(false);
+  });
+
+  it('explains business rejections that arrive as HTTP 422', async () => {
+    const send = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json(
+      { success: false, result: { error: 'Exceeded the maximum number of lines', code: 614 } }, { status: 422 },
+    ));
+    await expect(new VoximplantClient(credentials, send).createCampaign({ title: 'x' }))
+      .rejects.toMatchObject({ status: 409, code: 'VOX_NO_LINES', details: { voxCode: 614 } });
+  });
+
+  it('rejects ambiguous provider results and avoids leaking provider details', async () => {
+    const send = vi.fn<typeof fetch>().mockResolvedValueOnce(new Response(credentials.token, { status: 401 }));
+    const client = new VoximplantClient(credentials, send);
+    await expect(client.getAccount()).rejects.toMatchObject({ status: 403, code: 'VOX_ACCESS_DENIED' });
+    send.mockResolvedValueOnce(ok([{ id: 20, title: 'Campanha de teste', status: 'paused' }])).mockResolvedValueOnce(ok(false));
+    await expect(client.changeCampaign('automated', 20, 'resume', 'paused')).rejects.toMatchObject({ code: 'VOX_INVALID_RESPONSE' });
+  });
+});

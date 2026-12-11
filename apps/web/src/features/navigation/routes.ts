@@ -47,11 +47,12 @@ export const NAVIGATION_PAGES = {
   whatsapp: { id: 'whatsapp', label: 'Conectar WhatsApp', title: 'Canais', path: '/channels' },
 } as const satisfies Record<string, NavigationRouteDefinition>;
 
-/** Abas do hub de Canais (/channels). A primeira é a página atual do WhatsApp. */
+/** Abas do hub de Canais (/channels). */
 export const CHANNEL_HUB_TABS = [
   { id: 'whatsapp', label: 'WhatsApp', path: '/channels' },
   { id: 'meta', label: 'Facebook e Instagram', path: '/channels/meta' },
   { id: 'lead-ads', label: 'Formulários de anúncio', path: '/channels/lead-ads' },
+  { id: 'vox', label: 'Voximplant', path: '/channels/vox' },
 ] as const;
 
 export type ChannelHubTabId = (typeof CHANNEL_HUB_TABS)[number]['id'];

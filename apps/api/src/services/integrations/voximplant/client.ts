@@ -1,0 +1,534 @@
+import { z } from 'zod';
+
+import { HandledError } from '../../../utils/http-validation';
+
+export const campaignFamily = z.enum(['dialer', 'automated', 'agent']);
+export const campaignAction = z.enum(['start', 'pause', 'resume']);
+export type CampaignFamily = z.infer<typeof campaignFamily>;
+type CampaignAction = z.infer<typeof campaignAction>;
+
+const officialHostname = /^kitapi(?:-(br|eu|us|kz|ru|ru2))?\.voximplant\.com$/;
+const apiHost = z.string().trim().toLowerCase()
+  .transform((value) => value.replace(/^https:\/\//, '').replace(/\/$/, ''))
+  .pipe(z.string().regex(officialHostname));
+
+export const credentialsSchema = z.object({
+  apiHost,
+  accountName: z.string().trim().min(1).max(253).regex(/^[a-zA-Z0-9_.-]+$/),
+  token: z.string().trim().min(1).max(4096),
+});
+type Credentials = z.infer<typeof credentialsSchema>;
+
+const campaignRecord = z.object({
+  id: z.number().int().positive(),
+  title: z.string(),
+  status: z.string(),
+  type: z.string().nullish(),
+  scenario_id: z.number().int().nullish(),
+});
+
+const callRecord = z.object({
+  id: z.number().int().positive(),
+  datetime_start: z.string(),
+  phone_b: z.string().nullish(),
+  duration: z.number().nonnegative().nullish(),
+  completion_code: z.string().nullish(),
+  processing: z.boolean().nullish(),
+  call_cost: z.unknown(),
+  attempt_num: z.number().int().nullish(),
+  call_status: z.boolean().nullish(),
+  campaign_id: z.number().int().nullish(),
+  dialer_campaign_id: z.number().int().nullish(),
+  agent_campaign_id: z.number().int().nullish(),
+  dialing_time: z.number().nonnegative().nullish(),
+  hangup_initiator: z.string().nullish(),
+  call_data: z.unknown().optional(),
+});
+
+const failureResult = z.object({ code: z.number().int().optional(), error: z.string().optional() }).passthrough();
+
+/** Recusas de negócio da Vox que a tela explica ao usuário. */
+const KNOWN_REJECTIONS: Record<number, [code: string, message: string]> = {
+  614: ['NO_LINES', 'Todas as linhas da conta estão em uso. Pause ou conclua uma campanha para liberar linhas.'],
+  635: ['NAME_EXISTS', 'Já existe um item com esse nome na Vox. Escolha outro nome.'],
+  773: ['NOT_FOUND', 'A Vox não encontrou a campanha.'],
+};
+
+function rejection(result: unknown) {
+  const parsed = failureResult.safeParse(result);
+  const voxCode = parsed.success ? parsed.data.code : undefined;
+  const known = voxCode === undefined ? undefined : KNOWN_REJECTIONS[voxCode];
+  if (known) return new HandledError({ status: 409, code: `VOX_${known[0]}`, message: known[1], details: { voxCode } });
+  return new HandledError({
+    status: 409, code: 'VOX_REJECTED',
+    message: 'A Vox não aceitou a operação. Confira os dados e tente novamente.',
+    details: { voxCode: voxCode ?? null, voxMessage: parsed.success ? parsed.data.error?.slice(0, 200) ?? null : null },
+  });
+}
+
+type RequestOptions = { query?: Record<string, string>; files?: Record<string, Blob>; timeoutMs?: number };
+
+const resultEnvelope = z.object({
+  success: z.boolean(),
+  result: z.unknown(),
+  _meta: z.object({ pageCount: z.number().int().nonnegative().optional(), cursor: z.string().nullish() }).optional(),
+});
+
+const families = {
+  dialer: { search: '/api/v3/campaigns/search', callFilter: 'dialer_campaign_ids' },
+  automated: { search: '/api/v2/outbound/searchCampaigns', callFilter: 'campaign_ids' },
+  agent: { search: '/api/v3/agentCampaigns/searchCampaigns', callFilter: 'agent_campaign_ids' },
+} as const;
+
+const pauseStatuses: Record<CampaignFamily, string[]> = {
+  dialer: ['ongoing', 'scheduled'],
+  automated: ['started', 'processing'],
+  agent: ['ongoing'],
+};
+
+function availableActions(family: CampaignFamily, status: string): CampaignAction[] {
+  if (pauseStatuses[family].includes(status)) {
+    return status === 'scheduled' && family === 'dialer' ? ['start', 'pause'] : ['pause'];
+  }
+  if (status === 'paused') return ['resume'];
+  if (family === 'dialer' && status === 'draft') return ['start'];
+  if (family === 'agent' && status === 'draft') return ['start'];
+  return [];
+}
+
+const campaignView = (family: CampaignFamily, campaign: z.infer<typeof campaignRecord>) => ({
+  id: campaign.id,
+  name: campaign.title,
+  status: campaign.status,
+  scenarioId: campaign.scenario_id ?? null,
+  kind: campaign.type ?? (family === 'agent' ? 'operator' : 'automated'),
+  actions: availableActions(family, campaign.status),
+});
+
+const phoneRecord = z.object({
+  id: z.number().int().positive(),
+  phone_number: z.string(),
+  label: z.string().nullish(),
+  description: z.string().nullish(),
+  can_be_used: z.boolean().nullish(),
+  deactivated: z.boolean().nullish(),
+  canceled: z.boolean().nullish(),
+  deleted: z.boolean().nullish(),
+});
+
+const scenarioRecord = z.object({
+  id: z.number().int().positive(),
+  title: z.string(),
+  last_publish_date: z.string().nullish(),
+  has_draft: z.boolean().nullish(),
+});
+
+const scenarioDraftRecord = z.object({
+  id: z.number().int().positive(),
+  json_full: z.string(),
+  is_different: z.boolean().nullish(),
+  scenario_title: z.string().nullish(),
+  public_version_id: z.number().int().nullish(),
+});
+
+/** "YYYY-MM-DD HH:MM:SS" (UTC) → ISO. */
+function utcDate(value: string | null | undefined): string | null {
+  if (!value) return null;
+  const date = new Date(`${value.replace(' ', 'T').slice(0, 19)}Z`);
+  return Number.isNaN(date.getTime()) ? null : date.toISOString();
+}
+
+const accountRecord = z.object({
+  domain: z.object({
+    currency: z.string().regex(/^[A-Z]{3}$/),
+    balance: z.union([z.number(), z.string()]).nullish(),
+    max_lines_count: z.number().int().nonnegative().nullish(),
+    available_lines_count: z.number().int().nullish(),
+  }),
+});
+
+export function voxError(status: number, code: string, message: string) {
+  return new HandledError({ status, code: `VOX_${code}`, message });
+}
+
+const invalidResponse = () => voxError(502, 'INVALID_RESPONSE', 'A Vox retornou uma resposta inesperada.');
+
+function responseError(status: number) {
+  if (status === 401 || status === 403) {
+    return voxError(403, 'ACCESS_DENIED', 'A Vox recusou o acesso. Confira a conta, o servidor e as permissões do token.');
+  }
+  if (status === 402) return voxError(409, 'BALANCE', 'Saldo insuficiente na Vox para realizar esta ação.');
+  if (status === 404) return voxError(404, 'NOT_FOUND', 'A Vox não encontrou o recurso solicitado.');
+  if (status === 409 || status === 422) {
+    return voxError(409, 'REJECTED', 'A Vox não aceitou a operação. Atualize os dados e confira o estado da campanha.');
+  }
+  if (status === 429) return voxError(503, 'RATE_LIMIT', 'A Vox limitou as consultas. Aguarde alguns instantes.');
+  return voxError(502, 'UNAVAILABLE', 'A Vox não conseguiu concluir a solicitação. Tente atualizar os dados.');
+}
+
+function decimalMicros(value: unknown): number | null {
+  if (typeof value !== 'string' && typeof value !== 'number') return null;
+  const match = /^(\+?\d+)(?:\.(\d+))?$/.exec(String(value).trim());
+  if (!match) return null;
+  const fraction = (match[2] ?? '').padEnd(7, '0');
+  const amount = Number(match[1]) * 1_000_000 + Number(fraction.slice(0, 6)) + Number((fraction[6] ?? '0') >= '5');
+  return Number.isSafeInteger(amount) ? amount : null;
+}
+
+function callCostMicros(call: z.infer<typeof callRecord>): number | null {
+  if (call.processing) return null;
+  const amount = decimalMicros(call.call_cost);
+  if (amount !== null) return amount;
+
+  let legs: unknown = call.call_cost;
+  if (typeof legs === 'string') {
+    try {
+      legs = JSON.parse(legs);
+    } catch {
+      return null;
+    }
+  }
+  const parsed = z.array(z.object({ cost: z.unknown() })).nonempty().safeParse(legs);
+  if (!parsed.success) return null;
+
+  let total = 0;
+  for (const leg of parsed.data) {
+    const cost = decimalMicros(leg.cost);
+    if (cost === null) return null;
+    total += cost;
+  }
+  return Number.isSafeInteger(total) ? total : null;
+}
+
+function startedAt(call: z.infer<typeof callRecord>): Date | null {
+  // A Vox devolve "YYYY-MM-DD HH:MM:SS" em UTC.
+  const date = new Date(call.datetime_start.replace(' ', 'T') + (/^\d{4}-\d{2}-\d{2}[ T][\d:.]+$/.test(call.datetime_start) ? 'Z' : ''));
+  return Number.isNaN(date.getTime()) ? null : date;
+}
+
+function scenarioVariables(value: unknown): Record<string, unknown> | null {
+  let data = value;
+  if (typeof data === 'string') {
+    try {
+      data = JSON.parse(data);
+    } catch {
+      return null;
+    }
+  }
+  return data && typeof data === 'object' && !Array.isArray(data) ? data as Record<string, unknown> : null;
+}
+
+function campaignOf(call: z.infer<typeof callRecord>): { family: CampaignFamily; id: number } | null {
+  if (call.dialer_campaign_id) return { family: 'dialer', id: call.dialer_campaign_id };
+  if (call.agent_campaign_id) return { family: 'agent', id: call.agent_campaign_id };
+  if (call.campaign_id) return { family: 'automated', id: call.campaign_id };
+  return null;
+}
+
+/** Ligação completa, para gravar no banco (inclui telefone e variáveis do roteiro). */
+export type VoxCallRecord = {
+  voxCallId: number;
+  startedAt: Date;
+  campaign: { family: CampaignFamily; id: number } | null;
+  phone: string | null;
+  attempt: number | null;
+  durationSeconds: number;
+  dialingSeconds: number | null;
+  completionCode: string | null;
+  scenarioSuccess: boolean;
+  hangupInitiator: string | null;
+  costMicros: number | null;
+  processing: boolean;
+  variables: Record<string, unknown> | null;
+};
+
+function callRecordFor(call: z.infer<typeof callRecord>): VoxCallRecord | null {
+  const date = startedAt(call);
+  if (!date) return null;
+  const phone = call.phone_b?.replace(/\D/g, '') || null;
+  return {
+    voxCallId: call.id,
+    startedAt: date,
+    campaign: campaignOf(call),
+    phone,
+    attempt: call.attempt_num ?? null,
+    durationSeconds: Math.round(call.duration ?? 0),
+    dialingSeconds: call.dialing_time === null || call.dialing_time === undefined ? null : Math.round(call.dialing_time),
+    completionCode: call.completion_code ?? null,
+    scenarioSuccess: call.call_status === true,
+    hangupInitiator: call.hangup_initiator ?? null,
+    costMicros: callCostMicros(call),
+    processing: call.processing === true,
+    variables: scenarioVariables(call.call_data),
+  };
+}
+
+function callView(call: z.infer<typeof callRecord>) {
+  const date = startedAt(call);
+  const digits = call.phone_b?.replace(/\D/g, '') ?? '';
+  return {
+    id: call.id,
+    startedAt: date ? date.toISOString() : null,
+    destination: digits.length > 4 ? `•••• ${digits.slice(-4)}` : null,
+    durationSeconds: call.duration ?? null,
+    result: call.completion_code ?? null,
+    processing: call.processing === true,
+    costMicros: callCostMicros(call),
+  };
+}
+
+type CampaignQuery = { family: CampaignFamily; page?: number; title?: string | undefined; id?: number };
+type CallsQuery = {
+  from: string;
+  to: string;
+  campaignId?: number | undefined;
+  family?: CampaignFamily | undefined;
+  cursor?: string | undefined;
+};
+
+export class VoximplantClient {
+  constructor(private readonly credentials: Credentials, private readonly send: typeof fetch = fetch) {}
+
+  private async request<T>(
+    path: string, schema: z.ZodType<T>, fields: Record<string, string> = {}, options: RequestOptions = {},
+  ) {
+    const { query = {}, files, timeoutMs = 7_000 } = options;
+    const { apiHost: host, accountName, token } = this.credentials;
+    // Recheck the host before using persisted configuration for an outbound request.
+    if (!officialHostname.test(host)) throw invalidResponse();
+    const url = new URL(`https://${host}${path}`);
+    url.search = new URLSearchParams({ domain: accountName, ...query }).toString();
+
+    let body: URLSearchParams | FormData;
+    if (files) {
+      const form = new FormData();
+      for (const [key, value] of Object.entries({ ...fields, access_token: token })) form.append(key, value);
+      for (const [key, file] of Object.entries(files)) form.append(key, file, key === 'file' ? 'contatos.csv' : key);
+      body = form;
+    } else {
+      body = new URLSearchParams({ ...fields, access_token: token });
+    }
+
+    let response: Response;
+    try {
+      response = await this.send(url, {
+        method: 'POST',
+        body,
+        redirect: 'error',
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+    } catch (error) {
+      if (error instanceof Error && error.name === 'TimeoutError') {
+        throw voxError(504, 'TIMEOUT', 'A Vox demorou para responder. Atualize os dados antes de repetir uma ação.');
+      }
+      throw responseError(502);
+    }
+    const payload: unknown = await response.json().catch(() => null);
+    const envelope = resultEnvelope.safeParse(payload);
+    if (!response.ok) {
+      // Recusa de negócio (ex.: 422 "Exceeded the maximum number of lines") vem com o motivo no corpo.
+      if (envelope.success && !envelope.data.success && response.status !== 401 && response.status !== 403) {
+        throw rejection(envelope.data.result);
+      }
+      throw responseError(response.status);
+    }
+
+    if (!envelope.success) throw invalidResponse();
+    if (!envelope.data.success) throw rejection(envelope.data.result);
+    const result = schema.safeParse(envelope.data.result);
+    if (!result.success) throw invalidResponse();
+    return { data: result.data, meta: envelope.data._meta };
+  }
+
+  async getAccount() {
+    const { data } = await this.request('/api/v3/account/getAccountInfo', accountRecord);
+    const balance = data.domain.balance === null || data.domain.balance === undefined ? null : Number(data.domain.balance);
+    return {
+      currency: data.domain.currency,
+      balance: Number.isFinite(balance) ? balance : null,
+      lines: { max: data.domain.max_lines_count ?? 0, available: Math.max(0, data.domain.available_lines_count ?? 0) },
+    };
+  }
+
+  async campaigns({ family, page = 1, title, id }: CampaignQuery) {
+    const fields: Record<string, string> = {};
+    if (title) fields.title = title;
+    if (family === 'dialer') fields.type = JSON.stringify(['automated', 'operator']);
+    if (id) fields[family === 'dialer' ? 'ids' : 'id'] = family === 'dialer' ? JSON.stringify([id]) : String(id);
+    if (family === 'agent') fields.page = String(page);
+    const query = { page: String(page), 'per-page': '20', sort: '-id' };
+    const { data, meta } = await this.request(families[family].search, z.array(campaignRecord), fields, { query });
+    return {
+      items: data.map((campaign) => campaignView(family, campaign)),
+      hasNext: meta?.pageCount === undefined ? data.length === 20 : page < meta.pageCount,
+    };
+  }
+
+  async changeCampaign(family: CampaignFamily, id: number, action: CampaignAction, expectedStatus: string) {
+    const { items } = await this.campaigns({ family, id });
+    const campaign = items.find((item) => item.id === id);
+    if (!campaign) throw responseError(404);
+    if (campaign.status !== expectedStatus || !campaign.actions.includes(action)) {
+      throw voxError(409, 'STATE_CHANGED', 'O estado da campanha mudou. Atualize a lista e tente novamente.');
+    }
+
+    const fields = { id: String(id) };
+    if (family === 'dialer') {
+      const { data } = await this.request(`/api/v3/campaigns/${action}`, campaignRecord, fields);
+      if (data.id !== id) throw invalidResponse();
+      // Como o painel da Kit: depois de iniciar, publica as listas em rascunho (é o que coloca os contatos para discar).
+      if (action === 'start') {
+        const lists = await this.draftListIds(id);
+        if (lists.length) {
+          await this.request('/api/v3/campaigns/publishList', z.unknown(), {
+            campaign_id: String(id), campaign_list_ids: JSON.stringify(lists),
+          }, { files: {}, timeoutMs: 30_000 });
+        }
+      }
+      return { status: data.status };
+    }
+    if (family === 'automated') {
+      const path = action === 'pause' ? '/api/v3/outbound/pauseCampaign' : '/api/v2/outbound/resumeCampaign';
+      await this.request(path, z.literal(true), fields);
+    } else {
+      await this.request('/api/v3/agentCampaigns/setCampaignStatus', z.literal(true), {
+        ...fields, status: action === 'pause' ? 'paused' : 'ongoing',
+      });
+    }
+    // Legacy endpoints acknowledge the command without returning a campaign state.
+    return { status: null };
+  }
+
+  async calls({ from, to, cursor, campaignId, family }: CallsQuery) {
+    const formatDate = (value: string) => new Date(value).toISOString().slice(0, 19).replace('T', ' ');
+    const fields: Record<string, string> = {
+      from: formatDate(from), to: formatDate(to), call_direction: 'outgoing', limit: '50',
+    };
+    if (cursor) fields.cursor = cursor;
+    if (campaignId && family) fields[families[family].callFilter] = JSON.stringify([campaignId]);
+    const { data, meta } = await this.request('/api/v4/history/searchCalls', z.array(callRecord), fields);
+    if (meta?.cursor && meta.cursor === cursor && data.length > 0) throw invalidResponse();
+    return { items: data.map(callView), nextCursor: data.length > 0 ? meta?.cursor || null : null };
+  }
+
+  /** Uma página do histórico (todas as campanhas, só saída), já no formato de gravação. */
+  async historyPage({ from, to, cursor }: { from: Date; to: Date; cursor?: string | null }) {
+    const formatDate = (value: Date) => value.toISOString().slice(0, 19).replace('T', ' ');
+    const fields: Record<string, string> = {
+      from: formatDate(from), to: formatDate(to), call_direction: 'outgoing', limit: '50',
+    };
+    if (cursor) fields.cursor = cursor;
+    const { data, meta } = await this.request('/api/v4/history/searchCalls', z.array(callRecord), fields);
+    if (meta?.cursor && meta.cursor === cursor && data.length > 0) throw invalidResponse();
+    const items = data.map(callRecordFor).filter((item): item is VoxCallRecord => item !== null);
+    return { items, nextCursor: data.length > 0 ? meta?.cursor || null : null };
+  }
+
+  /* ------------------------------------------------------------------ Recursos para criar campanha */
+
+  async phoneNumbers() {
+    const { data } = await this.request('/api/v3/phone/searchNumbers', z.array(phoneRecord), {}, { query: { 'per-page': '100' } });
+    return data.filter((phone) => phone.can_be_used !== false && !phone.deactivated && !phone.canceled && !phone.deleted)
+      .map((phone) => ({ id: phone.id, number: phone.phone_number, label: phone.label || phone.description || null }));
+  }
+
+  async scenarios() {
+    const { data } = await this.request('/api/v3/scenario/searchScenarios', z.array(scenarioRecord), {}, { query: { 'per-page': '100' } });
+    return data.map((scenario) => ({
+      id: scenario.id,
+      title: scenario.title,
+      publishedAt: utcDate(scenario.last_publish_date),
+      hasDraft: scenario.has_draft === true,
+    }));
+  }
+
+  /* ------------------------------------------------------------------ Roteiros */
+
+  async scenarioDraft(scenarioId: number) {
+    const { data } = await this.request('/api/v3/scenario/getScenarioDraft', scenarioDraftRecord, { scenario_id: String(scenarioId) });
+    return {
+      draftVersionId: data.id,
+      title: data.scenario_title ?? null,
+      json: data.json_full,
+      hasUnpublishedChanges: data.is_different === true,
+      publicVersionId: data.public_version_id ?? null,
+    };
+  }
+
+  async scenarioInUse(scenarioId: number) {
+    const { data } = await this.request('/api/v3/scenario/checkScenarioInUse', z.boolean(), { id: String(scenarioId) });
+    return data;
+  }
+
+  async scenarioPublishedAt(scenarioId: number) {
+    const { data } = await this.request('/api/v3/scenario/searchScenarios', z.array(scenarioRecord), { ids: JSON.stringify([scenarioId]) });
+    const scenario = data.find((item) => item.id === scenarioId);
+    return scenario ? utcDate(scenario.last_publish_date) : null;
+  }
+
+  async saveScenarioDraft(scenarioId: number, draftVersionId: number, json: string) {
+    await this.request('/api/v3/scenario/saveScenarioDraft', z.object({ id: z.number().int() }).passthrough(), {
+      scenario_id: String(scenarioId), version_id: String(draftVersionId), json_full: json,
+    }, { timeoutMs: 15_000 });
+  }
+
+  async publishScenario(scenarioId: number, draftVersionId: number) {
+    await this.request('/api/v3/scenario/publishDraft', z.object({ new_draft_id: z.number().int() }).passthrough(), {
+      scenario_id: String(scenarioId), version_id: String(draftVersionId),
+    }, { timeoutMs: 15_000 });
+  }
+
+  async copyScenario(scenarioId: number, title: string) {
+    const { data } = await this.request('/api/v3/scenario/copyToFolder', z.object({ id: z.number().int().positive() }).passthrough(), {
+      scenario_id: String(scenarioId), title,
+    }, { timeoutMs: 15_000 });
+    return { id: data.id };
+  }
+
+  /* ------------------------------------------------------------------ Campanha nova (discador v3) */
+
+  async createCampaign(fields: Record<string, string>) {
+    const { data } = await this.request('/api/v3/campaigns/create', campaignRecord, fields, { timeoutMs: 15_000 });
+    return { id: data.id, status: data.status };
+  }
+
+  async uploadContacts(campaignId: number, csv: string) {
+    const { data } = await this.request('/api/v3/campaigns/uploadContacts', z.object({ id: z.number().int().positive() }).passthrough(),
+      { id: String(campaignId) }, { files: { file: new Blob([csv], { type: 'text/csv' }) }, timeoutMs: 60_000 });
+    return { listId: data.id };
+  }
+
+  async matchData(listId: number) {
+    const { data } = await this.request('/api/v3/campaigns/getMatchData', z.object({ headers: z.array(z.string()) }).passthrough(),
+      { campaign_list_id: String(listId) }, { timeoutMs: 30_000 });
+    return { headers: data.headers };
+  }
+
+  async setMatchedProperties(listId: number, properties: Array<{ key: string; label: string; value: number }>) {
+    await this.request('/api/v3/campaigns/setMatchedProperties', z.unknown(), {
+      campaign_list_id: String(listId),
+      properties: JSON.stringify(properties.map((property) => ({ ...property, skip: false }))),
+    }, { timeoutMs: 30_000 });
+  }
+
+  async publishList(campaignId: number, listId: number) {
+    await this.request('/api/v3/campaigns/publishList', z.unknown(), {
+      campaign_id: String(campaignId), campaign_list_ids: JSON.stringify([listId]),
+    }, { files: {}, timeoutMs: 30_000 });
+  }
+
+  async draftListIds(campaignId: number) {
+    const { data } = await this.request('/api/v3/campaigns/searchLists', z.array(z.object({ id: z.number().int(), status: z.string() }).passthrough()),
+      { campaign_id: String(campaignId) });
+    return data.filter((list) => list.status === 'draft').map((list) => list.id);
+  }
+
+  async deleteCampaign(campaignId: number) {
+    await this.request('/api/v3/campaigns/delete', z.unknown(), { id: String(campaignId) }, { timeoutMs: 15_000 });
+  }
+
+  async launchCampaign(campaignId: number, mode: 'start' | 'schedule') {
+    const { data } = await this.request(`/api/v3/campaigns/${mode}`, campaignRecord, { id: String(campaignId) }, { timeoutMs: 15_000 });
+    return { status: data.status };
+  }
+}

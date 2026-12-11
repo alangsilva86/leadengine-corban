@@ -1,7 +1,8 @@
 import { Suspense, type ReactElement } from 'react';
 import { NavLink, Outlet } from 'react-router-dom';
-import { ClipboardList, MessageCircle } from 'lucide-react';
+import { ClipboardList, MessageCircle, PhoneCall } from 'lucide-react';
 
+import { useAuth } from '@/features/auth/AuthProvider.jsx';
 import { CHANNEL_HUB_TABS, type ChannelHubTabId } from '@/features/navigation/routes';
 import { PageSkeleton } from '@/components/page/PageSkeleton.jsx';
 import { cn } from '@/lib/utils.js';
@@ -19,13 +20,12 @@ const TAB_ICONS: Record<ChannelHubTabId, () => ReactElement> = {
     </span>
   ),
   'lead-ads': () => <ClipboardList aria-hidden="true" className="size-4 text-muted-foreground" />,
+  vox: () => <PhoneCall aria-hidden="true" className="size-4 text-muted-foreground" />,
 };
 
-/**
- * Hub de Canais: abas por URL — WhatsApp (/channels), Facebook e Instagram (/channels/meta) e
- * Formulários de anúncio (/channels/lead-ads) — com a faixa de atenção da Meta no topo.
- */
 const ChannelsHub = () => {
+  const { user } = useAuth();
+  const canSeeVox = user?.role === 'ADMIN' || user?.role === 'SUPERVISOR';
   const meta = useMetaStatus();
   const pending = meta.status.assets.filter((asset) => asset.status !== 'ACTIVE').length;
 
@@ -33,7 +33,7 @@ const ChannelsHub = () => {
     <div className="mx-auto w-full max-w-5xl space-y-6">
       <nav aria-label="Canais" className="-mx-4 overflow-x-auto px-4 sm:mx-0 sm:px-0">
         <ul className="flex min-w-max gap-1 border-b border-border">
-          {CHANNEL_HUB_TABS.map((tab) => {
+          {CHANNEL_HUB_TABS.filter((tab) => tab.id !== 'vox' || canSeeVox).map((tab) => {
             const Icon = TAB_ICONS[tab.id];
             return (
               <li key={tab.id}>

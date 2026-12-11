@@ -57,8 +57,78 @@ model Tenant {
   creditSimulations         CreditSimulation[]
   metaAssets                MetaAsset[]
   metaLeadForms             MetaLeadForm[]
+  voximplantConnection      VoximplantConnection?
+  voximplantCampaigns       VoximplantCampaign[]
+  voximplantCalls           VoximplantCall[]
 
   @@map("tenants")
+}
+
+model VoximplantConnection {
+  tenantId            String    @id
+  apiHost             String
+  accountName         String
+  currency            String
+  tokenCiphertext     String
+  revision            String
+  updatedAt           DateTime  @updatedAt
+  /// Tudo antes deste instante já foi copiado da Vox (o histórico de ligações é sincronizado em fatias de um dia).
+  callsSyncedThrough  DateTime?
+  callsSyncedAt       DateTime?
+  /// Código do último erro da sincronização (VOX_*), limpo quando uma rodada termina bem.
+  callsSyncError      String?
+  /// Concessão da rodada em andamento: só uma instância da API sincroniza o tenant por vez.
+  callsSyncLeaseUntil DateTime?
+  tenant              Tenant    @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@map("voximplant_connections")
+}
+
+/// Nome e estado das campanhas da Vox, para dar nome às estatísticas (atualizado a cada sincronização).
+model VoximplantCampaign {
+  tenantId  String
+  /// dialer | automated | agent
+  family    String
+  id        Int
+  title     String
+  status    String
+  updatedAt DateTime @updatedAt
+  tenant    Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@id([tenantId, family, id])
+  @@map("voximplant_campaigns")
+}
+
+/// Ligação de saída copiada do histórico da Vox (/api/v4/history/searchCalls).
+model VoximplantCall {
+  tenantId        String
+  voxCallId       BigInt
+  /// dialer | automated | agent, ou nulo quando a ligação não pertence a uma campanha.
+  campaignFamily  String?
+  campaignId      Int?
+  startedAt       DateTime
+  /// Telefone discado, só dígitos.
+  phone           String?
+  attempt         Int?
+  durationSeconds Int      @default(0)
+  dialingSeconds  Int?
+  /// completion_code da Vox: Call_Answered, AMD, No_Answer…
+  completionCode  String?
+  /// call_status da Vox: o roteiro marcou a ligação como bem-sucedida.
+  scenarioSuccess Boolean  @default(false)
+  hangupInitiator String?
+  /// Custo em milionésimos da moeda da conta; nulo enquanto a Vox ainda calcula.
+  costMicros      BigInt?
+  processing      Boolean  @default(false)
+  /// Variáveis do roteiro (call_data), como confirmou_interesse.
+  variables       Json?
+  syncedAt        DateTime @updatedAt
+  tenant          Tenant   @relation(fields: [tenantId], references: [id], onDelete: Cascade)
+
+  @@id([tenantId, voxCallId])
+  @@index([tenantId, startedAt])
+  @@index([tenantId, campaignFamily, campaignId, startedAt])
+  @@map("voximplant_calls")
 }
 
 enum ContactInteractionChannel {

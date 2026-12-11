@@ -1,0 +1,136 @@
+# Voximplant Kit (Vox): campanhas de ligação, roteiros e estatísticas
+
+Tela: **Canais → Voximplant** (`/channels/vox`), para ADMIN e SUPERVISOR. Toda escrita na Vox é só de ADMIN.
+Código: `apps/api/src/services/integrations/voximplant/**`, `apps/api/src/routes/integrations/voximplant.ts`,
+`apps/web/src/features/voximplant/**`.
+
+A referência HTTP da Kit não é pública em texto; os formatos abaixo foram confirmados contra a conta real
+(`kitapi-br.voximplant.com`) em 2026-12-11. Tudo vai por `POST https://<host>/api/<v>/<método>?domain=<conta>`
+com `access_token` no corpo (form-urlencoded, ou multipart para arquivos).
+
+## 1. O que a Vox oferece (e o que usamos)
+
+| Assunto | Método (versão) | Observação |
+|---|---|---|
+| Conta, saldo, linhas | `account/getAccountInfo` (v3) | `domain.max_lines_count`, `domain.available_lines_count` |
+| Campanhas atuais (discador) | `campaigns/search`, `create`, `start`, `schedule`, `pause`, `resume`, `stop`, `delete` (v3) | Campanha nova sempre nasce aqui |
+| Contatos da campanha | `campaigns/uploadContacts` (multipart `file`, `id`), `getMatchData`, `setMatchedProperties`, `publishList` (v3) | Ver seção 3 |
+| Campanhas legadas | `outbound/searchCampaigns` (v2), `outbound/pauseCampaign` (v3), `outbound/resumeCampaign` (v2) | Só listar, pausar e retomar; não criamos legadas |
+| Roteiros | `scenario/searchScenarios`, `getScenarioDraft`, `saveScenarioDraft`, `publishDraft`, `copyToFolder`, `checkScenarioInUse` (v3) | Ver seção 2 |
+| Números | `phone/searchNumbers` (v3) | `id`, `phone_number`, `can_be_used` |
+| Histórico | `history/searchCalls` (v4) | 50 por página, cursor; datas em UTC |
+
+**Linhas.** Cada campanha reserva `max_lines` linhas da conta enquanto não termina. Com
+`available_lines_count = 0` a Vox recusa criar campanha, mesmo rascunho (`code 614`, "Exceeded the maximum number
+of lines"; com `max_lines=0`, "Max Lines must be no less than 1"). A tela mostra as linhas livres antes do usuário
+preencher o formulário.
+
+Observado em 11/12/2026: depois de todas as 60 campanhas legadas ficarem `completed` (a última, #3902, com
+`max_lines=5` e `permanent=true`), a conta continuou com `available_lines_count = 0` de 5 por pelo menos 20 min.
+Campanhas legadas "permanentes" parecem não devolver as linhas ao terminar; quem libera é a Vox (painel ou suporte).
+
+## 2. Roteiros (cenários)
+
+Um roteiro é um grafo JointJS em `json_full` (`{ cells: [...] }`): blocos `smartcalls.*` e ligações
+`standard.Link` (`source.id/port` → `target.id/port`). Edição:
+
+1. `getScenarioDraft { scenario_id }` → `{ id: <versão do rascunho>, json_full, is_different, public_version_id }`
+2. `saveScenarioDraft { scenario_id, version_id: <versão do rascunho>, json_full }`
+3. `publishDraft { scenario_id, version_id }` → `{ new_draft_id, published_date }` (a versão salva vira a pública)
+
+Publicar muda na hora as campanhas que usam o roteiro (`checkScenarioInUse { id }` → `true/false`).
+Duplicar: `copyToFolder { scenario_id, title }` (v3). Apagar: `scenario/deleteScenario { scenario_id }` (**v2**; em
+v3 responde 404). A busca `searchScenarios` sem `scenario_type` traz todos (1 = de ligação, 2 = de canais).
+
+O LeadEngine **não redesenha o fluxo**: mostra o roteiro como uma lista de passos e deixa editar só o conteúdo.
+
+| Bloco | Passo na tela | Campos editáveis |
+|---|---|---|
+| `CallPSTN` | Ligação | `dialingTime` (segundos tocando), `vmd` (detectar caixa postal) |
+| `IVRASR` | Pergunta | `ttsText` (fala), `error_ttsText` (fala quando não entende), respostas: `ports[].asr_text` (frases aceitas por saída) |
+| `TTSPlayer` | Fala | `ttsText` |
+| `HTTPRequest` com corpo JSON `{ to, text, ... }` | Mensagem de WhatsApp | só `text` dentro do corpo; o resto do corpo, a URL e os cabeçalhos nunca saem da API |
+| demais (`DataEditMultiple`, `CallRecord`, `SuccessAttempt`, `CallEnd`, …) | informativo | nenhum |
+
+Corpo de WhatsApp que não é JSON válido aparece com aviso ("a mensagem não é enviada"); salvar um texto novo
+reescreve o corpo como JSON válido preservando as outras chaves que puderem ser lidas.
+
+## 3. Criar campanha
+
+Sequência no servidor (`POST /campaigns`), sempre na ordem. Se um passo até o 4 falha, a campanha criada é apagada
+(`campaigns/delete`); se falha o início ou a publicação, a campanha fica como rascunho na Vox. Nos dois casos a
+resposta diz o passo (`details.step`) e o id (`details.campaignId`):
+
+1. `campaigns/create` (v3), campos form-urlencoded:
+   `title`, `type=automated`, `scenario_id`, `max_lines` (≥ 1, ≤ linhas livres), `max_attempts=140`,
+   `region=south_america`, `task_priority_strategy=repeated_attempts`,
+   `dialing_strategy=[{"id":<uuid>,"key":"phone1","name":"Telefone","dial_up_time_sec":40,"interval_min":[<min>…],"max_attempts":<n>}]`,
+   `working_time=["HH:MM","HH:MM"]`, `phone_numbers={"phone_number_ids":[<id>]}`, `supervisors=[]`, `dnc_list_ids=[]`,
+   e `planned_date_start` quando agendada.
+2. `campaigns/uploadContacts` (multipart: `file` = CSV gerado pela API, `id` = campanha) → `result.id` = lista.
+3. `campaigns/getMatchData { campaign_list_id }` → colunas.
+4. `campaigns/setMatchedProperties { campaign_list_id, properties: JSON [{ key, label, value: <índice da coluna>, skip:false }] }`
+   com `key` = `phone1` (telefone), `timezone`, ou o nome da variável do roteiro.
+5. `campaigns/start { id }` ou `campaigns/schedule { id }`; ou nada (fica rascunho e a lista não é publicada).
+6. `campaigns/publishList` (multipart `campaign_id`, `campaign_list_ids=[<lista>]`). É a publicação que põe os
+   contatos para discar, e o painel da Kit faz nessa ordem (iniciar → publicar). Ao iniciar depois um rascunho pela
+   lista de campanhas, o LeadEngine publica as listas em rascunho (`campaigns/searchLists`, status `draft`).
+
+Não testado na conta real (seria discar): os passos 5 e 6 e o formato de `planned_date_start`. Os passos 1 a 4 estão
+bloqueados enquanto a conta não tiver linha livre.
+
+O CSV gerado tem `phone` (só dígitos, com 55), `timezone` (`America/Sao_Paulo`) e uma coluna por variável.
+
+### Contatos
+
+* **Planilha**: o navegador lê CSV/XLSX, o usuário diz qual coluna é o telefone e quais viram variáveis.
+* **Leads do LeadEngine**: filtro por etapa do lead, tag e convênio. Variáveis: `first_name`, `nome`, `phone`,
+  `convenio`, `matricula`, `saque` (margem disponível do cartão benefício – saque, em R$), `margem` (empréstimo).
+
+Nas duas origens a API retira, e conta por motivo: telefone inválido, telefone repetido, lista de supressão
+(opt-out, Não Me Perturbe, listas estaduais, manual) e, só para leads do CRM, contato bloqueado ou falecido, dado do
+Margens vencido, sem base legal (consentimento para o telefone ou legítimo interesse ligado no tenant) e beneficiário do
+INSS sem autorização direta ou dentro de 180 dias da concessão (mesmas regras de `docs/outreach-guardrails.md`).
+
+## 4. API do LeadEngine (`/api/integrations/voximplant`)
+
+Todas recebem `revision` (da conexão) e respondem `409 VOX_CONNECTION_CHANGED` se a conta foi trocada.
+
+| Rota | Papel | Resposta |
+|---|---|---|
+| `GET /resources?revision` | ADMIN, SUPERVISOR | `{ lines: { max, available }, phoneNumbers: [{ id, number, label }], scenarios: [{ id, title, publishedAt, hasDraft }] }` |
+| `GET /scenarios/:id?revision` | ADMIN, SUPERVISOR | `ScenarioView` (abaixo) |
+| `PUT /scenarios/:id/draft` | ADMIN | corpo `{ revision, draftVersionId, changes: [{ stepId, field, value }] }` → `ScenarioView` |
+| `POST /scenarios/:id/publish` | ADMIN | corpo `{ revision, draftVersionId }` → `ScenarioView` |
+| `POST /scenarios/:id/duplicate` | ADMIN | corpo `{ revision, title }` → `{ id }` |
+| `POST /audience/preview` | ADMIN | corpo `{ revision, source }` → `AudiencePreview` |
+| `POST /campaigns` | ADMIN | corpo `CampaignDraft` → `{ campaign: { id, status }, audience: AudiencePreview["counts"] }` |
+
+```ts
+type ScenarioView = {
+  id: number; title: string; draftVersionId: number; hasUnpublishedChanges: boolean; inUse: boolean;
+  publishedAt: string | null; variables: string[];            // {{variáveis}} usadas nos textos
+  steps: Array<{
+    id: string; kind: 'call' | 'question' | 'speech' | 'whatsapp' | 'data' | 'end' | 'other'; label: string;
+    fields: Record<string, unknown>;   // call: { dialSeconds, voicemailDetection }; question: { text, retryText, answers: [{ id, label, phrases }] }
+                                       // speech: { text }; whatsapp: { text, destination, valid }; data: { assignments: [{ variable, value }] }
+    next: Array<{ label: string; to: string }>;                // saídas do passo, para desenhar a sequência
+    warning?: string;
+  }>;
+};
+// field em changes: 'text' | 'retryText' | 'dialSeconds' | 'voicemailDetection' | `answers.<id>.phrases`
+type AudienceSource =
+  | { type: 'rows'; phoneColumn: string; variables: Array<{ column: string; name: string }>; rows: Array<Record<string, string>> }
+  | { type: 'crm'; stages?: string[]; tags?: string[]; convenios?: string[] };
+type AudiencePreview = {
+  counts: { total: number; eligible: number; excluded: Record<string, number> };
+  variables: string[]; sample: Array<Record<string, string>>;   // até 5 linhas, telefone mascarado
+};
+type CampaignDraft = {
+  revision: string; title: string; scenarioId: number; phoneNumberId: number; maxLines: number;
+  workingTime: { start: 'HH:MM'; end: 'HH:MM' }; attempts: { max: 1 | 2 | 3 | 4 | 5; intervalMinutes: number };
+  launch: { mode: 'draft' | 'now' | 'schedule'; at?: string }; source: AudienceSource;
+};
+```
+
+Limites: até 20.000 linhas por campanha; textos de fala até 2.000 caracteres; mensagem de WhatsApp até 4.000.
