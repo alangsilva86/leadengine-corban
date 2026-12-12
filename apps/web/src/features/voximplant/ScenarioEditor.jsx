@@ -20,7 +20,7 @@ import { getFriendlyErrorMessage } from '@/lib/errors.js';
 import { cn } from '@/lib/utils';
 import { ChipsInput } from './ChipsInput';
 import { renderPreview, SAMPLE_VALUES } from './spreadsheet';
-import { applyScenarioSuggestions, publishScenario, readScenario, readVoices, saveScenarioDraft } from './vox-api';
+import { applyScenarioSuggestions, publishScenario, readScenario, readVoices, revertScenarioDraft, saveScenarioDraft } from './vox-api';
 import { VoicePicker, voiceSettingsFrom } from './VoicePicker';
 
 const KIND = {
@@ -65,6 +65,8 @@ function originalValue(step, field) {
 // Só o conflito de versão pede para recarregar. As outras recusas (inclusive as da própria Vox, que também chegam
 // como 409) mostram o motivo que a API devolveu.
 const isConflict = (error) => error?.payload?.error?.code === 'VOX_SCENARIO_CHANGED';
+// A versão publicada na Vox já não é a que deu origem ao rascunho: dá para recomeçar dela ou publicar por cima.
+const isPublicChanged = (error) => error?.payload?.error?.code === 'VOX_SCENARIO_PUBLIC_CHANGED';
 
 function VariableTextarea({ id, label, value, onChange, variables, limit, disabled, description }) {
   const ref = useRef(null);
@@ -375,14 +377,35 @@ export function ScenarioEditor({ scenarioId, connection, tenantKey, canManage, o
     void queryClient.invalidateQueries({ queryKey: ['voximplant', tenantKey, 'resources'] });
     clearEdits();
   };
-  const onError = (error) => setProblem(isConflict(error)
-    ? { conflict: true, message: 'O roteiro mudou desde que você abriu (talvez alguém editou na Vox). Recarregue para ver a versão atual.' }
-    : { message: getFriendlyErrorMessage(error) });
+  const onError = (error) => {
+    if (isConflict(error)) setProblem({ conflict: true, message: 'O roteiro mudou desde que você abriu (talvez alguém editou na Vox). Recarregue para ver a versão atual.' });
+    else if (isPublicChanged(error)) {
+      setProblem({
+        publicChanged: true,
+        message: 'A versão publicada na Vox mudou depois que este rascunho foi criado (alguém publicou pelo painel da Vox). Para não perder o que foi publicado lá, atualize o rascunho e aplique as alterações de novo.',
+      });
+    } else setProblem({ message: getFriendlyErrorMessage(error) });
+  };
 
   const save = useMutation({ mutationFn: saveScenarioDraft, retry: false });
   const publish = useMutation({ mutationFn: publishScenario, retry: false });
   const suggest = useMutation({ mutationFn: applyScenarioSuggestions, retry: false });
-  const pending = save.isPending || publish.isPending || suggest.isPending;
+  const revert = useMutation({ mutationFn: revertScenarioDraft, retry: false });
+  const pending = save.isPending || publish.isPending || suggest.isPending || revert.isPending;
+
+  async function onRevert() {
+    if (busy.current) return;
+    busy.current = true;
+    setProblem(null);
+    try {
+      afterLoad(await revert.mutateAsync({ id: scenarioId, revision, draftVersionId: scenario.draftVersionId }));
+      toast.success('Rascunho atualizado para a versão publicada. Refaça as alterações e publique.');
+    } catch (error) {
+      onError(error);
+    } finally {
+      busy.current = false;
+    }
+  }
 
   async function onApplyAll() {
     if (busy.current || dirty) return;
@@ -418,7 +441,7 @@ export function ScenarioEditor({ scenarioId, connection, tenantKey, canManage, o
     }
   }
 
-  async function onPublish() {
+  async function onPublish(force = false) {
     setConfirming(false);
     let current = scenario;
     if (dirty) {
@@ -429,7 +452,7 @@ export function ScenarioEditor({ scenarioId, connection, tenantKey, canManage, o
     busy.current = true;
     setProblem(null);
     try {
-      const view = await publish.mutateAsync({ id: scenarioId, revision, draftVersionId: current.draftVersionId });
+      const view = await publish.mutateAsync({ id: scenarioId, revision, draftVersionId: current.draftVersionId, ...(force ? { force: true } : {}) });
       afterLoad(view);
       toast.success('Roteiro publicado.');
     } catch (error) {
@@ -491,6 +514,12 @@ export function ScenarioEditor({ scenarioId, connection, tenantKey, canManage, o
             <div role="alert" className="flex flex-wrap items-center gap-3 rounded-lg border border-destructive/40 px-3 py-2 text-sm text-destructive">
               <span>{problem.message}</span>
               {problem.conflict && <Button size="sm" variant="outline" onClick={reload}>Recarregar roteiro</Button>}
+              {problem.publicChanged && canManage && (
+                <>
+                  <Button size="sm" variant="outline" onClick={onRevert} disabled={pending}>Atualizar para a versão publicada</Button>
+                  <Button size="sm" variant="ghost" onClick={() => onPublish(true)} disabled={pending}>Publicar este rascunho por cima</Button>
+                </>
+              )}
             </div>
           )}
           {invalid && <p role="alert" className="text-sm text-destructive">O tempo tocando deve ficar entre 10 e 120 segundos.</p>}
@@ -521,7 +550,7 @@ export function ScenarioEditor({ scenarioId, connection, tenantKey, canManage, o
               </AlertDialogHeader>
               <AlertDialogFooter>
                 <AlertDialogCancel>Cancelar</AlertDialogCancel>
-                <AlertDialogAction onClick={onPublish}>{scenario.inUse ? 'Publicar mesmo assim' : 'Publicar'}</AlertDialogAction>
+                <AlertDialogAction onClick={() => onPublish()}>{scenario.inUse ? 'Publicar mesmo assim' : 'Publicar'}</AlertDialogAction>
               </AlertDialogFooter>
             </AlertDialogContent>
           </AlertDialog>

@@ -40,6 +40,16 @@ Um roteiro é um grafo JointJS em `json_full` (`{ cells: [...] }`): blocos `smar
 3. `publishDraft { scenario_id, version_id }` → `{ new_draft_id, published_date }` (a versão salva vira a pública)
 
 Publicar muda na hora as campanhas que usam o roteiro (`checkScenarioInUse { id }` → `true/false`).
+
+Todo rascunho nasce de uma versão pública. Se outra versão for publicada depois (pelo painel da Kit, por exemplo),
+`publishDraft` recusa com **código 1930** ("Public scenario version differs from parent of this version"). O editor
+da Kit oferece as duas saídas, e o LeadEngine também (`VOX_SCENARIO_PUBLIC_CHANGED`):
+
+- `scenario/revertDraft { version_id: <rascunho> }` (v3): descarta o rascunho e recomeça da versão publicada;
+- `publishDraft` com `force: 1`: publica o rascunho por cima da versão pública atual.
+
+Outros métodos de versão vistos no painel (v3, não usados): `getScenarioVersion { version_id }`,
+`getPublishedVersions`, `validateJson`.
 Duplicar: `copyToFolder { scenario_id, title }` (v3). Apagar: `scenario/deleteScenario { scenario_id }` (**v2**; em
 v3 responde 404). A busca `searchScenarios` sem `scenario_type` traz todos (1 = de ligação, 2 = de canais).
 
@@ -180,7 +190,8 @@ Todas recebem `revision` (da conexão) e respondem `409 VOX_CONNECTION_CHANGED` 
 | `GET /voices?revision` | ADMIN, SUPERVISOR | `{ voices: [{ provider, value, name, gender, recommended, pricePerMillion }], models, defaults }` |
 | `PUT /scenarios/:id/draft` | ADMIN | corpo `{ revision, draftVersionId, changes?: [{ stepId, field, value }], voice?: { provider, voice, model?, stability?, similarity?, style? } }` → `ScenarioView` |
 | `POST /scenarios/:id/suggestions` | ADMIN | corpo `{ revision, draftVersionId }` → `ScenarioView & { appliedSuggestions: string[] }`; `409 NO_SUGGESTIONS` se não há o que aplicar |
-| `POST /scenarios/:id/publish` | ADMIN | corpo `{ revision, draftVersionId }` → `ScenarioView` |
+| `POST /scenarios/:id/publish` | ADMIN | corpo `{ revision, draftVersionId, force? }` → `ScenarioView`; `409 VOX_SCENARIO_PUBLIC_CHANGED` quando a versão pública mudou (repetir com `force: true` publica por cima) |
+| `POST /scenarios/:id/revert` | ADMIN | corpo `{ revision, draftVersionId }` → `ScenarioView` do rascunho refeito a partir da versão publicada |
 | `POST /scenarios/:id/duplicate` | ADMIN | corpo `{ revision, title }` → `{ id }` |
 | `POST /audience/preview` | ADMIN | corpo `{ revision, source }` → `AudiencePreview` |
 | `POST /campaigns` | ADMIN | corpo `CampaignDraft` → `{ campaign: { id, status }, audience: AudiencePreview["counts"] }` |

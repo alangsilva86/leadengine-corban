@@ -11,6 +11,7 @@ const api = vi.hoisted(() => ({
   saveScenarioDraft: vi.fn(),
   publishScenario: vi.fn(),
   applyScenarioSuggestions: vi.fn(),
+  revertScenarioDraft: vi.fn(),
 }));
 vi.mock('../vox-api', () => api);
 vi.mock('sonner', () => ({ toast: { success: vi.fn(), error: vi.fn() } }));
@@ -118,6 +119,36 @@ describe('ScenarioEditor', () => {
     await user.type(ask, '!');
     await user.click(screen.getByRole('button', { name: 'Salvar rascunho' }));
     expect(await screen.findByRole('button', { name: 'Recarregar roteiro' })).toBeInTheDocument();
+  });
+
+  it('versão publicada mudou na Vox: oferece atualizar o rascunho ou publicar por cima', async () => {
+    const user = userEvent.setup();
+    const changed = Object.assign(new Error('mudou'), { status: 409, payload: { error: { code: 'VOX_SCENARIO_PUBLIC_CHANGED' } } });
+    api.readScenario.mockResolvedValue({ ...view, hasUnpublishedChanges: true });
+    api.publishScenario.mockRejectedValueOnce(changed).mockResolvedValueOnce({ ...view, draftVersionId: 25300 });
+    api.revertScenarioDraft.mockResolvedValue({ ...view, draftVersionId: 25209 });
+    renderEditor();
+
+    await user.click(await screen.findByRole('button', { name: 'Publicar' }));
+    await user.click(await screen.findByRole('button', { name: 'Publicar mesmo assim' }));
+    expect(await screen.findByText(/versão publicada na Vox mudou/)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Atualizar para a versão publicada' }));
+    await waitFor(() => expect(api.revertScenarioDraft).toHaveBeenCalledTimes(1));
+    expect(api.revertScenarioDraft.mock.calls[0][0]).toEqual({ id: 3051, revision: 'rev-1', draftVersionId: 25208 });
+    await waitFor(() => expect(screen.queryByText(/versão publicada na Vox mudou/)).not.toBeInTheDocument());
+
+    // A outra saída: publicar por cima manda force.
+    api.publishScenario.mockReset();
+    api.publishScenario.mockRejectedValueOnce(changed).mockResolvedValueOnce({ ...view, draftVersionId: 25300 });
+    api.readScenario.mockResolvedValue({ ...view, hasUnpublishedChanges: true });
+    cleanup();
+    renderEditor();
+    await user.click(await screen.findByRole('button', { name: 'Publicar' }));
+    await user.click(await screen.findByRole('button', { name: 'Publicar mesmo assim' }));
+    await user.click(await screen.findByRole('button', { name: 'Publicar este rascunho por cima' }));
+    await waitFor(() => expect(api.publishScenario).toHaveBeenCalledTimes(2));
+    expect(api.publishScenario.mock.calls[1][0]).toEqual({ id: 3051, revision: 'rev-1', draftVersionId: 25208, force: true });
   });
 
   it('quando a Vox recusa publicar, mostra o motivo dela em vez de pedir para recarregar', async () => {

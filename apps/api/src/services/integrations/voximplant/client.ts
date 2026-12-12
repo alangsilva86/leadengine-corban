@@ -69,6 +69,9 @@ const KNOWN_REJECTIONS: Record<number, [code: string, message: string]> = {
   614: ['NO_LINES', 'Todas as linhas da conta estão em uso. Pause ou conclua uma campanha para liberar linhas.'],
   635: ['NAME_EXISTS', 'Já existe um item com esse nome na Vox. Escolha outro nome.'],
   773: ['NOT_FOUND', 'A Vox não encontrou a campanha.'],
+  // "Public scenario version differs from parent of this version": publicaram outra versão depois que o rascunho nasceu.
+  1930: ['SCENARIO_PUBLIC_CHANGED', 'A versão publicada deste roteiro mudou na Vox depois que o rascunho foi criado (alguém publicou por lá). '
+    + 'Atualize o rascunho para a versão publicada e refaça as alterações, ou publique este rascunho por cima.'],
 };
 
 /**
@@ -546,10 +549,19 @@ export class VoximplantClient {
     }, { timeoutMs: 15_000 });
   }
 
-  async publishScenario(scenarioId: number, draftVersionId: number) {
+  /**
+   * `force` publica mesmo quando a versão pública já não é a que deu origem ao rascunho (código 1930); é o que o editor
+   * da Kit manda quando o usuário confirma publicar por cima.
+   */
+  async publishScenario(scenarioId: number, draftVersionId: number, force = false) {
     await this.request('/api/v3/scenario/publishDraft', z.object({ new_draft_id: z.number().int() }).passthrough(), {
-      scenario_id: String(scenarioId), version_id: String(draftVersionId),
+      scenario_id: String(scenarioId), version_id: String(draftVersionId), ...(force ? { force: '1' } : {}),
     }, { timeoutMs: 15_000 });
+  }
+
+  /** Descarta o rascunho e recomeça da versão publicada ("atualizar para a última versão" no editor da Kit). */
+  async revertScenarioDraft(draftVersionId: number) {
+    await this.request('/api/v3/scenario/revertDraft', z.unknown(), { version_id: String(draftVersionId) }, { timeoutMs: 15_000 });
   }
 
   async copyScenario(scenarioId: number, title: string) {

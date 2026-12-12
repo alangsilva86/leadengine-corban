@@ -211,7 +211,7 @@ const scenarioChange = z.object({ stepId: z.string().min(1).max(100), field: z.s
 const draftBody = z.object({
   revision: revisionSchema, draftVersionId: positiveId, changes: z.array(scenarioChange).max(200).default([]), voice: voiceSchema.optional(),
 }).refine((body) => body.changes.length > 0 || body.voice, 'Nada para salvar.');
-const publishBody = z.object({ revision: revisionSchema, draftVersionId: positiveId });
+const publishBody = z.object({ revision: revisionSchema, draftVersionId: positiveId, force: z.boolean().optional() });
 const duplicateBody = z.object({ revision: revisionSchema, title: z.string().trim().min(3).max(150) });
 const previewBody = z.object({ revision: revisionSchema, source: audienceSourceSchema });
 
@@ -309,16 +309,32 @@ voximplantRouter.post('/scenarios/:id/suggestions', requireRoles('ADMIN'), async
 
 voximplantRouter.post('/scenarios/:id/publish', requireRoles('ADMIN'), asyncHandler(async (req: Request, res: Response) => {
   const { id } = parse(scenarioParams, req.params);
+  const { revision, draftVersionId, force } = parse(publishBody, req.body);
+  const { id: actorId, tenantId } = req.user!;
+  const view = await withConnectionLock(tenantId, async (tx) => {
+    const client = await clientFor(tx, tenantId, revision);
+    const draft = await client.scenarioDraft(id);
+    if (draft.draftVersionId !== draftVersionId) throw scenarioChanged();
+    await client.publishScenario(id, draftVersionId, force === true);
+    return scenarioView(client, tenantId, id);
+  });
+  logger.info('integrations.voximplant.scenario.published', { tenantId, actorId, scenarioId: id, inUse: view.inUse, forced: force === true });
+  res.json(view);
+}));
+
+// Descarta o rascunho e recomeça da versão publicada na Vox (saída para o conflito VOX_SCENARIO_PUBLIC_CHANGED).
+voximplantRouter.post('/scenarios/:id/revert', requireRoles('ADMIN'), asyncHandler(async (req: Request, res: Response) => {
+  const { id } = parse(scenarioParams, req.params);
   const { revision, draftVersionId } = parse(publishBody, req.body);
   const { id: actorId, tenantId } = req.user!;
   const view = await withConnectionLock(tenantId, async (tx) => {
     const client = await clientFor(tx, tenantId, revision);
     const draft = await client.scenarioDraft(id);
     if (draft.draftVersionId !== draftVersionId) throw scenarioChanged();
-    await client.publishScenario(id, draftVersionId);
+    await client.revertScenarioDraft(draftVersionId);
     return scenarioView(client, tenantId, id);
   });
-  logger.info('integrations.voximplant.scenario.published', { tenantId, actorId, scenarioId: id, inUse: view.inUse });
+  logger.info('integrations.voximplant.scenario.draft_reverted', { tenantId, actorId, scenarioId: id });
   res.json(view);
 }));
 

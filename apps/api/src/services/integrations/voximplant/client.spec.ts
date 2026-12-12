@@ -174,6 +174,23 @@ describe('Voximplant Kit API', () => {
     expect(String(send.mock.calls[0]![0])).toContain('/api/v2/outbound/initPreparationProcess');
   });
 
+  it('roteiro: explica o conflito com a versão publicada (1930), publica por cima com force e atualiza o rascunho', async () => {
+    const send = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ success: false, result: { error: 'Public scenario version differs from parent of this version.', code: 1930 } }))
+      .mockResolvedValueOnce(ok({ new_draft_id: 31, published_date: '2026-12-12 00:10:00' }))
+      .mockResolvedValueOnce(ok({ id: 32, json_full: '{"cells":[]}' }));
+    const client = new VoximplantClient(credentials, send);
+    await expect(client.publishScenario(2427, 30)).rejects.toMatchObject({ status: 409, code: 'VOX_SCENARIO_PUBLIC_CHANGED', details: { voxCode: 1930 } });
+    await client.publishScenario(2427, 30, true);
+    await client.revertScenarioDraft(30);
+    const [plain, forced, revert] = send.mock.calls.map(([url, options]) => [String(url), Object.fromEntries(options?.body as URLSearchParams)] as const);
+    expect(plain![1]).not.toHaveProperty('force');
+    expect(forced![1]).toMatchObject({ scenario_id: '2427', version_id: '30', force: '1' });
+    expect(revert![0]).toContain('/api/v3/scenario/revertDraft?');
+    expect(revert![1]).toMatchObject({ version_id: '30' });
+    expect(revert![1]).not.toHaveProperty('scenario_id');
+  });
+
   it('recusa sem tradução mostra o motivo da Vox', async () => {
     const send = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json({ success: false, result: { error: 'Campaign has no call list', code: 999 } }));
     const client = new VoximplantClient(credentials, send);
